@@ -520,7 +520,7 @@ export default function Page() {
                   ) : (
                     (data?.ranking || []).map((row) => {
                       const blocked = Boolean(row.liquidated);
-                      const entry = !blocked && row.selected !== false && row.rank <= limit;
+                      const entry = !blocked && row.selected === true;
                       const chg = num(row.change24h);
                       return (
                         <tr

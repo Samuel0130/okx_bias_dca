@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.decimal_utils import D, ZERO
 from app.execution.order_state import map_okx_state
 from app.models.tables import Fill, InstrumentMetadata, Order, StrategyCycle, StrategyLedger, WaveLevel
+from app.strategy.liquidation import FORCED_CLOSE, keep_forced_close, remember_forced_close
 from app.strategy.state_machine import CycleStatus
 
 
@@ -69,7 +70,7 @@ async def ingest_fill(session: AsyncSession, payload: dict) -> Fill | None:
     if order is None:
         if fill.side.lower() == "sell" and fill.size > ZERO:
             await reduce_open_longs(
-                session, fill.inst_id, fill.size, fill.price, reason="exchange_forced_close"
+                session, fill.inst_id, fill.size, fill.price, reason=FORCED_CLOSE
             )
         return fill
 
@@ -97,7 +98,7 @@ async def reduce_open_longs(
     inst_id: str,
     qty: Decimal,
     price: Decimal,
-    reason: str = "exchange_forced_close",
+    reason: str = FORCED_CLOSE,
 ) -> Decimal:
     """交易所强平/无订单号卖出：按开仓时间从旧到新扣减本地多仓。"""
     remaining = D(str(qty))
@@ -181,9 +182,11 @@ async def _reduce_cycle(
         ledger.realized_pnl = D(str(ledger.realized_pnl)) + closed_pnl
     if D(str(cycle.position_contracts)) <= ZERO:
         cycle.status = CycleStatus.CLOSED.value
-        cycle.close_reason = reason
+        cycle.close_reason = keep_forced_close(cycle.close_reason, reason)
         cycle.closed_at = datetime.now(timezone.utc)
         cycle.position_contracts = ZERO
+        if cycle.close_reason == FORCED_CLOSE:
+            remember_forced_close(ledger, cycle.inst_id)
     return leftover
 
 
@@ -251,7 +254,13 @@ async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
     if order.action in {"CLOSE", "TP"} and order.status == "FILLED":
         cycle.position_contracts = ZERO
         cycle.status = CycleStatus.CLOSED.value
-        if cycle.close_reason not in {"stop_loss", "trail_stop", "dropped_from_ranking", "time_stop"}:
+        if cycle.close_reason not in {
+            "stop_loss",
+            "trail_stop",
+            "dropped_from_ranking",
+            "time_stop",
+            FORCED_CLOSE,
+        }:
             cycle.close_reason = "take_profit"
         cycle.closed_at = fill.fill_time
         cycle.realized_pnl = D(str(cycle.realized_pnl)) + fill.realized_pnl

@@ -39,12 +39,28 @@ async def get_session() -> AsyncIterator[AsyncSession]:
 def _ensure_columns(sync_conn) -> None:
     if sync_conn.dialect.name != "sqlite":
         return
+    import json
+
     ledgers = sync_conn.exec_driver_sql("PRAGMA table_info(strategy_ledgers)").fetchall()
     ledger_names = {row[1] for row in ledgers}
     if ledgers and "total_liquidation_fee" not in ledger_names:
         sync_conn.exec_driver_sql(
             "ALTER TABLE strategy_ledgers ADD COLUMN total_liquidation_fee NUMERIC(36, 18) DEFAULT 0 NOT NULL"
         )
+    if ledgers and "liquidated_inst_ids" not in ledger_names:
+        sync_conn.exec_driver_sql(
+            "ALTER TABLE strategy_ledgers ADD COLUMN liquidated_inst_ids JSON DEFAULT '[]' NOT NULL"
+        )
+        grouped: dict[str, set[str]] = {}
+        for ledger_id, inst_id in sync_conn.exec_driver_sql(
+            "SELECT ledger_id, inst_id FROM strategy_cycles WHERE close_reason = 'exchange_forced_close'"
+        ).fetchall():
+            grouped.setdefault(str(ledger_id), set()).add(str(inst_id))
+        for ledger_id, insts in grouped.items():
+            sync_conn.exec_driver_sql(
+                "UPDATE strategy_ledgers SET liquidated_inst_ids = ? WHERE id = ?",
+                (json.dumps(sorted(insts)), ledger_id),
+            )
     cycles = sync_conn.exec_driver_sql("PRAGMA table_info(strategy_cycles)").fetchall()
     cycle_names = {row[1] for row in cycles}
     if not cycles:

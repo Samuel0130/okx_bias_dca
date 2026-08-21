@@ -21,8 +21,9 @@ from app.models.tables import (
     StrategyLedger,
     WaveLevel,
 )
-from app.ranking.engine import is_excluded_inst, is_liquid_enough
+from app.ranking.engine import is_excluded_inst, is_liquid_enough, take_open_slots
 from app.strategy.contract_size import InstrumentSpec, notional_of
+from app.strategy.liquidation import load_banned_inst_ids
 from app.strategy.state_machine import CycleStatus
 
 
@@ -54,25 +55,21 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
         cycle_map = {c.inst_id: c for c in cycles}
         liquidated = set()
         if ledger is not None:
-            liquidated = set(
-                await session.scalars(
-                    select(StrategyCycle.inst_id).where(
-                        StrategyCycle.ledger_id == ledger.id,
-                        StrategyCycle.close_reason == "exchange_forced_close",
-                    )
-                )
+            liquidated = await load_banned_inst_ids(
+                session, ledger, enabled=config.skip_after_liquidation
             )
         min_quote = D(config.ranking_min_quote_volume_usdt)
-        usable = [
+        liquid_rows = [
             row
             for row in rows
             if not is_excluded_inst(row.inst_id)
             and is_liquid_enough(D(str(row.quote_volume_est)), min_quote)
-            and row.inst_id not in liquidated
         ]
         hold_n = max(int(config.ranking_hold_limit), int(config.ranking_limit))
         entry_n = int(config.ranking_limit)
-        for idx, row in enumerate(usable[:hold_n], start=1):
+        hold_rows = take_open_slots(liquid_rows, hold_n, liquidated)
+        shown = {row.inst_id for row in hold_rows}
+        for idx, row in enumerate(hold_rows, start=1):
             cycle = cycle_map.get(row.inst_id)
             items.append(
                 {
@@ -83,11 +80,35 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
                     "quoteVolumeEst": str(row.quote_volume_est),
                     "selectedAt": isoformat_z(snapshot.scanned_at),
                     "selected": idx <= entry_n,
+                    "liquidated": False,
                     "hasPosition": bool(cycle and D(str(cycle.position_contracts)) > ZERO),
                     "currentLevel": cycle.current_level if cycle else 0,
                     "status": cycle.status if cycle else "WATCHING",
                 }
             )
+        extra = hold_n
+        for row in liquid_rows:
+            if row.inst_id not in liquidated or row.inst_id in shown:
+                continue
+            extra += 1
+            cycle = cycle_map.get(row.inst_id)
+            items.append(
+                {
+                    "rank": extra,
+                    "instId": row.inst_id,
+                    "change24h": str(row.change_24h),
+                    "last": str(row.last_price),
+                    "quoteVolumeEst": str(row.quote_volume_est),
+                    "selectedAt": isoformat_z(snapshot.scanned_at),
+                    "selected": False,
+                    "liquidated": True,
+                    "hasPosition": bool(cycle and D(str(cycle.position_contracts)) > ZERO),
+                    "currentLevel": cycle.current_level if cycle else 0,
+                    "status": cycle.status if cycle else "WATCHING",
+                }
+            )
+            if extra >= hold_n + 5:
+                break
 
     closed = []
     if ledger is not None:

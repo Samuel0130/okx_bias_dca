@@ -5,11 +5,12 @@ from decimal import Decimal
 from uuid import uuid4
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.loader import StrategyConfig
 from app.core.decimal_utils import D, ZERO
-from app.core.scheduler_time import current_closed_candle_open
+from app.core.scheduler_time import current_closed_candle_open, same_candle_open
 from app.exchange.base import ExchangeClient
 from app.execution.demo_executor import DemoExecutor
 from app.execution.bill_sync import recompute_ledger_equity, sync_account_bills
@@ -40,6 +41,7 @@ from app.ranking.engine import (
 from app.strategy.contract_size import contracts_from_notional
 from app.strategy.engine import CycleState, Intent, IntentKind, StrategyEngine, _spec_from_instrument
 from app.strategy.level_calculator import WaveLevelQuote
+from app.strategy.liquidation import FORCED_CLOSE, keep_forced_close, load_banned_inst_ids, remember_forced_close
 from app.strategy.position_sizer import quote_position_size
 from app.strategy.state_machine import CycleStatus
 from app.strategy.take_profit import PositionLot
@@ -82,27 +84,30 @@ class RankingScanService:
         return D(self.config.ranking_min_quote_volume_usdt)
 
     async def _liquidated_inst_ids(self, session: AsyncSession, ledger: StrategyLedger) -> set[str]:
-        if not self.config.skip_after_liquidation:
-            return set()
+        return await load_banned_inst_ids(
+            session, ledger, enabled=self.config.skip_after_liquidation
+        )
+
+    async def _snapshot_for_candle(
+        self, session: AsyncSession, candle_open
+    ) -> RankingSnapshot | None:
         rows = (
             await session.scalars(
-                select(StrategyCycle.inst_id).where(
-                    StrategyCycle.ledger_id == ledger.id,
-                    StrategyCycle.close_reason == "exchange_forced_close",
-                )
+                select(RankingSnapshot)
+                .where(RankingSnapshot.timeframe == self.config.ranking_timeframe)
+                .order_by(RankingSnapshot.scanned_at.desc())
+                .limit(8)
             )
         ).all()
-        return {str(inst_id) for inst_id in rows}
+        for row in rows:
+            if same_candle_open(row.candle_open_at, candle_open):
+                return row
+        return None
 
     async def scan(self, session: AsyncSession) -> RankingSnapshot:
         now = utcnow()
         candle_open = current_closed_candle_open(now)
-        existing = await session.scalar(
-            select(RankingSnapshot).where(
-                RankingSnapshot.candle_open_at == candle_open,
-                RankingSnapshot.timeframe == self.config.ranking_timeframe,
-            )
-        )
+        existing = await self._snapshot_for_candle(session, candle_open)
         if existing is not None:
             await self._event(
                 session,
@@ -110,6 +115,7 @@ class RankingScanService:
                 reason="同一根15m K线已保存榜单，避免重复扫描",
                 payload={"snapshot_id": existing.id},
             )
+            await session.commit()
             return existing
 
         candidates, instruments, max_ts = await collect_candidates(
@@ -118,15 +124,10 @@ class RankingScanService:
             self.config.settle_currency,
         )
         await self._upsert_instruments(session, instruments)
-        hold_n = max(self.config.ranking_hold_limit, self.config.ranking_limit)
         min_vol = self._min_quote_volume()
         ordered = rank_candidates(candidates, 50)
         liquid = [item for item in ordered if is_liquid_enough(item.quote_volume_est, min_vol)]
-        ledger = await self._ledger(session)
-        banned = await self._liquidated_inst_ids(session, ledger)
-        entry = take_open_slots(liquid, self.config.ranking_limit, banned)
-        hold = take_open_slots(liquid, hold_n, banned)
-        raw_hold_ids = {item.inst_id for item in ordered[:hold_n]}
+        entry = take_open_slots(liquid, self.config.ranking_limit)
         snapshot = RankingSnapshot(
             scanned_at=now,
             candle_open_at=candle_open,
@@ -135,7 +136,14 @@ class RankingScanService:
             item_count=len(entry),
         )
         session.add(snapshot)
-        await session.flush()
+        try:
+            await session.flush()
+        except IntegrityError:
+            await session.rollback()
+            existing = await self._snapshot_for_candle(session, candle_open)
+            if existing is None:
+                raise
+            return existing
         entry_ids = {item.inst_id for item in entry}
         for idx, item in enumerate(ordered, start=1):
             session.add(
@@ -155,21 +163,6 @@ class RankingScanService:
             )
         control = await self._control(session)
         control.last_scan_at = now
-        cycles = await self._load_active_cycles(session)
-        intents = self.engine.on_ranking(
-            entry,
-            cycles,
-            instruments,
-            D(str(ledger.current_equity)),
-            stop_new_entries=control.stop_new_entries or control.pause_all,
-            ws_ok=True if self.config.execution_phase != "demo_order" else control.ws_connected,
-            hold_ranked=hold,
-            last_by_inst={item.inst_id: item.last for item in candidates},
-            protect_hold_ids=raw_hold_ids,
-            banned_inst_ids=banned,
-        )
-        for intent in intents:
-            await self._apply_intent(session, intent, ledger, instruments, now)
         await session.commit()
         await session.refresh(snapshot)
         return snapshot
@@ -216,7 +209,6 @@ class RankingScanService:
         )
         if snapshot is None:
             snapshot = await self.scan(session)
-            return snapshot.item_count
         items = (
             await session.scalars(
                 select(RankingItem)
@@ -224,6 +216,8 @@ class RankingScanService:
                 .order_by(RankingItem.rank)
             )
         ).all()
+        if not items:
+            return 0
         candidates, instruments, _ = await collect_candidates(
             self.client,
             self.config.instrument_type,
@@ -295,8 +289,8 @@ class RankingScanService:
         )
         placed = 0
         for intent in intents:
-            await self._apply_intent(session, intent, ledger, instruments, now)
-            if intent.kind.value == "create_cycle":
+            created = await self._apply_intent(session, intent, ledger, instruments, now)
+            if created:
                 placed += 1
         control.last_scan_at = now
         await session.commit()
@@ -516,7 +510,20 @@ class RankingScanService:
         instruments: dict,
         now: datetime,
         fill_price: Decimal | None = None,
-    ) -> None:
+    ) -> bool:
+        if intent.kind == IntentKind.CREATE_CYCLE:
+            if intent.payload.get("rejected"):
+                return False
+            banned = await self._liquidated_inst_ids(session, ledger)
+            if intent.inst_id in banned:
+                await self._event(
+                    session,
+                    "skip",
+                    inst_id=intent.inst_id,
+                    reason="该策略已强平过此币，不再开仓",
+                    payload={},
+                )
+                return False
         await self._event(
             session,
             intent.kind.value,
@@ -525,15 +532,12 @@ class RankingScanService:
             reason=intent.reason,
             payload=intent.payload,
         )
+        created = False
         if intent.kind == IntentKind.CREATE_CYCLE:
             payload = intent.payload
-            if payload.get("rejected"):
-                return
-            if intent.inst_id in await self._liquidated_inst_ids(session, ledger):
-                return
             guard = await session.get(InstrumentGuard, intent.inst_id)
             if guard is not None and guard.halted:
-                return
+                return False
             cycle = StrategyCycle(
                 id=payload["cycle_id"],
                 short_id=payload["short_id"],
@@ -557,6 +561,7 @@ class RankingScanService:
                 config_snapshot_json=payload["config_snapshot"],
             )
             session.add(cycle)
+            created = True
             for level in payload["levels"]:
                 session.add(
                     WaveLevel(
@@ -701,6 +706,7 @@ class RankingScanService:
                 cycle.status = CycleStatus.CLOSED.value
                 cycle.close_reason = "dropped_from_ranking_no_position"
                 cycle.closed_at = now
+        return created
 
     async def _paper_fill_level(
         self,
@@ -817,7 +823,9 @@ class RankingScanService:
         cycle.total_fee = D(str(cycle.total_fee)) + close_fee
         cycle.position_contracts = ZERO
         cycle.status = CycleStatus.CLOSED.value
-        cycle.close_reason = reason
+        cycle.close_reason = keep_forced_close(cycle.close_reason, reason)
+        if cycle.close_reason == FORCED_CLOSE:
+            remember_forced_close(ledger, cycle.inst_id)
         cycle.closed_at = utcnow()
         ledger.realized_pnl = D(str(ledger.realized_pnl)) + gross
         ledger.total_fee = D(str(ledger.total_fee)) + close_fee

@@ -17,6 +17,7 @@ from app.execution.order_state import DO_NOT_REPLACE, decide_place, map_okx_stat
 from app.market.service import utcnow
 from app.models.tables import ControlState, InstrumentGuard, Order, StrategyCycle, WaveLevel
 from app.ranking.engine import is_excluded_inst
+from app.strategy.liquidation import keep_forced_close
 from app.strategy.state_machine import CycleStatus
 
 
@@ -292,7 +293,7 @@ class DemoExecutor:
         )
         if existing is None:
             session.add(order)
-        cycle.close_reason = close_reason
+        cycle.close_reason = keep_forced_close(cycle.close_reason, close_reason)
         body = {
             "instId": cycle.inst_id,
             "tdMode": self.config.margin_mode,
@@ -327,7 +328,7 @@ class DemoExecutor:
             qty = D(str(cycle.position_contracts or 0))
             if is_excluded_inst(cycle.inst_id) or qty <= ZERO:
                 cycle.status = CycleStatus.CLOSED.value
-                cycle.close_reason = close_reason
+                cycle.close_reason = keep_forced_close(cycle.close_reason, close_reason)
                 cycle.closed_at = utcnow()
                 cycle.position_contracts = ZERO
             return order
@@ -347,7 +348,7 @@ class DemoExecutor:
         order.exchange_order_id = row.get("ordId") or None
         order.status = "SUBMITTED"
         cycle.status = CycleStatus.CLOSING.value
-        cycle.close_reason = close_reason
+        cycle.close_reason = keep_forced_close(cycle.close_reason, close_reason)
         return order
 
     async def replace_take_profit(

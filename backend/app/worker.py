@@ -70,11 +70,17 @@ async def _on_ws_message(channel: str, data: list[dict]) -> None:
 
 async def run_scan(services: list[RankingScanService]) -> None:
     factory = get_session_factory()
-    async with factory() as session:
-        await services[0].scan(session)
-    for service in services[1:]:
+    try:
         async with factory() as session:
-            await service.process_latest_ranking(session)
+            await services[0].scan(session)
+    except Exception as exc:
+        print(f"榜单扫描失败: {exc}", flush=True)
+    for service in services:
+        async with factory() as session:
+            try:
+                await service.process_latest_ranking(session)
+            except Exception as exc:
+                print(f"{service.config.profile_label}: 开仓扫描失败 {exc}", flush=True)
 
 
 async def poll_prices(services: list[RankingScanService], client: OkxDemoClient) -> None:

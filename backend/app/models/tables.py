@@ -53,6 +53,7 @@ class StrategyLedger(Base):
     total_fee: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
     total_funding: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
     total_liquidation_fee: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
+    liquidated_inst_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     peak_equity: Mapped[Decimal] = mapped_column(DEC, nullable=False)
     max_drawdown: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

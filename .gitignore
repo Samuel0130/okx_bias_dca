@@ -26,3 +26,4 @@ redis-data/
 *.onnx
 data/*.sqlite
 data/*.sqlite-journal
+data/backtest_week/
