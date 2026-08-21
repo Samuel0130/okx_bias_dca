@@ -52,6 +52,7 @@ type Dashboard = {
     hasPosition: boolean;
     currentLevel: number;
     status: string;
+    liquidated?: boolean;
   }>;
   control: { stopNewEntries: boolean; pauseAll: boolean };
   profiles?: Array<{
@@ -539,7 +540,8 @@ export default function Page() {
             </thead>
             <tbody>
               {(data?.ranking || []).map((row) => {
-                const entry = row.selected !== false && row.rank <= (data?.banner.rankingLimit || 3);
+                const blocked = Boolean(row.liquidated);
+                const entry = !blocked && row.selected !== false && row.rank <= (data?.banner.rankingLimit || 3);
                 return (
                 <tr key={row.instId} className={`border-t border-line/80 ${entry ? "" : "text-muted"}`}>
                   <td className="py-2 text-muted">{row.rank}</td>
@@ -548,7 +550,7 @@ export default function Page() {
                   <td className="text-right">{fmt(row.last, 6)}</td>
                   <td className="text-right">{row.hasPosition ? row.currentLevel : "-"}</td>
                   <td className="text-right">
-                    {entry ? "开仓" : "观察"}
+                    {blocked ? "已强平·不再开" : entry ? "开仓" : "观察"}
                     {row.hasPosition ? ` · ${statusLabel(row.status)}` : ""}
                   </td>
                 </tr>

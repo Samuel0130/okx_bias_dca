@@ -52,6 +52,16 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
             )
         ).all() if ledger is not None else []
         cycle_map = {c.inst_id: c for c in cycles}
+        liquidated = set()
+        if ledger is not None:
+            liquidated = set(
+                await session.scalars(
+                    select(StrategyCycle.inst_id).where(
+                        StrategyCycle.ledger_id == ledger.id,
+                        StrategyCycle.close_reason == "exchange_forced_close",
+                    )
+                )
+            )
         min_quote = D(config.ranking_min_quote_volume_usdt)
         usable = [
             row
@@ -75,6 +85,7 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
                     "hasPosition": bool(cycle and D(str(cycle.position_contracts)) > ZERO),
                     "currentLevel": cycle.current_level if cycle else 0,
                     "status": cycle.status if cycle else "WATCHING",
+                    "liquidated": row.inst_id in liquidated,
                 }
             )
 

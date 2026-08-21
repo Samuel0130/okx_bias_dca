@@ -131,6 +131,7 @@ class StrategyConfig(BaseModel):
     max_total_margin_pct: str = "100"
     max_instrument_margin_pct: str = "40"
     emergency_close_enabled: bool = False
+    skip_after_liquidation: bool = True
 
     profile_id: str = "short"
     profile_label: str = "短线"
@@ -330,6 +331,9 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         ),
         emergency_close_enabled=bool(
             _nested(raw, "risk", "emergency_close_enabled", default=False)
+        ),
+        skip_after_liquidation=bool(
+            _nested(raw, "risk", "skip_after_liquidation", default=True)
         ),
         profile_id=profile_id,
         profile_label=profile_label,

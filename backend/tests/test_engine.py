@@ -458,6 +458,51 @@ def test_thin_existing_position_is_not_closed_for_volume():
     assert any(i.kind == IntentKind.CREATE_CYCLE and i.inst_id == "BCH-USDT-SWAP" for i in intents)
 
 
+def test_skips_open_after_forced_liquidation():
+    engine = StrategyEngine(demo_config())
+    ranked = [_cand("DOGE-USDT-SWAP", "20")]
+    intents = engine.on_ranking(
+        ranked,
+        [],
+        {"DOGE-USDT-SWAP": _inst("DOGE-USDT-SWAP")},
+        Decimal("1000"),
+        False,
+        True,
+        banned_inst_ids={"DOGE-USDT-SWAP"},
+    )
+    assert not any(i.kind == IntentKind.CREATE_CYCLE for i in intents)
+    assert any("已强平过此币" in i.reason for i in intents)
+
+
+def test_drops_watch_after_forced_liquidation():
+    engine = StrategyEngine(demo_config())
+    cycle = CycleState(
+        cycle_id="w1",
+        short_id="W1",
+        inst_id="DOGE-USDT-SWAP",
+        status=CycleStatus.WATCHING,
+        anchor_price=D("100"),
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels=set(),
+        lots=[],
+        take_profit_price=None,
+        entry_rank=1,
+        entry_change_24h=D("20"),
+        in_ranking=True,
+    )
+    intents = engine.on_ranking(
+        [_cand("DOGE-USDT-SWAP", "20")],
+        [cycle],
+        {"DOGE-USDT-SWAP": _inst("DOGE-USDT-SWAP")},
+        Decimal("1000"),
+        False,
+        True,
+        banned_inst_ids={"DOGE-USDT-SWAP"},
+    )
+    assert any(i.kind == IntentKind.DROP_WATCH and i.payload["cycle_id"] == "w1" for i in intents)
+    assert not any(i.kind == IntentKind.CREATE_CYCLE for i in intents)
+
+
 def test_time_stop_closes_when_still_underwater():
     engine = StrategyEngine(demo_config())
     opened = datetime(2026, 8, 22, 0, 0, tzinfo=timezone.utc)

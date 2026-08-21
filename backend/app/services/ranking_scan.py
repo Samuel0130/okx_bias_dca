@@ -75,6 +75,19 @@ class RankingScanService:
     def _min_quote_volume(self) -> Decimal:
         return D(self.config.ranking_min_quote_volume_usdt)
 
+    async def _liquidated_inst_ids(self, session: AsyncSession, ledger: StrategyLedger) -> set[str]:
+        if not self.config.skip_after_liquidation:
+            return set()
+        rows = (
+            await session.scalars(
+                select(StrategyCycle.inst_id).where(
+                    StrategyCycle.ledger_id == ledger.id,
+                    StrategyCycle.close_reason == "exchange_forced_close",
+                )
+            )
+        ).all()
+        return {str(inst_id) for inst_id in rows}
+
     async def scan(self, session: AsyncSession) -> RankingSnapshot:
         now = utcnow()
         candle_open = current_closed_candle_open(now)
@@ -136,6 +149,7 @@ class RankingScanService:
         control.last_scan_at = now
         ledger = await self._ledger(session)
         cycles = await self._load_active_cycles(session)
+        banned = await self._liquidated_inst_ids(session, ledger)
         intents = self.engine.on_ranking(
             entry,
             cycles,
@@ -146,6 +160,7 @@ class RankingScanService:
             hold_ranked=hold,
             last_by_inst={item.inst_id: item.last for item in candidates},
             protect_hold_ids=raw_hold_ids,
+            banned_inst_ids=banned,
         )
         for intent in intents:
             await self._apply_intent(session, intent, ledger, instruments, now)
@@ -259,6 +274,7 @@ class RankingScanService:
         ledger = await self._ledger(session)
         cycles = await self._load_active_cycles(session)
         now = utcnow()
+        banned = await self._liquidated_inst_ids(session, ledger)
         intents = self.engine.on_ranking(
             ranked[: self.config.ranking_limit],
             cycles,
@@ -269,6 +285,7 @@ class RankingScanService:
             hold_ranked=hold,
             last_by_inst={item.inst_id: item.last for item in candidates},
             protect_hold_ids=raw_hold_ids,
+            banned_inst_ids=banned,
         )
         placed = 0
         for intent in intents:
@@ -317,6 +334,7 @@ class RankingScanService:
         min_vol = self._min_quote_volume()
         liquid_ranks = await self._latest_ranks(session, min_quote=min_vol)
         raw_ranks = await self._latest_ranks(session)
+        banned = await self._liquidated_inst_ids(session, ledger)
         hold_n = max(self.config.ranking_hold_limit, self.config.ranking_limit)
         for row in rows:
             price = prices.get(row.inst_id)
@@ -338,6 +356,30 @@ class RankingScanService:
             left_hold = is_excluded_inst(row.inst_id) or (
                 bool(raw_ranks) and not in_liquid_hold and not (has_pos and in_raw_hold)
             )
+            if (
+                not left_hold
+                and row.inst_id in banned
+                and not has_pos
+                and row.status in {
+                    CycleStatus.WATCHING.value,
+                    CycleStatus.IDLE.value,
+                    CycleStatus.ENTRY_PENDING.value,
+                }
+            ):
+                await self._apply_intent(
+                    session,
+                    Intent(
+                        IntentKind.DROP_WATCH,
+                        row.inst_id,
+                        "该策略已强平过此币，停止观察",
+                        {"cycle_id": row.id},
+                    ),
+                    ledger,
+                    instruments,
+                    now,
+                    fill_price=price,
+                )
+                continue
             if left_hold:
                 has_pos = D(str(row.position_contracts or "0")) > ZERO or bool(cycle.lots)
                 if has_pos:
@@ -383,6 +425,7 @@ class RankingScanService:
                 and self.executor is not None
                 and row.status == CycleStatus.ENTRY_PENDING.value
                 and D(str(row.position_contracts)) <= ZERO
+                and row.inst_id not in banned
             ):
                 await self._retry_unfilled_entry(session, row, price, instrument, D(str(ledger.current_equity)))
             intents = self.engine.on_price(
@@ -479,6 +522,8 @@ class RankingScanService:
         if intent.kind == IntentKind.CREATE_CYCLE:
             payload = intent.payload
             if payload.get("rejected"):
+                return
+            if intent.inst_id in await self._liquidated_inst_ids(session, ledger):
                 return
             guard = await session.get(InstrumentGuard, intent.inst_id)
             if guard is not None and guard.halted:

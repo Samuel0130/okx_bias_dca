@@ -30,6 +30,7 @@ def test_short_profile_is_single_level():
     assert config.entry_mode == "immediate_on_rank"
     assert config.time_stop_after_minutes == 30
     assert config.ranking_min_quote_volume_usdt == "1000000"
+    assert config.skip_after_liquidation is True
 
 
 def test_pullback_profile_waits_for_dip():

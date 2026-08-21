@@ -160,6 +160,8 @@ risk:
   daily_loss_limit_pct: null
   total_drawdown_limit_pct: null
   emergency_close_enabled: false
+  # 本策略账本里强平过的币，之后不再开、也不再挂观察。
+  skip_after_liquidation: true
 
 scheduler:
   timeframe: 15m

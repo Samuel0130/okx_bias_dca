@@ -108,12 +108,20 @@ class StrategyEngine:
         hold_ranked: list[RankingCandidate] | None = None,
         last_by_inst: dict[str, Decimal] | None = None,
         protect_hold_ids: set[str] | None = None,
+        banned_inst_ids: set[str] | None = None,
     ) -> list[Intent]:
         intents: list[Intent] = []
         entry_ids = {item.inst_id for item in ranked if not is_excluded_inst(item.inst_id)}
         hold_list = hold_ranked if hold_ranked is not None else ranked
         hold_ids = {item.inst_id for item in hold_list if not is_excluded_inst(item.inst_id)}
         protect_ids = {inst for inst in (protect_hold_ids or set()) if not is_excluded_inst(inst)}
+        banned = {
+            inst
+            for inst in (banned_inst_ids or set())
+            if not is_excluded_inst(inst)
+        }
+        if not self.config.skip_after_liquidation:
+            banned = set()
         prices = dict(last_by_inst or {})
         for item in list(ranked) + list(hold_list):
             prices.setdefault(item.inst_id, item.last)
@@ -123,6 +131,27 @@ class StrategyEngine:
             if cycle.status in {CycleStatus.CLOSED}:
                 continue
             excluded = is_excluded_inst(cycle.inst_id)
+            has_exposure = (
+                bool(cycle.lots)
+                or cycle.current_filled() > 0
+                or cycle.status == CycleStatus.ENTRY_PENDING
+            )
+            if not excluded and cycle.inst_id in banned:
+                cycle.in_ranking = False
+                if not has_exposure and cycle.status in {
+                    CycleStatus.WATCHING,
+                    CycleStatus.IDLE,
+                    CycleStatus.ENTRY_PENDING,
+                }:
+                    intents.append(
+                        Intent(
+                            IntentKind.DROP_WATCH,
+                            cycle.inst_id,
+                            "该策略已强平过此币，停止观察",
+                            {"cycle_id": cycle.cycle_id},
+                        )
+                    )
+                continue
             if not excluded and cycle.inst_id in hold_ids:
                 cycle.in_ranking = cycle.inst_id in entry_ids
                 continue
@@ -186,6 +215,16 @@ class StrategyEngine:
                         item.inst_id,
                         f"估算成交额低于 {min_quote} U，跳过开仓",
                         {"quote_volume_est": str(item.quote_volume_est)},
+                    )
+                )
+                continue
+            if item.inst_id in banned:
+                intents.append(
+                    Intent(
+                        IntentKind.SKIP,
+                        item.inst_id,
+                        "该策略已强平过此币，不再开仓",
+                        {},
                     )
                 )
                 continue

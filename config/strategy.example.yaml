@@ -121,6 +121,7 @@ risk:
   daily_loss_limit_pct: null
   total_drawdown_limit_pct: null
   emergency_close_enabled: false
+  skip_after_liquidation: true
 
 scheduler:
   timeframe: 15m
