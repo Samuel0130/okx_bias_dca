@@ -68,6 +68,7 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
             for row in rows
             if not is_excluded_inst(row.inst_id)
             and is_liquid_enough(D(str(row.quote_volume_est)), min_quote)
+            and row.inst_id not in liquidated
         ]
         hold_n = max(int(config.ranking_hold_limit), int(config.ranking_limit))
         entry_n = int(config.ranking_limit)
@@ -85,7 +86,6 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
                     "hasPosition": bool(cycle and D(str(cycle.position_contracts)) > ZERO),
                     "currentLevel": cycle.current_level if cycle else 0,
                     "status": cycle.status if cycle else "WATCHING",
-                    "liquidated": row.inst_id in liquidated,
                 }
             )
 

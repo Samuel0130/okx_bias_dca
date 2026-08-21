@@ -7,7 +7,7 @@ from app.core.decimal_utils import D, quantize_to_step
 from app.core.scheduler_time import next_scan_at
 from app.execution.client_order_id import make_cl_ord_id
 from app.metrics.calculator import drawdown, max_drawdown, profit_factor, win_rate
-from app.ranking.engine import RankingCandidate, change_24h_pct, rank_candidates
+from app.ranking.engine import RankingCandidate, change_24h_pct, rank_candidates, take_open_slots
 from app.strategy.contract_size import InstrumentSpec, contracts_from_notional
 from app.strategy.level_calculator import (
     build_wave_levels,
@@ -105,6 +105,32 @@ def test_rank_skips_thin_quote_volume():
     )
     ranked = rank_candidates([thin, thick], 10, min_quote_volume=D("1000000"))
     assert [x.inst_id for x in ranked] == ["BCH-USDT-SWAP"]
+
+
+def test_take_open_slots_skips_liquidated_and_fills_next():
+    names = ["DOGE-USDT-SWAP", "ENA-USDT-SWAP", "BCH-USDT-SWAP", "ARB-USDT-SWAP"]
+    items = [
+        RankingCandidate(
+            inst_id=name,
+            last=D("1"),
+            open_24h=D("1"),
+            change_24h=D(str(10 - i)),
+            vol_24h=D("1"),
+            vol_ccy_24h=D("1"),
+            quote_volume_est=D("2000000"),
+            ts_ms=1,
+            state="live",
+            settle_ccy="USDT",
+            inst_type="SWAP",
+        )
+        for i, name in enumerate(names)
+    ]
+    slots = take_open_slots(items, 3, {"DOGE-USDT-SWAP"})
+    assert [x.inst_id for x in slots] == [
+        "ENA-USDT-SWAP",
+        "BCH-USDT-SWAP",
+        "ARB-USDT-SWAP",
+    ]
 
 
 def test_rank_skips_okx_test_instruments():

@@ -45,6 +45,20 @@ def is_liquid_enough(quote_volume_est: Decimal, min_quote_volume: Decimal) -> bo
     return quote_volume_est >= min_quote_volume
 
 
+def take_open_slots(items: list, limit: int, banned: set[str] | None = None) -> list:
+    """跳过本策略已强平的币，把开仓/持仓名额让给后面的可交易币。"""
+    blocked = banned or set()
+    out = []
+    for item in items:
+        inst_id = getattr(item, "inst_id", None)
+        if inst_id in blocked:
+            continue
+        out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def rank_candidates(
     candidates: list[RankingCandidate],
     limit: int,

@@ -30,7 +30,13 @@ from app.models.tables import (
     StrategyLedger,
     WaveLevel,
 )
-from app.ranking.engine import RankingCandidate, is_excluded_inst, is_liquid_enough, rank_candidates
+from app.ranking.engine import (
+    RankingCandidate,
+    is_excluded_inst,
+    is_liquid_enough,
+    rank_candidates,
+    take_open_slots,
+)
 from app.strategy.contract_size import contracts_from_notional
 from app.strategy.engine import CycleState, Intent, IntentKind, StrategyEngine, _spec_from_instrument
 from app.strategy.level_calculator import WaveLevelQuote
@@ -116,8 +122,10 @@ class RankingScanService:
         min_vol = self._min_quote_volume()
         ordered = rank_candidates(candidates, 50)
         liquid = [item for item in ordered if is_liquid_enough(item.quote_volume_est, min_vol)]
-        entry = liquid[: self.config.ranking_limit]
-        hold = liquid[:hold_n]
+        ledger = await self._ledger(session)
+        banned = await self._liquidated_inst_ids(session, ledger)
+        entry = take_open_slots(liquid, self.config.ranking_limit, banned)
+        hold = take_open_slots(liquid, hold_n, banned)
         raw_hold_ids = {item.inst_id for item in ordered[:hold_n]}
         snapshot = RankingSnapshot(
             scanned_at=now,
@@ -147,9 +155,7 @@ class RankingScanService:
             )
         control = await self._control(session)
         control.last_scan_at = now
-        ledger = await self._ledger(session)
         cycles = await self._load_active_cycles(session)
-        banned = await self._liquidated_inst_ids(session, ledger)
         intents = self.engine.on_ranking(
             entry,
             cycles,
@@ -231,8 +237,11 @@ class RankingScanService:
             row for row in usable if is_liquid_enough(D(str(row.quote_volume_est)), min_vol)
         ]
         hold_n = max(self.config.ranking_hold_limit, self.config.ranking_limit)
-        hold_rows = liquid_rows[:hold_n]
-        entry_rows = liquid_rows[: self.config.ranking_limit]
+        control = await self._control(session)
+        ledger = await self._ledger(session)
+        banned = await self._liquidated_inst_ids(session, ledger)
+        hold_rows = take_open_slots(liquid_rows, hold_n, banned)
+        entry_rows = take_open_slots(liquid_rows, self.config.ranking_limit, banned)
         raw_hold_ids = {row.inst_id for row in usable[:hold_n]}
 
         def _as_ranked(rows) -> list[RankingCandidate]:
@@ -262,19 +271,16 @@ class RankingScanService:
         ranked = _as_ranked(entry_rows)
         hold = _as_ranked(hold_rows)
         if not ranked:
-            ordered = rank_candidates(candidates, hold_n, min_quote_volume=min_vol)
-            ranked = ordered[: self.config.ranking_limit]
-            hold = ordered[:hold_n]
+            ordered = rank_candidates(candidates, max(hold_n * 2, 20), min_quote_volume=min_vol)
+            ranked = take_open_slots(ordered, self.config.ranking_limit, banned)
+            hold = take_open_slots(ordered, hold_n, banned)
             raw_hold_ids = {item.inst_id for item in rank_candidates(candidates, hold_n)}
         else:
             live_raw = rank_candidates(candidates, hold_n)
             if live_raw:
                 raw_hold_ids = {item.inst_id for item in live_raw}
-        control = await self._control(session)
-        ledger = await self._ledger(session)
         cycles = await self._load_active_cycles(session)
         now = utcnow()
-        banned = await self._liquidated_inst_ids(session, ledger)
         intents = self.engine.on_ranking(
             ranked[: self.config.ranking_limit],
             cycles,
@@ -332,9 +338,9 @@ class RankingScanService:
         ).all()
         now = utcnow()
         min_vol = self._min_quote_volume()
-        liquid_ranks = await self._latest_ranks(session, min_quote=min_vol)
-        raw_ranks = await self._latest_ranks(session)
         banned = await self._liquidated_inst_ids(session, ledger)
+        liquid_ranks = await self._latest_ranks(session, min_quote=min_vol, skip_ids=banned)
+        raw_ranks = await self._latest_ranks(session)
         hold_n = max(self.config.ranking_hold_limit, self.config.ranking_limit)
         for row in rows:
             price = prices.get(row.inst_id)
@@ -954,6 +960,7 @@ class RankingScanService:
         self,
         session: AsyncSession,
         min_quote: Decimal | None = None,
+        skip_ids: set[str] | None = None,
     ) -> dict[str, int]:
         snapshot = await session.scalar(
             select(RankingSnapshot).order_by(RankingSnapshot.scanned_at.desc()).limit(1)
@@ -973,6 +980,9 @@ class RankingScanService:
             ordered = [
                 row for row in ordered if is_liquid_enough(D(str(row.quote_volume_est)), min_quote)
             ]
+        blocked = skip_ids or set()
+        if blocked:
+            ordered = [row for row in ordered if row.inst_id not in blocked]
         return {row.inst_id: idx for idx, row in enumerate(ordered, start=1)}
 
     async def _cycle_state(

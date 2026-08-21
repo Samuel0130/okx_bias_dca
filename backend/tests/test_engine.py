@@ -474,6 +474,27 @@ def test_skips_open_after_forced_liquidation():
     assert any("已强平过此币" in i.reason for i in intents)
 
 
+def test_entry_slots_fill_with_next_coins_when_liquidated_not_in_ranked():
+    engine = StrategyEngine(demo_config())
+    ranked = [
+        _cand("ENA-USDT-SWAP", "30"),
+        _cand("BCH-USDT-SWAP", "20"),
+        _cand("ARB-USDT-SWAP", "15"),
+    ]
+    instruments = {row.inst_id: _inst(row.inst_id) for row in ranked}
+    intents = engine.on_ranking(
+        ranked,
+        [],
+        instruments,
+        Decimal("1000"),
+        False,
+        True,
+        banned_inst_ids={"DOGE-USDT-SWAP"},
+    )
+    created = [i.inst_id for i in intents if i.kind == IntentKind.CREATE_CYCLE]
+    assert created == ["ENA-USDT-SWAP", "BCH-USDT-SWAP", "ARB-USDT-SWAP"]
+
+
 def test_drops_watch_after_forced_liquidation():
     engine = StrategyEngine(demo_config())
     cycle = CycleState(
