@@ -67,6 +67,7 @@ class StrategyConfig(BaseModel):
     ranking_timeframe: str = "15m"
     ranking_metric: str = "change_24h"
     ranking_limit: int = 3
+    ranking_hold_limit: int = 10
     ranking_refresh_on_candle_close: bool = True
     execution_delay_seconds: int = 3
 
@@ -103,11 +104,12 @@ class StrategyConfig(BaseModel):
 
     stop_loss_enabled: bool = True
     stop_loss_after_last_level_pct: str = "3.33"
+    stop_loss_max_avg_drawdown_pct: str = "7.00"
 
     ranking_exit_no_position: str = "remove_from_watchlist"
-    ranking_exit_has_position: str = "continue_manage"
-    ranking_exit_allow_new_dca: bool = True
-    ranking_exit_force_close: bool = False
+    ranking_exit_has_position: str = "close_below_hold"
+    ranking_exit_allow_new_dca: bool = False
+    ranking_exit_force_close: bool = True
 
     allow_multiple_active_cycles_per_instrument: bool = False
 
@@ -160,7 +162,7 @@ def _nested(raw: dict[str, Any], *keys: str, default: Any = None) -> Any:
     return cursor
 
 
-STRATEGY_PROFILES = ("short", "wave")
+STRATEGY_PROFILES = ("short", "wave", "pullback")
 
 
 def load_strategy_config(path: str | Path, profile: str | None = None) -> StrategyConfig:
@@ -177,7 +179,12 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
     if profile_id not in STRATEGY_PROFILES:
         raise ValueError(f"未知策略档本: {profile_id}")
     overlay = ((raw.get("strategies") or {}).get(profile_id) or {})
-    profile_label = str(overlay.get("label") or ("短线" if profile_id == "short" else "波差"))
+    profile_label = str(
+        overlay.get(
+            "label",
+            {"short": "短线", "wave": "波差", "pullback": "回踩"}.get(profile_id, profile_id),
+        )
+    )
     margin_pct = str(
         overlay.get(
             "margin_pct_per_level",
@@ -212,6 +219,7 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         ranking_timeframe=_nested(raw, "ranking", "timeframe", default=confirmed.timeframe),
         ranking_metric=_nested(raw, "ranking", "metric", default="change_24h"),
         ranking_limit=int(_nested(raw, "ranking", "limit", default=confirmed.ranking_limit)),
+        ranking_hold_limit=int(_nested(raw, "ranking", "hold_limit", default=10)),
         ranking_refresh_on_candle_close=bool(
             _nested(raw, "ranking", "refresh_on_candle_close", default=True)
         ),
@@ -225,8 +233,12 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         ),
         strategy_name=profile_id,
         direction=_nested(raw, "strategy", "direction", default=hypothesis.direction),
-        entry_mode=_nested(raw, "entry", "mode", default=hypothesis.entry_mode),
-        pullback_pct=str(_nested(raw, "entry", "pullback_pct", default="1.00")),
+        entry_mode=str(
+            overlay.get("entry_mode", _nested(raw, "entry", "mode", default=hypothesis.entry_mode))
+        ),
+        pullback_pct=str(
+            overlay.get("pullback_pct", _nested(raw, "entry", "pullback_pct", default="1.00"))
+        ),
         leverage=str(_nested(raw, "account", "leverage", default=confirmed.leverage)),
         margin_mode=_nested(raw, "account", "margin_mode", default="isolated"),
         position_mode=_nested(raw, "account", "position_mode", default="long_short"),
@@ -267,17 +279,20 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         stop_loss_after_last_level_pct=str(
             _nested(raw, "stop_loss", "after_last_level_pct", default="3.33")
         ),
+        stop_loss_max_avg_drawdown_pct=str(
+            _nested(raw, "stop_loss", "max_avg_drawdown_pct", default="7.00")
+        ),
         ranking_exit_no_position=_nested(
             raw, "ranking_exit", "no_position", default="remove_from_watchlist"
         ),
         ranking_exit_has_position=_nested(
-            raw, "ranking_exit", "has_position", default="continue_manage"
+            raw, "ranking_exit", "has_position", default="close_below_hold"
         ),
         ranking_exit_allow_new_dca=bool(
-            _nested(raw, "ranking_exit", "allow_new_dca", default=True)
+            _nested(raw, "ranking_exit", "allow_new_dca", default=False)
         ),
         ranking_exit_force_close=bool(
-            _nested(raw, "ranking_exit", "force_close", default=False)
+            _nested(raw, "ranking_exit", "force_close", default=True)
         ),
         allow_multiple_active_cycles_per_instrument=bool(
             _nested(
@@ -320,9 +335,10 @@ def assert_decimal_fields(config: StrategyConfig) -> None:
         config.wave_gap_pct,
         config.leverage,
         config.margin_pct_per_level,
-        config.take_profit_target_pct,
+        config.pullback_pct,
         config.taker_fee_pct,
         config.take_profit_trail_pct,
         config.stop_loss_after_last_level_pct,
+        config.stop_loss_max_avg_drawdown_pct,
     ):
         D(field)

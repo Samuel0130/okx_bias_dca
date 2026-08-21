@@ -25,6 +25,12 @@ class RankingCandidate:
     inst_type: str
 
 
+def is_excluded_inst(inst_id: str) -> bool:
+    """OKX 模拟盘测试合约（TEST01 等）不参与涨幅榜和交易。"""
+    base = (inst_id or "").split("-", 1)[0].upper()
+    return base.startswith("TEST")
+
+
 def is_tradable_usdt_swap(
     inst_type: str,
     settle_ccy: str,
@@ -43,6 +49,7 @@ def rank_candidates(
         if is_tradable_usdt_swap(item.inst_type, item.settle_ccy, item.state)
         and item.last > ZERO
         and item.open_24h > ZERO
+        and not is_excluded_inst(item.inst_id)
     ]
     ordered = sorted(valid, key=lambda item: item.change_24h, reverse=True)
     return ordered[:limit]

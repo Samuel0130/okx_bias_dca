@@ -21,6 +21,7 @@ from app.models.tables import (
     StrategyLedger,
     WaveLevel,
 )
+from app.ranking.engine import is_excluded_inst
 from app.strategy.contract_size import InstrumentSpec, notional_of
 from app.strategy.state_machine import CycleStatus
 
@@ -38,7 +39,7 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
         rows = (
             await session.scalars(
                 select(RankingItem)
-                .where(RankingItem.snapshot_id == snapshot.id, RankingItem.selected.is_(True))
+                .where(RankingItem.snapshot_id == snapshot.id)
                 .order_by(RankingItem.rank)
             )
         ).all()
@@ -51,19 +52,23 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
             )
         ).all() if ledger is not None else []
         cycle_map = {c.inst_id: c for c in cycles}
-        for row in rows:
+        usable = [row for row in rows if not is_excluded_inst(row.inst_id)]
+        hold_n = max(int(config.ranking_hold_limit), int(config.ranking_limit))
+        entry_n = int(config.ranking_limit)
+        for idx, row in enumerate(usable[:hold_n], start=1):
             cycle = cycle_map.get(row.inst_id)
             items.append(
                 {
-                    "rank": row.rank,
+                    "rank": idx,
                     "instId": row.inst_id,
                     "change24h": str(row.change_24h),
                     "last": str(row.last_price),
                     "quoteVolumeEst": str(row.quote_volume_est),
                     "selectedAt": isoformat_z(snapshot.scanned_at),
+                    "selected": idx <= entry_n,
                     "hasPosition": bool(cycle and D(str(cycle.position_contracts)) > ZERO),
                     "currentLevel": cycle.current_level if cycle else 0,
-                    "status": cycle.status if cycle else "IDLE",
+                    "status": cycle.status if cycle else "WATCHING",
                 }
             )
 
@@ -110,10 +115,12 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
             "title": "涨幅榜策略·收益跟踪",
             "timeframe": config.confirmed.timeframe,
             "rankingLimit": config.confirmed.ranking_limit,
+            "rankingHoldLimit": config.ranking_hold_limit,
             "leverage": config.confirmed.leverage,
             "ledgerInitial": config.confirmed.ledger_initial_equity,
             "waveGapPct": config.confirmed.wave_gap_pct,
             "stopLossPct": config.stop_loss_after_last_level_pct,
+            "avgDrawdownPct": config.stop_loss_max_avg_drawdown_pct,
             "trailPct": config.take_profit_trail_pct,
             "trailEnabled": config.take_profit_trail_enabled,
             "trailMinLevels": config.take_profit_trail_min_levels,
@@ -168,9 +175,13 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
 async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[dict]:
     ledgers = {row.name: row for row in (await session.scalars(select(StrategyLedger))).all()}
     cards = []
+    meta = {
+        "short": ("短线", "入榜立刻开，每单权益 2%，单档"),
+        "wave": ("波差", "每档权益 3.33%，最多 4 档"),
+        "pullback": ("回踩", "入榜后回踩 1% 再开，每单 2%"),
+    }
     for profile_id in STRATEGY_PROFILES:
-        label = "短线" if profile_id == "short" else "波差"
-        subtitle = "每单权益 2%，单档不开加仓" if profile_id == "short" else "每档权益 3.33%，最多 10 档"
+        label, subtitle = meta[profile_id]
         led = ledgers.get(profile_id)
         initial = D(config.ledger_initial_equity_usdt)
         current = D(str(led.current_equity)) if led else initial
@@ -190,7 +201,13 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
                     (
                         await session.scalars(
                             select(StrategyCycle).where(
-                                StrategyCycle.status == CycleStatus.OPEN.value,
+                                StrategyCycle.status.in_(
+                                    [
+                                        CycleStatus.OPEN.value,
+                                        CycleStatus.WATCHING.value,
+                                        CycleStatus.ENTRY_PENDING.value,
+                                    ]
+                                ),
                                 StrategyCycle.ledger_id == led.id,
                             )
                         )

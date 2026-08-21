@@ -18,6 +18,7 @@ type Dashboard = {
     title: string;
     timeframe: string;
     rankingLimit: number;
+    rankingHoldLimit?: number;
     leverage: string;
     ledgerInitial: string;
     waveGapPct: string;
@@ -29,6 +30,7 @@ type Dashboard = {
     strategyReady?: boolean;
     lastError?: string | null;
     stopLossPct?: string;
+    avgDrawdownPct?: string;
     trailPct?: string;
     trailEnabled?: boolean;
     trailMinLevels?: number;
@@ -46,6 +48,7 @@ type Dashboard = {
     last: string;
     quoteVolumeEst: string;
     selectedAt: string;
+    selected?: boolean;
     hasPosition: boolean;
     currentLevel: number;
     status: string;
@@ -114,7 +117,7 @@ function symbolOf(instId: string): string {
 function closeReasonLabel(reason: string | null | undefined): string {
   if (!reason) return "";
   const map: Record<string, string> = {
-    take_profit: "止盈",
+    dropped_from_ranking: "掉出前十",
     trail_stop: "移动止损",
     stop_loss: "止损",
     exchange_forced_close: "强平",
@@ -183,7 +186,7 @@ export default function Page() {
   const [cycles, setCycles] = useState<Cycle[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [profile, setProfile] = useState<"short" | "wave">("short");
+  const [profile, setProfile] = useState<"short" | "wave" | "pullback">("short");
 
   async function reload() {
     try {
@@ -280,11 +283,13 @@ export default function Page() {
           <h1 className="text-2xl font-semibold tracking-wide">涨幅榜策略 · 收益跟踪</h1>
           <div className="mt-2 flex flex-wrap items-center gap-2 text-sm text-muted">
             <Badge>{data?.banner.timeframe || "15m"}</Badge>
-            <Badge>前{data?.banner.rankingLimit || 3}名</Badge>
+            <Badge>前{data?.banner.rankingLimit || 3}名开仓</Badge>
+            <Badge>前{data?.banner.rankingHoldLimit || 10}名持仓</Badge>
             <Badge>{data?.banner.leverage || 10}x</Badge>
             <Badge>每账本 {fmt(data?.banner.ledgerInitial || 1000, 0)}U</Badge>
             <Badge>波差{data?.banner.waveGapPct || "3.33"}%/档</Badge>
             <Badge>末档止损 {data?.banner.stopLossPct || "3.33"}%</Badge>
+            <Badge>均价止损 {data?.banner.avgDrawdownPct || "7.00"}%</Badge>
             <Badge>
               {data?.banner.trailEnabled === false
                 ? "止盈即平"
@@ -346,22 +351,23 @@ export default function Page() {
           </button>
         </div>
           <p className="mt-3 text-xs leading-6 text-muted">
-            点卡片切换短线 / 波差账本。两套策略共用涨幅榜前 3 名开新仓；已有持仓掉榜后继续管，同时持币数不设上限。短线每单 2% 单档；波差每档 3.33%、最多 10 档。最后一档成交后再跌 3.33% 整周期止损。净利 0.50% 后改为移动止损，按新高回撤 3.33%；波差要先补满 4 档才开始拖。名义 = 权益 × 开仓% × 杠杆。
+            点卡片切换短线 / 波差 / 回踩账本。三套策略共用涨幅榜：只对前 3 名开新仓，掉出前 10 市价收手；TEST 开头的模拟测试币不交易。短线入榜立刻开、每单 2%；回踩等价格相对入榜价跌 1% 再开；波差每档 3.33%、最多 4 档。打满档后再跌 3.33%，或相对均价回撤 7%，整周期市价止损。净利 0.50% 后改为移动止损，回撤 3.33%。
             {notice ? <span className="ml-2 text-accent">{notice}</span> : null}
           </p>
       </section>
 
-      <section className="grid grid-cols-1 md:grid-cols-2 gap-3">
+      <section className="grid grid-cols-1 md:grid-cols-3 gap-3">
         {(data?.profiles || [
-          { id: "short", label: "短线", title: "OKX · 短线", subtitle: "每单权益 2%，单档不开加仓", currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0 },
-          { id: "wave", label: "波差", title: "OKX · 波差", subtitle: "每档权益 3.33%，最多 10 档", currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0 },
+          { id: "short", label: "短线", title: "OKX · 短线", subtitle: "入榜立刻开，每单权益 2%，单档", currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0 },
+          { id: "wave", label: "波差", title: "OKX · 波差", subtitle: "每档权益 3.33%，最多 4 档", currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0 },
+          { id: "pullback", label: "回踩", title: "OKX · 回踩", subtitle: "入榜后回踩 1% 再开，每单 2%", currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0 },
         ]).map((card) => {
           const active = profile === card.id;
           return (
             <button
               key={card.id}
               type="button"
-              onClick={() => setProfile(card.id === "wave" ? "wave" : "short")}
+              onClick={() => setProfile(card.id as "short" | "wave" | "pullback")}
               className={`rounded-2xl border p-4 text-left transition ${
                 active ? "border-accent bg-accent/10" : "border-line bg-panel hover:border-accent/40"
               }`}
@@ -388,7 +394,7 @@ export default function Page() {
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div>
               <div className="text-sm text-muted">
-                OKX · {profile === "wave" ? "波差统计套利 · 每档权益 3.33%" : "涨幅榜短线 · 每单权益 2%"}
+                OKX · {profile === "wave" ? "波差统计套利 · 每档权益 3.33%" : profile === "pullback" ? "涨幅榜回踩 · 回踩 1% 再开" : "涨幅榜短线 · 入榜立刻开"}
               </div>
               <div className={`mt-1 text-3xl font-semibold ${pnlClass(ledger.pnlAmount)}`}>
                 {Number(ledger.pnlAmount) >= 0 ? "+" : ""}
@@ -424,7 +430,7 @@ export default function Page() {
 
       <section className="rounded-2xl border border-line bg-panel p-5">
         <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-base font-medium">OKX · {profile === "wave" ? "波差" : "短线"} · 收益曲线</h2>
+          <h2 className="text-base font-medium">OKX · {profile === "wave" ? "波差" : profile === "pullback" ? "回踩" : "短线"} · 收益曲线</h2>
           <div className={`text-lg font-semibold ${pnlClass(lastPct)}`}>{fmtPct(lastPct)}</div>
         </div>
         <div className="h-72">
@@ -518,7 +524,7 @@ export default function Page() {
           </div>
         </Card>
 
-        <Card title="当前涨幅榜">
+        <Card title="当前涨幅榜 · 只做前3，掉出前10收手">
           <table className="w-full text-sm">
             <thead className="text-muted">
               <tr>
@@ -531,16 +537,22 @@ export default function Page() {
               </tr>
             </thead>
             <tbody>
-              {(data?.ranking || []).map((row) => (
-                <tr key={row.instId} className="border-t border-line/80">
+              {(data?.ranking || []).map((row) => {
+                const entry = row.selected !== false && row.rank <= (data?.banner.rankingLimit || 3);
+                return (
+                <tr key={row.instId} className={`border-t border-line/80 ${entry ? "" : "text-muted"}`}>
                   <td className="py-2 text-muted">{row.rank}</td>
-                  <td className="font-medium">{symbolOf(row.instId)}</td>
-                  <td className="text-right text-accent">{fmtPct(row.change24h)}</td>
+                  <td className={entry ? "font-medium" : ""}>{symbolOf(row.instId)}</td>
+                  <td className={`text-right ${entry ? "text-accent" : ""}`}>{fmtPct(row.change24h)}</td>
                   <td className="text-right">{fmt(row.last, 6)}</td>
                   <td className="text-right">{row.hasPosition ? row.currentLevel : "-"}</td>
-                  <td className="text-right">{statusLabel(row.status)}</td>
+                  <td className="text-right">
+                    {entry ? "开仓" : "观察"}
+                    {row.hasPosition ? ` · ${statusLabel(row.status)}` : ""}
+                  </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </Card>

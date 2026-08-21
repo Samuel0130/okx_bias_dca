@@ -47,6 +47,14 @@ def stop_price_from_last_fill(last_price: Decimal, stop_pct: Decimal) -> Decimal
     return last_price * (ONE - pct_to_ratio(stop_pct))
 
 
+def stop_price_from_average(average_price: Decimal, drawdown_pct: Decimal) -> Decimal:
+    if average_price <= ZERO:
+        raise ValueError("均价必须为正")
+    if drawdown_pct <= ZERO:
+        raise ValueError("均价回撤止损必须为正")
+    return average_price * (ONE - pct_to_ratio(drawdown_pct))
+
+
 def trailing_stop_price(high_watermark: Decimal, trail_pct: Decimal, floor_price: Decimal) -> Decimal:
     """新高回撤 trail_pct，但止损不低于已锁定的止盈价。"""
     if high_watermark <= ZERO:

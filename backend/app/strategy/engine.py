@@ -6,8 +6,8 @@ from enum import StrEnum
 from uuid import uuid4
 
 from app.config.loader import StrategyConfig
-from app.core.decimal_utils import D, ZERO
-from app.ranking.engine import RankingCandidate
+from app.core.decimal_utils import D, ONE, ZERO, pct_to_ratio
+from app.ranking.engine import RankingCandidate, is_excluded_inst
 from app.strategy.contract_size import InstrumentSpec, contracts_from_notional
 from app.strategy.level_calculator import (
     WaveLevelQuote,
@@ -16,7 +16,14 @@ from app.strategy.level_calculator import (
 )
 from app.strategy.position_sizer import quote_position_size
 from app.strategy.state_machine import CycleStatus
-from app.strategy.take_profit import PositionLot, calculate_take_profit, stop_price_from_last_fill, trailing_stop_price
+from app.strategy.take_profit import (
+    PositionLot,
+    calculate_take_profit,
+    stop_price_from_average,
+    stop_price_from_last_fill,
+    trailing_stop_price,
+    weighted_average_price,
+)
 
 
 class IntentKind(StrEnum):
@@ -90,38 +97,53 @@ class StrategyEngine:
         equity: Decimal,
         stop_new_entries: bool,
         ws_ok: bool,
+        hold_ranked: list[RankingCandidate] | None = None,
+        last_by_inst: dict[str, Decimal] | None = None,
     ) -> list[Intent]:
         intents: list[Intent] = []
-        ranked_ids = {item.inst_id for item in ranked}
+        entry_ids = {item.inst_id for item in ranked if not is_excluded_inst(item.inst_id)}
+        hold_list = hold_ranked if hold_ranked is not None else ranked
+        hold_ids = {item.inst_id for item in hold_list if not is_excluded_inst(item.inst_id)}
+        prices = dict(last_by_inst or {})
+        for item in list(ranked) + list(hold_list):
+            prices.setdefault(item.inst_id, item.last)
         active_by_inst = {c.inst_id: c for c in cycles if c.status not in {CycleStatus.CLOSED}}
 
         for cycle in cycles:
             if cycle.status in {CycleStatus.CLOSED}:
                 continue
-            if cycle.inst_id in ranked_ids:
-                cycle.in_ranking = True
+            excluded = is_excluded_inst(cycle.inst_id)
+            if not excluded and cycle.inst_id in hold_ids:
+                cycle.in_ranking = cycle.inst_id in entry_ids
                 continue
             cycle.in_ranking = False
+            last_px = prices.get(cycle.inst_id)
             if (
                 cycle.status in {CycleStatus.WATCHING, CycleStatus.IDLE, CycleStatus.ENTRY_PENDING}
                 and cycle.current_filled() == 0
+                and not cycle.lots
             ):
+                reason = "测试币，停止观察" if excluded else "掉出前十且没有持仓，停止观察"
                 intents.append(
                     Intent(
                         IntentKind.DROP_WATCH,
                         cycle.inst_id,
-                        "掉出榜单且没有持仓，停止观察",
+                        reason,
                         {"cycle_id": cycle.cycle_id},
                     )
                 )
-            elif self.config.ranking_exit_force_close and cycle.current_filled() > 0:
+            elif cycle.lots or cycle.current_filled() > 0:
+                reason = "测试币禁止交易，市价平仓" if excluded else "跌出涨幅榜前十，市价收手"
+                payload = {
+                    "cycle_id": cycle.cycle_id,
+                    "close_reason": "dropped_from_ranking",
+                    "excluded": excluded,
+                }
+                if last_px is not None:
+                    payload["market_price"] = str(last_px)
+                    payload["mark_price"] = str(last_px)
                 intents.append(
-                    Intent(
-                        IntentKind.PAUSE_AND_ALERT,
-                        cycle.inst_id,
-                        "待验证规则 force_close=true，但默认不应因掉榜强平；已拦截为报警",
-                        {"cycle_id": cycle.cycle_id},
-                    )
+                    Intent(IntentKind.CLOSE_CYCLE, cycle.inst_id, reason, payload)
                 )
 
         if stop_new_entries:
@@ -135,6 +157,9 @@ class StrategyEngine:
 
         active_count = len([c for c in cycles if c.status not in {CycleStatus.CLOSED, CycleStatus.IDLE}])
         for item in ranked:
+            if is_excluded_inst(item.inst_id):
+                intents.append(Intent(IntentKind.SKIP, item.inst_id, "测试币不交易", {}))
+                continue
             existing = active_by_inst.get(item.inst_id)
             if existing is not None:
                 if not self.config.allow_multiple_active_cycles_per_instrument:
@@ -164,7 +189,7 @@ class StrategyEngine:
             if instrument is None:
                 intents.append(Intent(IntentKind.SKIP, item.inst_id, "缺少合约配置", {}))
                 continue
-            if self.config.entry_mode != "immediate_on_rank":
+            if self.config.entry_mode not in {"immediate_on_rank", "pullback_on_rank"}:
                 intents.append(
                     Intent(
                         IntentKind.SKIP,
@@ -174,6 +199,7 @@ class StrategyEngine:
                     )
                 )
                 continue
+            defer_entry = self.config.entry_mode == "pullback_on_rank"
             cycle_id = str(uuid4())
             short_id = cycle_id.replace("-", "")[:6].upper()
             spec = _spec_from_instrument(instrument)
@@ -198,15 +224,23 @@ class StrategyEngine:
             contracts = contracts_from_notional(
                 size.notional, item.last, spec, D(self.config.leverage)
             )
+            pullback_px = item.last * (ONE - pct_to_ratio(D(self.config.pullback_pct)))
+            reason = (
+                "进入前三后先观察，回踩再开仓"
+                if defer_entry
+                else "币种首次进入涨幅榜且无活动周期，按待验证规则 immediate_on_rank 开仓"
+            )
             intents.append(
                 Intent(
                     IntentKind.CREATE_CYCLE,
                     item.inst_id,
-                    "币种首次进入涨幅榜且无活动周期，按待验证规则 immediate_on_rank 开仓",
+                    reason,
                     {
                         "cycle_id": cycle_id,
                         "short_id": short_id,
                         "anchor_price": str(item.last),
+                        "pullback_price": str(pullback_px),
+                        "defer_entry": defer_entry,
                         "entry_rank": ranked.index(item) + 1,
                         "entry_change_24h": str(item.change_24h),
                         "levels": [
@@ -239,9 +273,28 @@ class StrategyEngine:
         if cycle.status in {CycleStatus.CLOSED, CycleStatus.PAUSED, CycleStatus.ERROR}:
             return intents
         if cycle.status == CycleStatus.WATCHING:
-            return intents
+            return self._pullback_entry_intents(cycle, market_price, mark_price, instrument, equity)
 
         filled = set(cycle.filled_levels) | set(getattr(cycle, "blocked_levels", set()) or set())
+        if cycle.status == CycleStatus.OPEN and cycle.lots and not cycle.trail_armed:
+            stop_px = self._effective_stop_price(cycle)
+            if stop_px is not None and min(market_price, mark_price) <= stop_px:
+                intents.append(
+                    Intent(
+                        IntentKind.CLOSE_CYCLE,
+                        cycle.inst_id,
+                        "触及止损（满档后再跌，或均价回撤碰到 10x 强平前）",
+                        {
+                            "cycle_id": cycle.cycle_id,
+                            "market_price": str(market_price),
+                            "mark_price": str(mark_price),
+                            "stop_loss_price": str(stop_px),
+                            "close_reason": "stop_loss",
+                        },
+                    )
+                )
+                return intents
+
         if cycle.status == CycleStatus.OPEN and cycle.lots and cycle.take_profit_price is not None:
             if self.config.take_profit_trail_enabled:
                 trail = self._trail_intents(cycle, market_price, mark_price)
@@ -267,29 +320,6 @@ class StrategyEngine:
                 )
                 return intents
 
-        if cycle.status == CycleStatus.OPEN and cycle.lots and self._stop_loss_hit(cycle, market_price, mark_price):
-            last_px = _last_filled_level_price(cycle)
-            stop_px = (
-                stop_price_from_last_fill(last_px, D(self.config.stop_loss_after_last_level_pct))
-                if last_px is not None
-                else market_price
-            )
-            intents.append(
-                Intent(
-                    IntentKind.CLOSE_CYCLE,
-                    cycle.inst_id,
-                    "最后一档后再跌触发止损",
-                    {
-                        "cycle_id": cycle.cycle_id,
-                        "market_price": str(market_price),
-                        "mark_price": str(mark_price),
-                        "stop_loss_price": str(stop_px),
-                        "close_reason": "stop_loss",
-                    },
-                )
-            )
-            return intents
-
         if cycle.status != CycleStatus.OPEN:
             return intents
         allow_dca = True
@@ -314,6 +344,8 @@ class StrategyEngine:
             ]
         for level in crossed:
             if level.level_number <= 1:
+                continue
+            if level.level_number > self.config.max_levels:
                 continue
             spec = _spec_from_instrument(instrument)
             size = quote_position_size(
@@ -350,22 +382,82 @@ class StrategyEngine:
             )
         return intents
 
+    def _pullback_entry_intents(
+        self,
+        cycle: CycleState,
+        market_price: Decimal,
+        mark_price: Decimal,
+        instrument: dict,
+        equity: Decimal,
+    ) -> list[Intent]:
+        if self.config.entry_mode != "pullback_on_rank":
+            return []
+        if not cycle.in_ranking:
+            return []
+        trigger = cycle.anchor_price * (ONE - pct_to_ratio(D(self.config.pullback_pct)))
+        if min(market_price, mark_price) > trigger:
+            return []
+        spec = _spec_from_instrument(instrument)
+        size = quote_position_size(
+            mode=self.config.sizing_mode,
+            equity=equity,
+            leverage=D(self.config.leverage),
+            margin_pct_per_level=D(self.config.margin_pct_per_level),
+            fixed_margin_usdt=D(self.config.fixed_margin_usdt),
+            fixed_notional_usdt=D(self.config.fixed_notional_usdt),
+            total_margin_pct=D(self.config.total_margin_pct),
+            ranking_limit=self.config.ranking_limit,
+        )
+        contracts = contracts_from_notional(size.notional, market_price, spec, D(self.config.leverage))
+        return [
+            Intent(
+                IntentKind.FILL_LEVEL,
+                cycle.inst_id,
+                "入榜后回踩到位，市价开第一档",
+                {
+                    "cycle_id": cycle.cycle_id,
+                    "level": 1,
+                    "action": "OPEN",
+                    "target_price": str(trigger),
+                    "market_price": str(market_price),
+                    "target_notional": str(size.notional),
+                    "contracts": str(contracts.contracts),
+                    "rejected": contracts.rejected,
+                    "reject_reason": contracts.reason,
+                    "actual_notional": str(contracts.actual_notional),
+                    "actual_margin": str(contracts.actual_margin),
+                },
+            )
+        ]
+
+    def _effective_stop_price(self, cycle: CycleState) -> Decimal | None:
+        if not self.config.stop_loss_enabled:
+            return None
+        if not cycle.filled_levels:
+            return None
+        stops: list[Decimal] = []
+        last_px = _last_filled_level_price(cycle)
+        if last_px is not None and max(cycle.filled_levels) >= self.config.max_levels:
+            stops.append(
+                stop_price_from_last_fill(last_px, D(self.config.stop_loss_after_last_level_pct))
+            )
+        avg_pct = D(self.config.stop_loss_max_avg_drawdown_pct or "0")
+        if avg_pct > ZERO and cycle.lots:
+            avg = weighted_average_price(cycle.lots)
+            stops.append(stop_price_from_average(avg, avg_pct))
+        if not stops:
+            return None
+        return max(stops)
+
     def _stop_loss_hit(
         self,
         cycle: CycleState,
         market_price: Decimal,
         mark_price: Decimal,
     ) -> bool:
-        if not self.config.stop_loss_enabled:
+        stop_px = self._effective_stop_price(cycle)
+        if stop_px is None:
             return False
-        if not cycle.filled_levels:
-            return False
-        if max(cycle.filled_levels) < self.config.max_levels:
-            return False
-        last_px = _last_filled_level_price(cycle)
-        if last_px is None:
-            return False
-        stop_px = stop_price_from_last_fill(last_px, D(self.config.stop_loss_after_last_level_pct))
         return min(market_price, mark_price) <= stop_px
 
     def _trail_intents(

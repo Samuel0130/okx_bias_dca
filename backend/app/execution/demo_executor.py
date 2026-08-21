@@ -16,6 +16,7 @@ from app.execution.guards import QuoteGuard, can_submit_market, request_exp_time
 from app.execution.order_state import DO_NOT_REPLACE, decide_place, map_okx_state
 from app.market.service import utcnow
 from app.models.tables import ControlState, InstrumentGuard, Order, StrategyCycle, WaveLevel
+from app.ranking.engine import is_excluded_inst
 from app.strategy.state_machine import CycleStatus
 
 
@@ -253,7 +254,14 @@ class DemoExecutor:
         if not ready:
             await _event(session, "order_blocked", cycle.inst_id, cycle.id, reason, {})
             return None
-        tag = "SL" if close_reason == "stop_loss" else ("TR" if close_reason == "trail_stop" else "TP")
+        if close_reason == "stop_loss":
+            tag = "SL"
+        elif close_reason == "trail_stop":
+            tag = "TR"
+        elif close_reason == "dropped_from_ranking":
+            tag = "RK"
+        else:
+            tag = "TP"
         cl_ord_id = make_cl_ord_id(cycle.short_id, tag, "CLOSE", 1)
         existing = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
         if existing and existing.status in DO_NOT_REPLACE:
@@ -303,7 +311,37 @@ class DemoExecutor:
                 return order
             _apply_remote(order, probed)
             return order
+        except OkxApiError as exc:
+            order.status = "REJECTED" if not exc.retryable else "FAILED"
+            order.raw_response_json = exc.payload
+            await _event(
+                session,
+                "order_rejected",
+                cycle.inst_id,
+                cycle.id,
+                str(exc),
+                {"action": "CLOSE", "clOrdId": cl_ord_id, "close_reason": close_reason},
+            )
+            qty = D(str(cycle.position_contracts or 0))
+            if is_excluded_inst(cycle.inst_id) or qty <= ZERO:
+                cycle.status = CycleStatus.CLOSED.value
+                cycle.close_reason = close_reason
+                cycle.closed_at = utcnow()
+                cycle.position_contracts = ZERO
+            return order
         row = data[0] if data else {}
+        if str(row.get("sCode", "0")) not in {"0", ""}:
+            order.status = "REJECTED"
+            order.raw_response_json = row
+            await _event(
+                session,
+                "order_rejected",
+                cycle.inst_id,
+                cycle.id,
+                str(row.get("sMsg") or row.get("sCode") or "交易所拒单"),
+                {"action": "CLOSE", "clOrdId": cl_ord_id},
+            )
+            return order
         order.exchange_order_id = row.get("ordId") or None
         order.status = "SUBMITTED"
         cycle.status = CycleStatus.CLOSING.value

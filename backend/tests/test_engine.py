@@ -69,6 +69,38 @@ def test_engine_opens_on_rank_once():
     assert any("同币已有活动周期" in i.reason for i in second)
 
 
+def test_pullback_watches_then_opens_on_dip():
+    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="pullback")
+    engine = StrategyEngine(config)
+    ranked = [_cand("AAA-USDT-SWAP", "20")]
+    instruments = {"AAA-USDT-SWAP": _inst("AAA-USDT-SWAP")}
+    first = engine.on_ranking(ranked, [], instruments, Decimal("1000"), False, True)
+    creates = [i for i in first if i.kind == IntentKind.CREATE_CYCLE]
+    assert len(creates) == 1
+    assert creates[0].payload["defer_entry"] is True
+    cycle = CycleState(
+        cycle_id=creates[0].payload["cycle_id"],
+        short_id=creates[0].payload["short_id"],
+        inst_id="AAA-USDT-SWAP",
+        status=CycleStatus.WATCHING,
+        anchor_price=D("100"),
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels=set(),
+        lots=[],
+        take_profit_price=None,
+        entry_rank=1,
+        entry_change_24h=D("20"),
+        in_ranking=True,
+    )
+    too_high = engine.on_price(cycle, D("99.5"), D("99.5"), instruments["AAA-USDT-SWAP"], Decimal("1000"))
+    assert not any(i.kind == IntentKind.FILL_LEVEL for i in too_high)
+    hit = engine.on_price(cycle, D("99"), D("99"), instruments["AAA-USDT-SWAP"], Decimal("1000"))
+    fills = [i for i in hit if i.kind == IntentKind.FILL_LEVEL]
+    assert len(fills) == 1
+    assert fills[0].payload["level"] == 1
+    assert fills[0].payload["action"] == "OPEN"
+
+
 def _wave_cycle(**kwargs) -> CycleState:
     levels = [
         WaveLevelQuote(1, D("100")),
@@ -108,7 +140,7 @@ def test_open_at_anchor_does_not_refill_level_one():
 
 
 def test_open_drop_triggers_level_two_only():
-    engine = StrategyEngine(demo_config())
+    engine = StrategyEngine(load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave"))
     cycle = _wave_cycle()
     intents = engine.on_price(cycle, D("96.67"), D("96.67"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
     fills = [i for i in intents if i.kind == IntentKind.FILL_LEVEL]
@@ -140,9 +172,9 @@ def test_entry_pending_drops_when_off_ranking():
 def test_off_ranking_holdings_do_not_block_new_top3():
     engine = StrategyEngine(demo_config())
     held = [
-        _wave_cycle(cycle_id="a", short_id="A", inst_id="OLD1-USDT-SWAP"),
-        _wave_cycle(cycle_id="b", short_id="B", inst_id="OLD2-USDT-SWAP"),
-        _wave_cycle(cycle_id="c", short_id="C", inst_id="OLD3-USDT-SWAP"),
+        _wave_cycle(cycle_id="a", short_id="A", inst_id="OLD1-USDT-SWAP", lots=[_lot()]),
+        _wave_cycle(cycle_id="b", short_id="B", inst_id="OLD2-USDT-SWAP", lots=[_lot()]),
+        _wave_cycle(cycle_id="c", short_id="C", inst_id="OLD3-USDT-SWAP", lots=[_lot()]),
     ]
     ranked = [
         _cand("NEW1-USDT-SWAP", "40"),
@@ -153,7 +185,42 @@ def test_off_ranking_holdings_do_not_block_new_top3():
     intents = engine.on_ranking(ranked, held, instruments, Decimal("1000"), False, True)
     created = [i.inst_id for i in intents if i.kind == IntentKind.CREATE_CYCLE]
     assert created == ["NEW1-USDT-SWAP", "NEW2-USDT-SWAP", "NEW3-USDT-SWAP"]
-    assert not any("max_active_instruments" in i.reason for i in intents)
+    closed = {i.inst_id for i in intents if i.kind == IntentKind.CLOSE_CYCLE}
+    assert closed == {"OLD1-USDT-SWAP", "OLD2-USDT-SWAP", "OLD3-USDT-SWAP"}
+    assert all(i.payload.get("close_reason") == "dropped_from_ranking" for i in intents if i.kind == IntentKind.CLOSE_CYCLE)
+
+
+def test_still_in_top10_is_held_not_closed():
+    engine = StrategyEngine(demo_config())
+    held = [_wave_cycle(cycle_id="a", short_id="A", inst_id="OLD1-USDT-SWAP", lots=[_lot()])]
+    ranked = [_cand("NEW1-USDT-SWAP", "40"), _cand("NEW2-USDT-SWAP", "30"), _cand("NEW3-USDT-SWAP", "20")]
+    hold = ranked + [_cand("OLD1-USDT-SWAP", "8")]
+    instruments = {row.inst_id: _inst(row.inst_id) for row in hold}
+    intents = engine.on_ranking(
+        ranked, held, instruments, Decimal("1000"), False, True, hold_ranked=hold
+    )
+    assert not any(i.kind == IntentKind.CLOSE_CYCLE for i in intents)
+    assert [i.inst_id for i in intents if i.kind == IntentKind.CREATE_CYCLE] == [
+        "NEW1-USDT-SWAP",
+        "NEW2-USDT-SWAP",
+        "NEW3-USDT-SWAP",
+    ]
+
+
+def test_test01_is_never_opened_and_open_position_is_closed():
+    engine = StrategyEngine(demo_config())
+    ranked = [_cand("TEST01-USDT-SWAP", "90"), _cand("AAA-USDT-SWAP", "20")]
+    instruments = {row.inst_id: _inst(row.inst_id) for row in ranked}
+    created = engine.on_ranking(ranked, [], instruments, Decimal("1000"), False, True)
+    assert not any(i.inst_id == "TEST01-USDT-SWAP" and i.kind == IntentKind.CREATE_CYCLE for i in created)
+    held = [_wave_cycle(inst_id="TEST01-USDT-SWAP", lots=[_lot()])]
+    intents = engine.on_ranking(
+        [_cand("AAA-USDT-SWAP", "20")], held, instruments, Decimal("1000"), False, True
+    )
+    closes = [i for i in intents if i.kind == IntentKind.CLOSE_CYCLE]
+    assert len(closes) == 1
+    assert closes[0].inst_id == "TEST01-USDT-SWAP"
+    assert closes[0].payload["close_reason"] == "dropped_from_ranking"
 
 
 def test_invalid_transition():
@@ -194,26 +261,30 @@ def test_short_does_not_stop_inside_gap():
 def test_wave_does_not_stop_before_last_level():
     config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave")
     engine = StrategyEngine(config)
-    levels = build_wave_levels(D("100"), D("3.33"), 10, "geometric", D("0.01"), "floor")
+    levels = build_wave_levels(D("100"), D("3.33"), 4, "geometric", D("0.01"), "floor")
+    lots = [
+        _lot("100"),
+        PositionLot(price=D("96.67"), contracts=D("1"), fee=D("0.05"), notional=D("96.67")),
+        PositionLot(price=D("93.45"), contracts=D("1"), fee=D("0.05"), notional=D("93.45")),
+    ]
     cycle = _wave_cycle(
         levels=levels,
-        filled_levels=set(range(1, 10)),
-        lots=[_lot()],
+        filled_levels={1, 2, 3},
+        lots=lots,
         take_profit_price=D("110"),
     )
-    px = levels[8].target_price * D("0.90")
-    intents = engine.on_price(cycle, px, px, _inst("AAA-USDT-SWAP"), Decimal("1000"))
+    intents = engine.on_price(cycle, D("94"), D("94"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
     assert not any(i.payload.get("close_reason") == "stop_loss" for i in intents)
 
 
-def test_wave_stops_after_level_ten():
+def test_wave_stops_after_level_four():
     config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave")
     engine = StrategyEngine(config)
-    levels = build_wave_levels(D("100"), D("3.33"), 10, "geometric", D("0.01"), "floor")
+    levels = build_wave_levels(D("100"), D("3.33"), 4, "geometric", D("0.01"), "floor")
     cycle = _wave_cycle(
         levels=levels,
-        filled_levels=set(range(1, 11)),
-        lots=[_lot()],
+        filled_levels={1, 2, 3, 4},
+        lots=[_lot("100"), _lot("96.67"), _lot("93.45"), _lot("90.34")],
         take_profit_price=D("110"),
     )
     stop = stop_price_from_last_fill(levels[-1].target_price, D("3.33"))
@@ -221,6 +292,39 @@ def test_wave_stops_after_level_ten():
     closes = [i for i in intents if i.kind == IntentKind.CLOSE_CYCLE]
     assert len(closes) == 1
     assert closes[0].payload["close_reason"] == "stop_loss"
+
+
+def test_wave_stops_on_avg_drawdown_before_liquidation():
+    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave")
+    engine = StrategyEngine(config)
+    levels = build_wave_levels(D("100"), D("3.33"), 4, "geometric", D("0.01"), "floor")
+    cycle = _wave_cycle(
+        levels=levels,
+        filled_levels={1},
+        lots=[_lot("100")],
+        take_profit_price=D("110"),
+    )
+    intents = engine.on_price(cycle, D("93"), D("93"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
+    closes = [i for i in intents if i.kind == IntentKind.CLOSE_CYCLE]
+    assert len(closes) == 1
+    assert closes[0].payload["close_reason"] == "stop_loss"
+
+
+def test_wave_still_dcas_inside_avg_stop():
+    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave")
+    engine = StrategyEngine(config)
+    levels = build_wave_levels(D("100"), D("3.33"), 4, "geometric", D("0.01"), "floor")
+    cycle = _wave_cycle(
+        levels=levels,
+        filled_levels={1},
+        lots=[_lot("100")],
+        take_profit_price=D("110"),
+    )
+    intents = engine.on_price(cycle, D("96.67"), D("96.67"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
+    assert not any(i.kind == IntentKind.CLOSE_CYCLE for i in intents)
+    fills = [i for i in intents if i.kind == IntentKind.FILL_LEVEL]
+    assert len(fills) == 1
+    assert fills[0].payload["level"] == 2
 
 
 def test_take_profit_arms_trail_instead_of_closing():

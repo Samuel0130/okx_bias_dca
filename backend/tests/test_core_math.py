@@ -76,6 +76,72 @@ def test_ranking_top10_and_filters():
     assert all(x.settle_ccy == "USDT" for x in ranked)
 
 
+def test_rank_skips_okx_test_instruments():
+    items = [
+        RankingCandidate(
+            inst_id="TEST01-USDT-SWAP",
+            last=D("1"),
+            open_24h=D("1"),
+            change_24h=D("999"),
+            vol_24h=D("1"),
+            vol_ccy_24h=D("1"),
+            quote_volume_est=D("10"),
+            ts_ms=1,
+            state="live",
+            settle_ccy="USDT",
+            inst_type="SWAP",
+        ),
+        RankingCandidate(
+            inst_id="AAA-USDT-SWAP",
+            last=D("1"),
+            open_24h=D("1"),
+            change_24h=D("10"),
+            vol_24h=D("1"),
+            vol_ccy_24h=D("1"),
+            quote_volume_est=D("10"),
+            ts_ms=1,
+            state="live",
+            settle_ccy="USDT",
+            inst_type="SWAP",
+        ),
+    ]
+    ranked = rank_candidates(items, 10)
+    assert [x.inst_id for x in ranked] == ["AAA-USDT-SWAP"]
+
+
+def test_rank_skips_okx_test_instruments():
+    items = [
+        RankingCandidate(
+            inst_id="TEST01-USDT-SWAP",
+            last=D("1"),
+            open_24h=D("1"),
+            change_24h=D("999"),
+            vol_24h=D("1"),
+            vol_ccy_24h=D("1"),
+            quote_volume_est=D("10"),
+            ts_ms=1,
+            state="live",
+            settle_ccy="USDT",
+            inst_type="SWAP",
+        ),
+        RankingCandidate(
+            inst_id="AAA-USDT-SWAP",
+            last=D("1"),
+            open_24h=D("1"),
+            change_24h=D("10"),
+            vol_24h=D("1"),
+            vol_ccy_24h=D("1"),
+            quote_volume_est=D("10"),
+            ts_ms=1,
+            state="live",
+            settle_ccy="USDT",
+            inst_type="SWAP",
+        ),
+    ]
+    ranked = rank_candidates(items, 10)
+    assert [x.inst_id for x in ranked] == ["AAA-USDT-SWAP"]
+
+
 def test_linear_levels():
     p2 = calculate_level_price(D("100"), D("3.33"), 2, "linear")
     assert p2 == D("96.67")

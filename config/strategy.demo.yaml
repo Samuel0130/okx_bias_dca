@@ -19,7 +19,7 @@ confirmed:
   leverage: "10"
   ledger_initial_equity: "1000"
   wave_gap_pct: "3.33"
-  max_wave_levels: 10
+  max_wave_levels: 4
 
 hypothesis:
   entry_mode: immediate_on_rank
@@ -27,14 +27,15 @@ hypothesis:
   sizing_mode: equity_margin_pct
   margin_pct_per_level: "2.00"
   take_profit_pct: "0.50"
-  drop_from_ranking_behavior: manage_existing_only
+  drop_from_ranking_behavior: close_below_hold
   allow_multiple_active_cycles_per_instrument: false
   direction: long_only
 
-# 短线 / 波差两套独立账本，共用涨幅榜，互不共用仓位记账。
+# 短线 / 波差 / 回踩三套独立账本，共用涨幅榜，互不共用仓位记账。
 strategies:
   short:
     label: 短线
+    entry_mode: immediate_on_rank
     margin_pct_per_level: "2.00"
     total_margin_pct: "2.00"
     max_levels: 1
@@ -42,11 +43,21 @@ strategies:
     trail_min_filled_levels: 1
   wave:
     label: 波差
+    entry_mode: immediate_on_rank
     margin_pct_per_level: "3.33"
     total_margin_pct: "3.33"
-    max_levels: 10
-    max_levels_per_instrument: 10
+    max_levels: 4
+    max_levels_per_instrument: 4
     trail_min_filled_levels: 4
+  pullback:
+    label: 回踩
+    entry_mode: pullback_on_rank
+    pullback_pct: "1.00"
+    margin_pct_per_level: "2.00"
+    total_margin_pct: "2.00"
+    max_levels: 1
+    max_levels_per_instrument: 1
+    trail_min_filled_levels: 1
 
 ledger:
   initial_equity_usdt: "1000"
@@ -59,6 +70,7 @@ ranking:
   timeframe: 15m
   metric: change_24h
   limit: 3
+  hold_limit: 10
   refresh_on_candle_close: true
   execution_delay_seconds: 3
 
@@ -102,14 +114,16 @@ take_profit:
 
 stop_loss:
   enabled: true
-  # 短线 1 档、波差 10 档都打满后，再跌这么多（相对最后一档价格）就整周期市价止损。
+  # 打满当前档数后再跌这么多（相对最后一档）就整周期市价止损。
   after_last_level_pct: "3.33"
+  # 相对持仓均价再跌这么多也止损。10x 逐仓大约 10% 强平，7% 先平掉。
+  max_avg_drawdown_pct: "7.00"
 
 ranking_exit:
   no_position: remove_from_watchlist
-  has_position: continue_manage
-  allow_new_dca: true
-  force_close: false
+  has_position: close_below_hold
+  allow_new_dca: false
+  force_close: true
 
 cycle:
   allow_multiple_active_cycles_per_instrument: false
@@ -128,7 +142,7 @@ retry:
   jitter: true
 
 risk:
-  # 0 = 不限制同时持币数。新开仓仍只看涨幅榜前 N 名；掉榜旧仓继续管，不挡新前三开仓。
+  # 0 = 不限制同时持币数。新开仓只看前 3；掉出前 10 市价平掉。
   max_active_instruments: 0
   max_levels_per_instrument: 1
   max_total_margin_pct: "100"

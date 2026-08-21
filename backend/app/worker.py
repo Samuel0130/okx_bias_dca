@@ -124,7 +124,7 @@ async def main() -> None:
             config,
             executor=DemoExecutor(client, config) if config.execution_phase == "demo_order" else None,
         )
-        for config in (profiles["short"], profiles["wave"])
+        for config in profiles.values()
     ]
 
     ws_task = None
@@ -139,12 +139,15 @@ async def main() -> None:
             factory = get_session_factory()
             async with factory() as session:
                 for service in services:
-                    closed = await service.close_unsubmitted_cycles(session)
-                    created = await service.process_latest_ranking(session)
-                    print(
-                        f"{service.config.profile_label}: 关闭理论周期 {closed} 个，提交开仓意图 {created} 个",
-                        flush=True,
-                    )
+                    try:
+                        closed = await service.close_unsubmitted_cycles(session)
+                        created = await service.process_latest_ranking(session)
+                        print(
+                            f"{service.config.profile_label}: 关闭理论周期 {closed} 个，提交开仓意图 {created} 个",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(f"{service.config.profile_label}: 启动扫描失败 {exc}", flush=True)
 
     scheduler = AsyncIOScheduler(timezone="UTC")
 
