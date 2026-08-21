@@ -1,0 +1,22 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body {
+  min-height: 100%;
+  background: radial-gradient(1200px 600px at 10% -10%, #16324d 0%, transparent 55%),
+    radial-gradient(900px 500px at 100% 0%, #10263a 0%, transparent 50%),
+    #0b1220;
+  color: #e8f1fb;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+
+input,
+button {
+  font: inherit;
+}
+
+table {
+  border-collapse: collapse;
+}

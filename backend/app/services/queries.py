@@ -1,0 +1,355 @@
+from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config.loader import STRATEGY_PROFILES, StrategyConfig
+from app.core.scheduler_time import current_closed_candle_open
+from app.core.decimal_utils import D, ZERO
+from app.market.service import isoformat_z
+from app.metrics.calculator import profit_factor, win_rate
+from app.models.tables import (
+    ControlState,
+    EquitySnapshot,
+    Fill,
+    InstrumentMetadata,
+    Order,
+    RankingItem,
+    RankingSnapshot,
+    StrategyCycle,
+    StrategyEvent,
+    StrategyLedger,
+    WaveLevel,
+)
+from app.strategy.contract_size import InstrumentSpec, notional_of
+from app.strategy.state_machine import CycleStatus
+
+
+async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> dict:
+    ledger = await session.scalar(
+        select(StrategyLedger).where(StrategyLedger.name == config.strategy_name)
+    )
+    control = await session.get(ControlState, "global")
+    snapshot = await session.scalar(
+        select(RankingSnapshot).order_by(RankingSnapshot.scanned_at.desc()).limit(1)
+    )
+    items = []
+    if snapshot is not None:
+        rows = (
+            await session.scalars(
+                select(RankingItem)
+                .where(RankingItem.snapshot_id == snapshot.id, RankingItem.selected.is_(True))
+                .order_by(RankingItem.rank)
+            )
+        ).all()
+        cycles = (
+            await session.scalars(
+                select(StrategyCycle).where(
+                    StrategyCycle.status.notin_([CycleStatus.CLOSED.value]),
+                    *([StrategyCycle.ledger_id == ledger.id] if ledger is not None else []),
+                )
+            )
+        ).all() if ledger is not None else []
+        cycle_map = {c.inst_id: c for c in cycles}
+        for row in rows:
+            cycle = cycle_map.get(row.inst_id)
+            items.append(
+                {
+                    "rank": row.rank,
+                    "instId": row.inst_id,
+                    "change24h": str(row.change_24h),
+                    "last": str(row.last_price),
+                    "quoteVolumeEst": str(row.quote_volume_est),
+                    "selectedAt": isoformat_z(snapshot.scanned_at),
+                    "hasPosition": bool(cycle and D(str(cycle.position_contracts)) > ZERO),
+                    "currentLevel": cycle.current_level if cycle else 0,
+                    "status": cycle.status if cycle else "IDLE",
+                }
+            )
+
+    closed = []
+    if ledger is not None:
+        closed = (
+            await session.scalars(
+                select(StrategyCycle).where(
+                    StrategyCycle.status == CycleStatus.CLOSED.value,
+                    StrategyCycle.ledger_id == ledger.id,
+                )
+            )
+        ).all()
+    profitable = [c for c in closed if D(str(c.realized_pnl)) - D(str(c.total_fee)) > ZERO]
+    gross_profit = sum(
+        (max(D(str(c.realized_pnl)) - D(str(c.total_fee)), ZERO) for c in closed),
+        ZERO,
+    )
+    gross_loss = sum(
+        (abs(min(D(str(c.realized_pnl)) - D(str(c.total_fee)), ZERO)) for c in closed),
+        ZERO,
+    )
+    pf = profit_factor(gross_profit, gross_loss)
+    wr = win_rate(len(profitable), len(closed))
+
+    initial = D(str(ledger.initial_equity)) if ledger else D(config.ledger_initial_equity_usdt)
+    current = D(str(ledger.current_equity)) if ledger else initial
+    pnl = current - initial
+    open_positions = 0
+    if ledger is not None:
+        open_positions = len(
+            (
+                await session.scalars(
+                    select(StrategyCycle).where(
+                        StrategyCycle.status == CycleStatus.OPEN.value,
+                        StrategyCycle.ledger_id == ledger.id,
+                    )
+                )
+            ).all()
+        )
+
+    return {
+        "banner": {
+            "title": "涨幅榜策略·收益跟踪",
+            "timeframe": config.confirmed.timeframe,
+            "rankingLimit": config.confirmed.ranking_limit,
+            "leverage": config.confirmed.leverage,
+            "ledgerInitial": config.confirmed.ledger_initial_equity,
+            "waveGapPct": config.confirmed.wave_gap_pct,
+            "tradingEnvLabel": "OKX 模拟盘",
+            "tradingEnv": "demo",
+            "wsConnected": bool(control.ws_connected) if control else False,
+            "lastScanAt": isoformat_z(control.last_scan_at) if control else None,
+            "executionPhase": config.execution_phase,
+            "startedAt": isoformat_z(ledger.started_at) if ledger else None,
+            "strategyReady": bool(control.strategy_ready) if control else False,
+            "lastReconcileAt": isoformat_z(control.last_reconcile_at) if control else None,
+            "lastError": control.last_error if control else None,
+            "profileId": config.profile_id,
+            "profileLabel": config.profile_label,
+        },
+        "config": config.public_view(),
+        "profiles": await profile_cards(session, config),
+        "ledger": None
+        if ledger is None
+        else {
+            "currentEquity": str(ledger.current_equity),
+            "pnlAmount": str(pnl),
+            "pnlPct": str((pnl / initial) * D("100") if initial else ZERO),
+            "realizedPnl": str(ledger.realized_pnl),
+            "unrealizedPnl": str(ledger.unrealized_pnl),
+            "totalFee": str(ledger.total_fee),
+            "funding": str(ledger.total_funding),
+            "winRate": None if wr is None else str(wr),
+            "winCount": len(profitable),
+            "closedCount": len(closed),
+            "profitFactor": None if pf is None and gross_loss == ZERO and gross_profit > ZERO else (None if pf is None else str(pf)),
+            "profitFactorInfinite": pf is None and gross_profit > ZERO and gross_loss == ZERO,
+            "maxDrawdown": str(ledger.max_drawdown),
+            "openPositions": open_positions,
+            "usedMargin": str(ledger.used_margin),
+            "positionNotional": str(ledger.position_notional),
+            "effectiveLeverage": str(
+                D(str(ledger.position_notional)) / D(str(ledger.current_equity))
+                if D(str(ledger.current_equity)) > ZERO
+                else ZERO
+            ),
+        },
+        "ranking": items,
+        "control": {
+            "stopNewEntries": bool(control.stop_new_entries) if control else False,
+            "pauseAll": bool(control.pause_all) if control else False,
+        },
+    }
+
+
+async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[dict]:
+    ledgers = {row.name: row for row in (await session.scalars(select(StrategyLedger))).all()}
+    cards = []
+    for profile_id in STRATEGY_PROFILES:
+        label = "短线" if profile_id == "short" else "波差"
+        subtitle = "每单权益 2%，单档不开加仓" if profile_id == "short" else "每档权益 3.33%，最多 10 档"
+        led = ledgers.get(profile_id)
+        initial = D(config.ledger_initial_equity_usdt)
+        current = D(str(led.current_equity)) if led else initial
+        pnl = current - initial
+        cards.append(
+            {
+                "id": profile_id,
+                "label": label,
+                "title": f"OKX · {label}",
+                "subtitle": subtitle,
+                "currentEquity": str(current),
+                "pnlAmount": str(pnl),
+                "pnlPct": str((pnl / initial) * D("100") if initial else ZERO),
+                "openPositions": 0
+                if led is None
+                else len(
+                    (
+                        await session.scalars(
+                            select(StrategyCycle).where(
+                                StrategyCycle.status == CycleStatus.OPEN.value,
+                                StrategyCycle.ledger_id == led.id,
+                            )
+                        )
+                    ).all()
+                ),
+            }
+        )
+    return cards
+
+
+async def _ledger_id(session: AsyncSession, profile: str) -> str | None:
+    row = await session.scalar(select(StrategyLedger).where(StrategyLedger.name == profile))
+    return None if row is None else row.id
+
+
+async def list_fills(session: AsyncSession, limit: int = 200, profile: str = "short") -> list[dict]:
+    ledger_id = await _ledger_id(session, profile)
+    if ledger_id is None:
+        return []
+    rows = (
+        await session.scalars(
+            select(Fill)
+            .join(Order, Fill.order_id == Order.id)
+            .join(StrategyCycle, Order.cycle_id == StrategyCycle.id)
+            .where(StrategyCycle.ledger_id == ledger_id)
+            .order_by(Fill.fill_time.desc())
+            .limit(limit)
+        )
+    ).all()
+    return [
+        {
+            "fillId": row.fill_id,
+            "time": isoformat_z(row.fill_time),
+            "instId": row.inst_id,
+            "side": row.side,
+            "price": str(row.price),
+            "size": str(row.size),
+            "fee": str(row.fee),
+            "realizedPnl": str(row.realized_pnl),
+            "clientOrderId": row.client_order_id,
+            "exchangeOrderId": row.exchange_order_id,
+        }
+        for row in rows
+    ]
+
+
+async def list_events(session: AsyncSession, limit: int = 200) -> list[dict]:
+    rows = (
+        await session.scalars(
+            select(StrategyEvent).order_by(StrategyEvent.created_at.desc()).limit(limit)
+        )
+    ).all()
+    return [
+        {
+            "time": isoformat_z(row.created_at),
+            "event": row.event,
+            "instId": row.inst_id,
+            "cycleId": row.cycle_id,
+            "reason": row.reason,
+            "payload": row.payload_json,
+        }
+        for row in rows
+    ]
+
+
+async def list_equity(session: AsyncSession, limit: int = 500, profile: str = "short") -> list[dict]:
+    ledger_id = await _ledger_id(session, profile)
+    if ledger_id is None:
+        return []
+    rows = (
+        await session.scalars(
+            select(EquitySnapshot)
+            .where(EquitySnapshot.ledger_id == ledger_id)
+            .order_by(EquitySnapshot.captured_at.asc())
+        )
+    ).all()
+    sampled: dict[str, EquitySnapshot] = {}
+    order: list[str] = []
+    for row in rows:
+        key = current_closed_candle_open(row.captured_at).isoformat()
+        if key not in sampled:
+            order.append(key)
+        sampled[key] = row
+    picked = [sampled[key] for key in order]
+    if len(picked) > limit:
+        picked = picked[-limit:]
+    return [
+        {
+            "time": isoformat_z(row.captured_at),
+            "equity": str(row.equity),
+            "realizedEquity": str(row.realized_equity),
+            "unrealizedPnl": str(row.unrealized_pnl),
+            "drawdown": str(row.drawdown),
+            "usedMargin": str(row.used_margin),
+        }
+        for row in picked
+    ]
+
+
+async def list_cycles(session: AsyncSession, profile: str = "short") -> list[dict]:
+    ledger_id = await _ledger_id(session, profile)
+    if ledger_id is None:
+        return []
+    rows = (
+        await session.scalars(
+            select(StrategyCycle)
+            .where(StrategyCycle.ledger_id == ledger_id)
+            .order_by(StrategyCycle.started_at.desc())
+        )
+    ).all()
+    result = []
+    for row in rows:
+        levels = (
+            await session.scalars(
+                select(WaveLevel)
+                .where(WaveLevel.cycle_id == row.id)
+                .order_by(WaveLevel.level_number)
+            )
+        ).all()
+        inst = await session.get(InstrumentMetadata, row.inst_id)
+        margin = None
+        notional = None
+        qty = D(str(row.position_contracts or "0"))
+        if inst is not None and row.average_price is not None and qty > ZERO:
+            spec = InstrumentSpec(
+                inst_id=inst.inst_id,
+                ct_val=D(inst.ct_val),
+                ct_mult=D(inst.ct_mult),
+                ct_type=inst.ct_type or "linear",
+                lot_sz=D(inst.lot_sz),
+                min_sz=D(inst.min_sz),
+                tick_sz=D(inst.tick_sz),
+            )
+            notional = notional_of(qty, D(str(row.average_price)), spec)
+            lever = D(str((row.config_snapshot_json or {}).get("leverage") or "10"))
+            margin = notional / lever if lever > ZERO else notional
+        result.append(
+            {
+                "id": row.id,
+                "shortId": row.short_id,
+                "instId": row.inst_id,
+                "status": row.status,
+                "entryRank": row.entry_rank,
+                "anchorPrice": str(row.anchor_price),
+                "averagePrice": None if row.average_price is None else str(row.average_price),
+                "takeProfitPrice": None if row.take_profit_price is None else str(row.take_profit_price),
+                "currentLevel": row.current_level,
+                "positionContracts": str(row.position_contracts),
+                "margin": None if margin is None else str(margin),
+                "notional": None if notional is None else str(notional),
+                "realizedPnl": str(row.realized_pnl),
+                "totalFee": str(row.total_fee),
+                "closeReason": row.close_reason,
+                "startedAt": isoformat_z(row.started_at),
+                "closedAt": isoformat_z(row.closed_at),
+                "levels": [
+                    {
+                        "level": lv.level_number,
+                        "targetPrice": str(lv.target_price),
+                        "status": lv.status,
+                        "fillAvgPrice": None if lv.fill_avg_price is None else str(lv.fill_avg_price),
+                    }
+                    for lv in levels
+                ],
+            }
+        )
+    return result

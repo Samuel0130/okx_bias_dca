@@ -1,0 +1,436 @@
+from __future__ import annotations
+
+import asyncio
+from decimal import Decimal
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config.loader import StrategyConfig
+from app.core.decimal_utils import D, ZERO
+from app.core.retry import with_backoff
+from app.exchange.base import ExchangeClient
+from app.exchange.errors import OkxApiError
+from app.exchange.leverage import leverage_body
+from app.execution.client_order_id import make_cl_ord_id
+from app.execution.guards import QuoteGuard, can_submit_market, request_exp_time_ms
+from app.execution.order_state import DO_NOT_REPLACE, decide_place, map_okx_state
+from app.market.service import utcnow
+from app.models.tables import ControlState, InstrumentGuard, Order, StrategyCycle, WaveLevel
+from app.strategy.state_machine import CycleStatus
+
+
+class DemoExecutor:
+    """幂等模拟盘执行器。API 成功只表示交易所接受请求，不代表成交。"""
+
+    def __init__(self, client: ExchangeClient, config: StrategyConfig) -> None:
+        self.client = client
+        self.config = config
+        self._tp_locks: dict[str, asyncio.Lock] = {}
+        self._leverage_ok: set[str] = set()
+
+    def _lock(self, cycle_id: str) -> asyncio.Lock:
+        if cycle_id not in self._tp_locks:
+            self._tp_locks[cycle_id] = asyncio.Lock()
+        return self._tp_locks[cycle_id]
+
+    async def _halt_unfillable(self, session: AsyncSession, cycle: StrategyCycle, reason: str) -> None:
+        """硬拒单后停该交易对，并释放空周期占用的名额，避免每 2 秒重试。"""
+        guard = await session.get(InstrumentGuard, cycle.inst_id)
+        if guard is None:
+            session.add(InstrumentGuard(inst_id=cycle.inst_id, halted=True, reason=reason))
+        else:
+            guard.halted = True
+            guard.reason = reason
+        if D(str(cycle.position_contracts or "0")) > ZERO:
+            return
+        cycle.status = CycleStatus.CLOSED.value
+        cycle.close_reason = "exchange_rejected"
+        cycle.closed_at = utcnow()
+        await _event(session, "cycle_abandoned", cycle.inst_id, cycle.id, "交易所拒单，关闭空周期并暂停该交易对", {})
+
+    async def ensure_ready(self, session: AsyncSession) -> tuple[bool, str]:
+        control = await session.get(ControlState, "global")
+        if control is None or not control.strategy_ready:
+            return False, "尚未完成对账，禁止下单"
+        if self.config.execution_phase == "demo_order" and not control.ws_connected:
+            return False, "WebSocket 断线，暂停新增订单"
+        if control.pause_all:
+            return False, "策略已暂停"
+        return True, "ok"
+
+    async def ensure_leverage(self, inst_id: str) -> None:
+        if inst_id in self._leverage_ok:
+            return
+        pos_side = "long"
+        body = leverage_body(
+            inst_id,
+            self.config.leverage,
+            self.config.margin_mode,
+            self.config.position_mode,
+            pos_side,
+        )
+        await with_backoff(
+            lambda: self.client.set_leverage(
+                body["instId"],
+                body["lever"],
+                body["mgnMode"],
+                body.get("posSide"),
+            ),
+            max_attempts=self.config.retry_max_attempts,
+            initial_delay_ms=self.config.retry_initial_delay_ms,
+            max_delay_ms=self.config.retry_max_delay_ms,
+            jitter=self.config.retry_jitter,
+        )
+        info = await self.client.get_leverage_info(inst_id, self.config.margin_mode)
+        matched = False
+        for row in info:
+            if str(row.get("lever")) == str(self.config.leverage):
+                if not row.get("posSide") or row.get("posSide") in {pos_side, "net"}:
+                    matched = True
+                    break
+        if not matched:
+            raise RuntimeError(f"杠杆设置失败或未生效: {inst_id}")
+        self._leverage_ok.add(inst_id)
+
+    async def place_level(
+        self,
+        session: AsyncSession,
+        cycle: StrategyCycle,
+        level_number: int,
+        contracts: Decimal,
+        quote: QuoteGuard,
+        action: str = "OPEN",
+    ) -> Order | None:
+        ready, reason = await self.ensure_ready(session)
+        if not ready:
+            await _event(session, "order_blocked", cycle.inst_id, cycle.id, reason, {})
+            return None
+        guard = await session.get(InstrumentGuard, cycle.inst_id)
+        if guard and guard.halted:
+            await _event(session, "order_blocked", cycle.inst_id, cycle.id, guard.reason, {})
+            return None
+        ok, why = can_submit_market(
+            quote,
+            max_quote_age_ms=self.config.max_quote_age_ms,
+            max_slippage_pct=D(self.config.max_slippage_pct),
+        )
+        if not ok:
+            await _event(session, "order_blocked", cycle.inst_id, cycle.id, why, {"level": level_number})
+            return None
+        level = await session.scalar(
+            select(WaveLevel).where(
+                WaveLevel.cycle_id == cycle.id,
+                WaveLevel.level_number == level_number,
+            )
+        )
+        if level is None or level.status == "FILLED":
+            return None
+        if level_number <= 1 and action == "DCA":
+            await _event(
+                session,
+                "order_blocked",
+                cycle.inst_id,
+                cycle.id,
+                "第一档只能由入榜开仓下单，禁止价格轮询再补一笔",
+                {"level": level_number, "action": action},
+            )
+            return None
+        live = await session.scalar(
+            select(Order).where(
+                Order.level_id == level.id,
+                Order.status.in_(["SUBMITTING", "SUBMITTED", "PARTIALLY_FILLED", "FILLED", "UNKNOWN"]),
+            )
+        )
+        if live is not None:
+            await _event(
+                session,
+                "order_idempotent_skip",
+                cycle.inst_id,
+                cycle.id,
+                "该档已有在途或成交订单，禁止再下一笔",
+                {"level": level_number, "clOrdId": live.client_order_id, "status": live.status},
+            )
+            return live
+        cl_ord_id = make_cl_ord_id(cycle.short_id, f"L{level_number:02d}", action, 1)
+        existing = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
+        remote = await self.client.get_order(cycle.inst_id, cl_ord_id=cl_ord_id)
+        decision = decide_place(existing.status if existing else None, remote is not None)
+        if decision == "skip_local":
+            await _event(
+                session,
+                "order_idempotent_skip",
+                cycle.inst_id,
+                cycle.id,
+                "本地已有同 clOrdId 订单，先查询状态，禁止盲目重复下单",
+                {"clOrdId": cl_ord_id, "status": existing.status if existing else None},
+            )
+            if existing:
+                await self._refresh_remote(session, existing)
+            return existing
+        if decision == "sync_remote":
+            order = existing or _new_order(cycle, level, cl_ord_id, contracts, action)
+            if existing is None:
+                session.add(order)
+            if remote:
+                _apply_remote(order, remote)
+            return order
+        try:
+            await self.ensure_leverage(cycle.inst_id)
+        except Exception as exc:
+            await _event(session, "leverage_failed", cycle.inst_id, cycle.id, str(exc), {})
+            cycle.status = CycleStatus.ERROR.value
+            return None
+        order = existing or _new_order(cycle, level, cl_ord_id, contracts, action)
+        if existing is None:
+            session.add(order)
+        order.status = "SUBMITTING"
+        body = {
+            "instId": cycle.inst_id,
+            "tdMode": self.config.margin_mode,
+            "side": "buy",
+            "posSide": "long",
+            "ordType": self.config.order_type,
+            "sz": _sz(contracts),
+            "clOrdId": cl_ord_id,
+            "expTime": request_exp_time_ms(self.config.request_expiry_ms),
+        }
+        try:
+            data = await with_backoff(
+                lambda: self.client.place_order(body),
+                max_attempts=1,
+            )
+        except TimeoutError:
+            probed = await self.client.get_order(cycle.inst_id, cl_ord_id=cl_ord_id)
+            if probed is None:
+                order.status = "UNKNOWN"
+                await _event(
+                    session,
+                    "order_timeout_unknown",
+                    cycle.inst_id,
+                    cycle.id,
+                    "API 超时且查询不到订单，禁止盲目重试下单",
+                    {"clOrdId": cl_ord_id},
+                )
+                return order
+            _apply_remote(order, probed)
+            return order
+        except OkxApiError as exc:
+            order.status = "REJECTED" if not exc.retryable else "FAILED"
+            order.raw_response_json = exc.payload
+            await _event(session, "order_rejected", cycle.inst_id, cycle.id, str(exc), {"clOrdId": cl_ord_id})
+            if not exc.retryable:
+                await self._halt_unfillable(session, cycle, str(exc))
+            return order
+        row = data[0] if data else {}
+        if str(row.get("sCode", "0")) not in {"0", ""}:
+            order.status = "REJECTED"
+            order.raw_response_json = row
+            await self._halt_unfillable(session, cycle, str(row.get("sMsg") or row.get("sCode") or "交易所拒单"))
+            return order
+        order.exchange_order_id = row.get("ordId") or None
+        order.status = "SUBMITTED"
+        order.raw_response_json = row
+        cycle.status = CycleStatus.ENTRY_PENDING.value if level_number == 1 else CycleStatus.DCA_PENDING.value
+        await _event(
+            session,
+            "order_submitted",
+            cycle.inst_id,
+            cycle.id,
+            "交易所已接受请求，尚未确认成交",
+            {"clOrdId": cl_ord_id, "ordId": order.exchange_order_id},
+        )
+        return order
+
+    async def close_cycle(
+        self,
+        session: AsyncSession,
+        cycle: StrategyCycle,
+        contracts: Decimal,
+        quote: QuoteGuard,
+    ) -> Order | None:
+        ready, reason = await self.ensure_ready(session)
+        if not ready:
+            await _event(session, "order_blocked", cycle.inst_id, cycle.id, reason, {})
+            return None
+        cl_ord_id = make_cl_ord_id(cycle.short_id, "TP", "CLOSE", 1)
+        existing = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
+        if existing and existing.status in DO_NOT_REPLACE:
+            await self._refresh_remote(session, existing)
+            return existing
+        ok, why = can_submit_market(
+            quote,
+            max_quote_age_ms=self.config.max_quote_age_ms,
+            max_slippage_pct=D(self.config.max_slippage_pct),
+        )
+        if not ok:
+            await _event(session, "order_blocked", cycle.inst_id, cycle.id, why, {"action": "CLOSE"})
+            return None
+        order = existing or Order(
+            cycle_id=cycle.id,
+            inst_id=cycle.inst_id,
+            client_order_id=cl_ord_id,
+            side="sell",
+            position_side="long",
+            action="CLOSE",
+            ord_type="market",
+            target_sz=contracts,
+            status="SUBMITTING",
+        )
+        if existing is None:
+            session.add(order)
+        body = {
+            "instId": cycle.inst_id,
+            "tdMode": self.config.margin_mode,
+            "side": "sell",
+            "posSide": "long",
+            "ordType": "market",
+            "sz": _sz(contracts),
+            "reduceOnly": True,
+            "clOrdId": cl_ord_id,
+            "expTime": request_exp_time_ms(self.config.request_expiry_ms),
+        }
+        try:
+            data = await self.client.place_order(body)
+        except TimeoutError:
+            probed = await self.client.get_order(cycle.inst_id, cl_ord_id=cl_ord_id)
+            if probed is None:
+                order.status = "UNKNOWN"
+                return order
+            _apply_remote(order, probed)
+            return order
+        row = data[0] if data else {}
+        order.exchange_order_id = row.get("ordId") or None
+        order.status = "SUBMITTED"
+        cycle.status = CycleStatus.CLOSING.value
+        return order
+
+    async def replace_take_profit(
+        self,
+        session: AsyncSession,
+        cycle: StrategyCycle,
+        tp_price: Decimal,
+        contracts: Decimal,
+    ) -> None:
+        async with self._lock(cycle.id):
+            old = (
+                await session.scalars(
+                    select(Order).where(
+                        Order.cycle_id == cycle.id,
+                        Order.action == "TP",
+                        Order.status.in_(["SUBMITTED", "LIVE", "CREATED", "SUBMITTING"]),
+                    )
+                )
+            ).all()
+            for order in old:
+                order.status = "CANCEL_PENDING"
+                if order.exchange_order_id or order.client_order_id:
+                    await self.client.cancel_order(
+                        cycle.inst_id,
+                        ord_id=order.exchange_order_id,
+                        cl_ord_id=order.client_order_id,
+                    )
+                remote = await self.client.get_order(
+                    cycle.inst_id,
+                    ord_id=order.exchange_order_id,
+                    cl_ord_id=order.client_order_id,
+                )
+                if remote:
+                    _apply_remote(order, remote)
+                if order.status not in {"CANCELED", "FILLED"}:
+                    await _event(
+                        session,
+                        "tp_cancel_unconfirmed",
+                        cycle.inst_id,
+                        cycle.id,
+                        "旧止盈单尚未确认撤销，禁止挂出新止盈单",
+                        {"clOrdId": order.client_order_id},
+                    )
+                    return
+            cl_ord_id = make_cl_ord_id(cycle.short_id, "TP", "REPLACE", 1)
+            existing = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
+            if existing and existing.status in DO_NOT_REPLACE:
+                return
+            body = {
+                "instId": cycle.inst_id,
+                "tdMode": self.config.margin_mode,
+                "side": "sell",
+                "posSide": "long",
+                "ordType": "limit",
+                "px": str(tp_price),
+                "sz": _sz(contracts),
+                "clOrdId": cl_ord_id,
+                "expTime": request_exp_time_ms(self.config.request_expiry_ms),
+            }
+            order = existing or Order(
+                cycle_id=cycle.id,
+                inst_id=cycle.inst_id,
+                client_order_id=cl_ord_id,
+                side="sell",
+                position_side="long",
+                action="TP",
+                ord_type="limit",
+                target_sz=contracts,
+                status="SUBMITTING",
+            )
+            if existing is None:
+                session.add(order)
+            data = await self.client.place_order(body)
+            row = data[0] if data else {}
+            order.exchange_order_id = row.get("ordId") or None
+            order.status = "SUBMITTED"
+            cycle.take_profit_price = tp_price
+            cycle.status = CycleStatus.OPEN.value
+
+    async def _refresh_remote(self, session: AsyncSession, order: Order) -> None:
+        remote = await self.client.get_order(
+            order.inst_id,
+            ord_id=order.exchange_order_id,
+            cl_ord_id=order.client_order_id,
+        )
+        if remote:
+            _apply_remote(order, remote)
+
+
+def _sz(contracts: Decimal) -> str:
+    text = format(contracts, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _new_order(cycle: StrategyCycle, level: WaveLevel | None, cl_ord_id: str, contracts: Decimal, action: str) -> Order:
+    return Order(
+        cycle_id=cycle.id,
+        level_id=None if level is None else level.id,
+        inst_id=cycle.inst_id,
+        client_order_id=cl_ord_id,
+        side="buy",
+        position_side="long",
+        action=action,
+        ord_type="market",
+        target_sz=contracts,
+        status="CREATED",
+    )
+
+
+def _apply_remote(order: Order, remote: dict) -> None:
+    order.exchange_order_id = remote.get("ordId") or order.exchange_order_id
+    order.status = map_okx_state(str(remote.get("state") or ""))
+    if remote.get("accFillSz"):
+        order.filled_sz = D(remote["accFillSz"])
+    if remote.get("avgPx"):
+        order.avg_px = D(remote["avgPx"])
+    order.raw_response_json = remote
+    order.updated_at = utcnow()
+
+
+async def _event(session: AsyncSession, event: str, inst_id: str, cycle_id: str, reason: str, payload: dict) -> None:
+    from app.models.tables import StrategyEvent
+
+    session.add(
+        StrategyEvent(
+            event=event,
+            inst_id=inst_id,
+            cycle_id=cycle_id,
+            reason=reason,
+            payload_json=payload,
+        )
+    )

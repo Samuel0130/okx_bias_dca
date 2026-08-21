@@ -1,0 +1,114 @@
+# 策略配置模板。confirmed 与 hypothesis 必须分开，禁止混写。
+# hypothesis 中的值全部是第一版测试假设，不代表原策略已确认参数。
+
+app:
+  name: okx-wave-dca
+  environment: development
+  timezone: UTC
+
+exchange:
+  name: okx
+  trading_environment: demo
+  simulated_trading: true
+  live_trading_enabled: false
+
+confirmed:
+  timeframe: 15m
+  ranking_limit: 10
+  leverage: "10"
+  ledger_initial_equity: "1000"
+  wave_gap_pct: "3.33"
+  max_wave_levels: 10
+
+hypothesis:
+  entry_mode: immediate_on_rank
+  wave_calculation: geometric
+  sizing_mode: equity_margin_pct
+  margin_pct_per_level: "3.33"
+  take_profit_pct: "0.50"
+  drop_from_ranking_behavior: manage_existing_only
+  allow_multiple_cycles_per_instrument: false
+  direction: long_only
+
+ledger:
+  initial_equity_usdt: "1000"
+
+market:
+  instrument_type: SWAP
+  settle_currency: USDT
+
+ranking:
+  timeframe: 15m
+  metric: change_24h
+  limit: 10
+  refresh_on_candle_close: true
+  execution_delay_seconds: 3
+
+strategy:
+  name: wave_dca
+  direction: long_only
+
+entry:
+  mode: immediate_on_rank
+  pullback_pct: "1.00"
+
+account:
+  leverage: "10"
+  margin_mode: isolated
+  position_mode: long_short
+
+wave:
+  gap_pct: "3.33"
+  max_levels: 10
+  calculation_mode: geometric
+  crossed_levels_behavior: nearest_only
+  price_rounding: floor
+
+position_sizing:
+  mode: equity_margin_pct
+  margin_pct_per_level: "3.33"
+  fixed_margin_usdt: "1.00"
+  fixed_notional_usdt: "10"
+  total_margin_pct: "3.33"
+  split_by: ranking_limit
+
+take_profit:
+  mode: net_profit_pct
+  target_pct: "0.50"
+  target_net_pct: "0.50"
+  taker_fee_pct: "0.05"
+
+ranking_exit:
+  no_position: remove_from_watchlist
+  has_position: continue_manage
+  allow_new_dca: true
+  force_close: false
+
+cycle:
+  allow_multiple_active_cycles_per_instrument: false
+
+execution:
+  phase: signal_only
+  order_type: market
+  max_slippage_pct: "0.50"
+  max_quote_age_ms: 3000
+  request_expiry_ms: 5000
+
+retry:
+  max_attempts: 5
+  initial_delay_ms: 250
+  max_delay_ms: 5000
+  jitter: true
+
+risk:
+  max_active_instruments: 10
+  max_levels_per_instrument: 10
+  max_total_margin_pct: "100"
+  max_instrument_margin_pct: "40"
+  daily_loss_limit_pct: null
+  total_drawdown_limit_pct: null
+  emergency_close_enabled: false
+
+scheduler:
+  timeframe: 15m
+  execution_delay_seconds: 3

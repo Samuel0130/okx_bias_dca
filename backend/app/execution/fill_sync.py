@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.decimal_utils import D, ZERO
+from app.execution.order_state import map_okx_state
+from app.models.tables import Fill, InstrumentMetadata, Order, StrategyCycle, StrategyLedger, WaveLevel
+from app.strategy.state_machine import CycleStatus
+
+
+def parse_fill_time(raw: str | int | None) -> datetime:
+    if raw is None or raw == "":
+        return datetime.now(timezone.utc)
+    ms = int(raw)
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+
+
+async def ingest_fill(session: AsyncSession, payload: dict) -> Fill | None:
+    fill_id = str(payload.get("tradeId") or payload.get("fillId") or "")
+    if not fill_id:
+        fill_id = "-".join(
+            [
+                "orphan",
+                str(payload.get("instId") or ""),
+                str(payload.get("ts") or payload.get("fillTime") or ""),
+                str(payload.get("side") or ""),
+                str(payload.get("fillSz") or payload.get("sz") or ""),
+                str(payload.get("fillPx") or payload.get("px") or ""),
+            ]
+        )
+    existing = await session.scalar(select(Fill).where(Fill.fill_id == fill_id))
+    cl_ord_id = payload.get("clOrdId") or None
+    exchange_order_id = payload.get("ordId") or None
+    order = None
+    if cl_ord_id:
+        order = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
+    if order is None and exchange_order_id:
+        order = await session.scalar(select(Order).where(Order.exchange_order_id == exchange_order_id))
+    if existing is not None:
+        if existing.order_id is None and order is not None:
+            existing.order_id = order.id
+            existing.client_order_id = cl_ord_id or existing.client_order_id
+            existing.exchange_order_id = exchange_order_id or existing.exchange_order_id
+            await _touch_cycle(session, order, existing)
+        return existing
+
+    fill = Fill(
+        fill_id=fill_id,
+        order_id=None if order is None else order.id,
+        exchange_order_id=exchange_order_id,
+        client_order_id=cl_ord_id,
+        inst_id=str(payload.get("instId") or ""),
+        side=str(payload.get("side") or ""),
+        position_side=str(payload.get("posSide") or "long"),
+        price=D(payload.get("fillPx") or payload.get("px") or "0"),
+        size=D(payload.get("fillSz") or payload.get("sz") or "0"),
+        fee=abs(D(payload.get("fee") or "0")),
+        fee_currency=str(payload.get("feeCcy") or "USDT"),
+        realized_pnl=D(payload.get("fillPnl") or payload.get("pnl") or "0"),
+        fill_time=parse_fill_time(payload.get("ts") or payload.get("fillTime")),
+        raw_response_json=payload,
+    )
+    session.add(fill)
+
+    if order is None:
+        if fill.side.lower() == "sell" and fill.size > ZERO:
+            await reduce_open_longs(
+                session, fill.inst_id, fill.size, fill.price, reason="exchange_forced_close"
+            )
+        return fill
+
+    if payload.get("accFillSz"):
+        order.filled_sz = D(payload["accFillSz"])
+    else:
+        filled = D(str(order.filled_sz)) + fill.size
+        target = D(str(order.target_sz or "0"))
+        order.filled_sz = min(filled, target) if target > ZERO else filled
+    if payload.get("avgPx"):
+        order.avg_px = D(payload["avgPx"])
+    state = payload.get("state")
+    if state:
+        order.status = map_okx_state(str(state))
+    elif D(str(order.target_sz or "0")) > ZERO and D(str(order.filled_sz)) >= D(str(order.target_sz)):
+        order.status = "FILLED"
+    else:
+        order.status = "PARTIALLY_FILLED"
+    await _touch_cycle(session, order, fill)
+    return fill
+
+
+async def reduce_open_longs(
+    session: AsyncSession,
+    inst_id: str,
+    qty: Decimal,
+    price: Decimal,
+    reason: str = "exchange_forced_close",
+) -> Decimal:
+    """交易所强平/无订单号卖出：按开仓时间从旧到新扣减本地多仓。"""
+    remaining = D(str(qty))
+    if remaining <= ZERO:
+        return remaining
+    cycles = (
+        await session.scalars(
+            select(StrategyCycle)
+            .where(
+                StrategyCycle.inst_id == inst_id,
+                StrategyCycle.status.notin_([CycleStatus.CLOSED.value]),
+            )
+            .order_by(StrategyCycle.started_at.asc())
+        )
+    ).all()
+    inst = await session.get(InstrumentMetadata, inst_id)
+    ct_val = D(inst.ct_val or "1") if inst is not None else D("1")
+    ct_mult = D(inst.ct_mult or "1") if inst is not None else D("1")
+    for cycle in cycles:
+        if remaining <= ZERO:
+            break
+        remaining = await _reduce_cycle(session, cycle, remaining, price, ct_val * ct_mult, reason)
+    return remaining
+
+
+async def trim_to_exchange_qty(
+    session: AsyncSession,
+    inst_id: str,
+    exchange_qty: Decimal,
+    mark_price: Decimal,
+) -> None:
+    cycles = (
+        await session.scalars(
+            select(StrategyCycle).where(
+                StrategyCycle.inst_id == inst_id,
+                StrategyCycle.status.notin_([CycleStatus.CLOSED.value]),
+            )
+        )
+    ).all()
+    local = sum((D(str(c.position_contracts or "0")) for c in cycles), ZERO)
+    extra = local - D(str(exchange_qty or "0"))
+    if extra > ZERO:
+        await reduce_open_longs(session, inst_id, extra, mark_price, reason="reconcile_qty")
+
+
+async def _reduce_cycle(
+    session: AsyncSession,
+    cycle: StrategyCycle,
+    qty: Decimal,
+    price: Decimal,
+    unit: Decimal,
+    reason: str,
+) -> Decimal:
+    leftover = D(str(qty))
+    levels = (
+        await session.scalars(
+            select(WaveLevel)
+            .where(WaveLevel.cycle_id == cycle.id, WaveLevel.status == "FILLED")
+            .order_by(WaveLevel.level_number.asc())
+        )
+    ).all()
+    closed_pnl = ZERO
+    for level in levels:
+        if leftover <= ZERO:
+            break
+        have = D(str(level.filled_contracts or "0"))
+        if have <= ZERO:
+            continue
+        take = min(have, leftover)
+        avg = D(str(level.fill_avg_price or level.target_price or cycle.average_price or price))
+        closed_pnl += (price - avg) * take * unit
+        level.filled_contracts = have - take
+        leftover -= take
+        if D(str(level.filled_contracts)) <= ZERO:
+            level.status = "CLOSED"
+            level.filled_contracts = ZERO
+    await _rebuild_cycle_position(session, cycle)
+    cycle.realized_pnl = D(str(cycle.realized_pnl)) + closed_pnl
+    ledger = await session.get(StrategyLedger, cycle.ledger_id)
+    if ledger is not None:
+        ledger.realized_pnl = D(str(ledger.realized_pnl)) + closed_pnl
+    if D(str(cycle.position_contracts)) <= ZERO:
+        cycle.status = CycleStatus.CLOSED.value
+        cycle.close_reason = reason
+        cycle.closed_at = datetime.now(timezone.utc)
+        cycle.position_contracts = ZERO
+    return leftover
+
+
+async def _rebuild_cycle_position(session: AsyncSession, cycle: StrategyCycle) -> None:
+    levels = (
+        await session.scalars(
+            select(WaveLevel)
+            .where(WaveLevel.cycle_id == cycle.id, WaveLevel.status == "FILLED")
+            .order_by(WaveLevel.level_number.asc())
+        )
+    ).all()
+    total = ZERO
+    weighted = ZERO
+    max_lv = 0
+    for level in levels:
+        qty = D(str(level.filled_contracts or "0"))
+        if qty <= ZERO:
+            continue
+        px = D(str(level.fill_avg_price or level.target_price or "0"))
+        total += qty
+        weighted += qty * px
+        max_lv = max(max_lv, int(level.level_number))
+    cycle.position_contracts = total
+    cycle.average_price = None if total <= ZERO else weighted / total
+    cycle.current_level = max_lv
+
+
+async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
+    if not order.cycle_id:
+        return
+    cycle = await session.get(StrategyCycle, order.cycle_id)
+    if cycle is None:
+        return
+    if order.action in {"OPEN", "DCA"} and order.level_id:
+        level = await session.get(WaveLevel, order.level_id)
+        if level is not None:
+            prev = D(str(cycle.position_contracts))
+            cycle.position_contracts = prev + fill.size
+            cycle.total_fee = D(str(cycle.total_fee)) + fill.fee
+            if prev <= ZERO or cycle.average_price is None:
+                cycle.average_price = fill.price
+            else:
+                cycle.average_price = (
+                    D(str(cycle.average_price)) * prev + fill.price * fill.size
+                ) / D(str(cycle.position_contracts))
+            level.filled_contracts = D(str(level.filled_contracts)) + fill.size
+            level.trigger_price = fill.price
+            level.fill_avg_price = (
+                fill.price
+                if level.fill_avg_price is None
+                else (
+                    (
+                        D(str(level.fill_avg_price)) * (D(str(level.filled_contracts)) - fill.size)
+                        + fill.price * fill.size
+                    )
+                    / D(str(level.filled_contracts))
+                )
+            )
+            cycle.current_level = max(int(cycle.current_level or 0), int(level.level_number))
+            if D(str(cycle.position_contracts)) > ZERO:
+                cycle.status = CycleStatus.OPEN.value
+            if order.status == "FILLED":
+                level.status = "FILLED"
+                level.filled_at = fill.fill_time
+    if order.action in {"CLOSE", "TP"} and order.status == "FILLED":
+        cycle.position_contracts = ZERO
+        cycle.status = CycleStatus.CLOSED.value
+        cycle.close_reason = "take_profit"
+        cycle.closed_at = fill.fill_time
+        cycle.realized_pnl = D(str(cycle.realized_pnl)) + fill.realized_pnl
+        cycle.total_fee = D(str(cycle.total_fee)) + fill.fee
+        ledger = await session.get(StrategyLedger, cycle.ledger_id)
+        if ledger is not None:
+            ledger.realized_pnl = D(str(ledger.realized_pnl)) + fill.realized_pnl
+            ledger.total_fee = D(str(ledger.total_fee)) + fill.fee

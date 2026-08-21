@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.date import DateTrigger
+from sqlalchemy import select
+
+from app.config.loader import load_all_strategy_profiles
+from app.config.paths import resolve_strategy_config_path
+from app.core.db import create_schema, get_session_factory
+from app.core.decimal_utils import D
+from app.core.scheduler_time import next_scan_at
+from app.core.settings import get_settings
+from app.exchange.okx_demo import OkxDemoClient
+from app.execution.demo_executor import DemoExecutor
+from app.execution.fill_sync import ingest_fill
+from app.execution.order_state import map_okx_state
+from app.models.tables import ControlState, Order, StrategyCycle
+from app.reconciliation.service import ReconciliationService
+from app.services.ranking_scan import RankingScanService
+from app.websocket.private import OkxPrivateWS
+
+
+def _settings_and_profiles():
+    settings = get_settings()
+    path = resolve_strategy_config_path(settings.strategy_config_path)
+    profiles = load_all_strategy_profiles(path)
+    for config in profiles.values():
+        config.execution_phase = settings.execution_phase
+    return settings, profiles
+
+
+async def _set_ws(connected: bool, reason: str) -> None:
+    factory = get_session_factory()
+    async with factory() as session:
+        row = await session.get(ControlState, "global")
+        if row is None:
+            row = ControlState(id="global", trading_env="demo")
+            session.add(row)
+        row.ws_connected = connected
+        if not connected:
+            row.last_error = reason
+        await session.commit()
+
+
+async def _on_ws_message(channel: str, data: list[dict]) -> None:
+    factory = get_session_factory()
+    async with factory() as session:
+        if channel == "fills":
+            for item in data:
+                await ingest_fill(session, item)
+        elif channel == "orders":
+            for item in data:
+                cl = item.get("clOrdId")
+                oid = item.get("ordId")
+                order = None
+                if cl:
+                    order = await session.scalar(select(Order).where(Order.client_order_id == cl))
+                if order is None and oid:
+                    order = await session.scalar(select(Order).where(Order.exchange_order_id == oid))
+                if order is not None:
+                    order.status = map_okx_state(str(item.get("state") or ""))
+                    order.exchange_order_id = oid or order.exchange_order_id
+                    if item.get("accFillSz"):
+                        order.filled_sz = D(item["accFillSz"])
+        await session.commit()
+
+
+async def run_scan(services: list[RankingScanService]) -> None:
+    factory = get_session_factory()
+    async with factory() as session:
+        await services[0].scan(session)
+    for service in services[1:]:
+        async with factory() as session:
+            await service.process_latest_ranking(session)
+
+
+async def poll_prices(services: list[RankingScanService], client: OkxDemoClient) -> None:
+    tickers = await client.get_tickers("SWAP")
+    marks = await client.get_mark_prices("SWAP")
+    mark_map = {row.get("instId"): D(row.get("markPx") or "0") for row in marks if row.get("instId")}
+    factory = get_session_factory()
+    async with factory() as session:
+        active = (
+            await session.scalars(
+                select(StrategyCycle).where(StrategyCycle.status.notin_(["CLOSED"]))
+            )
+        ).all()
+        wanted = {row.inst_id for row in active}
+        prices = {}
+        mark_prices = {}
+        for ticker in tickers:
+            inst = ticker.get("instId")
+            if inst in wanted and ticker.get("last"):
+                prices[inst] = D(ticker["last"])
+                mark_prices[inst] = mark_map.get(inst) or prices[inst]
+    if not prices:
+        return
+    for service in services:
+        async with factory() as session:
+            await service.apply_prices(session, prices, mark_prices)
+
+
+async def main() -> None:
+    settings = get_settings()
+    if settings.trading_env != "demo":
+        raise RuntimeError("第一阶段禁止连接真实交易环境")
+    settings, profiles = _settings_and_profiles()
+    await create_schema()
+    client = OkxDemoClient(settings)
+    if any(cfg.execution_phase == "demo_order" for cfg in profiles.values()) and not settings.okx_api_key:
+        raise RuntimeError("demo_order 需要模拟盘 API Key")
+    base_config = profiles["short"]
+    recon = ReconciliationService(client, base_config)
+    factory = get_session_factory()
+    async with factory() as session:
+        run = await recon.run(session, block_trading=True)
+        print(f"对账结果: {run.status} {run.notes}", flush=True)
+    services = [
+        RankingScanService(
+            client,
+            config,
+            executor=DemoExecutor(client, config) if config.execution_phase == "demo_order" else None,
+        )
+        for config in (profiles["short"], profiles["wave"])
+    ]
+
+    ws_task = None
+    if base_config.execution_phase == "demo_order":
+        private_ws = OkxPrivateWS(settings, _on_ws_message, _set_ws)
+        ws_task = asyncio.create_task(private_ws.run_forever())
+        print("等待模拟盘私有 WebSocket 登录...", flush=True)
+        if not await _wait_ws_connected(25):
+            print("私有 WebSocket 未在 25 秒内连上，暂不下单。查看 control.last_error", flush=True)
+        else:
+            print("私有 WebSocket 已连接", flush=True)
+            factory = get_session_factory()
+            async with factory() as session:
+                for service in services:
+                    closed = await service.close_unsubmitted_cycles(session)
+                    created = await service.process_latest_ranking(session)
+                    print(
+                        f"{service.config.profile_label}: 关闭理论周期 {closed} 个，提交开仓意图 {created} 个",
+                        flush=True,
+                    )
+
+    scheduler = AsyncIOScheduler(timezone="UTC")
+
+    async def ranking_job() -> None:
+        await run_scan(services)
+        scheduler.add_job(
+            ranking_job,
+            DateTrigger(run_date=next_scan_at(datetime.now(timezone.utc), base_config.execution_delay_seconds)),
+            id="ranking_scan",
+            replace_existing=True,
+        )
+
+    async def price_job() -> None:
+        try:
+            await poll_prices(services, client)
+        except Exception:
+            pass
+
+    first = next_scan_at(datetime.now(timezone.utc), base_config.execution_delay_seconds)
+    scheduler.add_job(ranking_job, DateTrigger(run_date=first), id="ranking_scan")
+    scheduler.add_job(price_job, "interval", seconds=2, id="price_poll")
+
+    async def reconcile_job() -> None:
+        await _periodic_reconcile(recon)
+
+    scheduler.add_job(reconcile_job, "interval", seconds=60, id="reconcile")
+    scheduler.start()
+    try:
+        while True:
+            await asyncio.sleep(60)
+    finally:
+        if ws_task:
+            ws_task.cancel()
+        await client.close()
+
+
+async def _wait_ws_connected(timeout: float) -> bool:
+    deadline = asyncio.get_event_loop().time() + timeout
+    while asyncio.get_event_loop().time() < deadline:
+        factory = get_session_factory()
+        async with factory() as session:
+            row = await session.get(ControlState, "global")
+            if row and row.ws_connected:
+                return True
+            if row and row.last_error:
+                print(f"WS 状态: {row.last_error}", flush=True)
+        await asyncio.sleep(1)
+    return False
+
+
+async def _periodic_reconcile(recon: ReconciliationService) -> None:
+    factory = get_session_factory()
+    async with factory() as session:
+        await recon.run(session)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

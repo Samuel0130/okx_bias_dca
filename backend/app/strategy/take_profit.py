@@ -1,0 +1,90 @@
+from dataclasses import dataclass
+from decimal import Decimal
+
+from app.core.decimal_utils import ONE, ZERO, pct_to_ratio
+
+
+@dataclass(frozen=True, slots=True)
+class PositionLot:
+    price: Decimal
+    contracts: Decimal
+    fee: Decimal
+    notional: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class TakeProfitQuote:
+    mode: str
+    price: Decimal
+    average_price: Decimal
+
+
+def weighted_average_price(lots: list[PositionLot]) -> Decimal:
+    total_contracts = sum((lot.contracts for lot in lots), ZERO)
+    if total_contracts <= ZERO:
+        raise ValueError("没有持仓无法计算均价")
+    weighted = sum((lot.price * lot.contracts for lot in lots), ZERO)
+    return weighted / total_contracts
+
+
+def total_open_fee(lots: list[PositionLot]) -> Decimal:
+    return sum((lot.fee for lot in lots), ZERO)
+
+
+def total_contracts(lots: list[PositionLot]) -> Decimal:
+    return sum((lot.contracts for lot in lots), ZERO)
+
+
+def total_open_notional(lots: list[PositionLot]) -> Decimal:
+    return sum((lot.notional for lot in lots), ZERO)
+
+
+def previous_level_price(level_prices: list[Decimal], filled_level: int) -> Decimal:
+    if filled_level <= 1:
+        return level_prices[0]
+    idx = filled_level - 2
+    return level_prices[idx]
+
+
+def calculate_take_profit(
+    *,
+    mode: str,
+    lots: list[PositionLot],
+    target_pct: Decimal,
+    target_net_pct: Decimal,
+    taker_fee_pct: Decimal,
+    level_prices: list[Decimal] | None = None,
+    current_filled_level: int = 1,
+) -> TakeProfitQuote:
+    avg = weighted_average_price(lots)
+    if mode == "average_price_pct":
+        return TakeProfitQuote(
+            mode=mode,
+            price=avg * (ONE + pct_to_ratio(target_pct)),
+            average_price=avg,
+        )
+    if mode == "net_profit_pct":
+        open_fee = total_open_fee(lots)
+        contracts = total_contracts(lots)
+        if contracts <= ZERO:
+            raise ValueError("持仓数量为 0")
+        # 线性合约：close_notional = open_notional / avg * tp
+        open_notional = total_open_notional(lots)
+        unit = open_notional / avg
+        fee_ratio = pct_to_ratio(taker_fee_pct)
+        net_ratio = pct_to_ratio(target_net_pct)
+        # tp = [avg*(1+r) + open_fee/unit] / (1-f)
+        numerator = avg * (ONE + net_ratio) + (open_fee / unit)
+        denominator = ONE - fee_ratio
+        if denominator <= ZERO:
+            raise ValueError("手续费率无效")
+        return TakeProfitQuote(mode=mode, price=numerator / denominator, average_price=avg)
+    if mode == "previous_level":
+        if not level_prices:
+            raise ValueError("previous_level 模式需要档位价格")
+        return TakeProfitQuote(
+            mode=mode,
+            price=previous_level_price(level_prices, current_filled_level),
+            average_price=avg,
+        )
+    raise ValueError(f"未知止盈模式: {mode}")

@@ -1,0 +1,882 @@
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from uuid import uuid4
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config.loader import StrategyConfig
+from app.core.decimal_utils import D, ZERO
+from app.core.scheduler_time import current_closed_candle_open
+from app.exchange.base import ExchangeClient
+from app.execution.demo_executor import DemoExecutor
+from app.execution.fill_sync import ingest_fill, trim_to_exchange_qty
+from app.execution.guards import QuoteGuard
+from app.market.service import collect_candidates, utcnow
+from app.metrics.calculator import drawdown
+from app.models.tables import (
+    ControlState,
+    EquitySnapshot,
+    Fill,
+    InstrumentMetadata,
+    Order,
+    RankingItem,
+    RankingSnapshot,
+    StrategyCycle,
+    StrategyEvent,
+    StrategyLedger,
+    WaveLevel,
+)
+from app.ranking.engine import rank_candidates
+from app.strategy.contract_size import contracts_from_notional
+from app.strategy.engine import CycleState, IntentKind, StrategyEngine, _spec_from_instrument
+from app.strategy.level_calculator import WaveLevelQuote
+from app.strategy.position_sizer import quote_position_size
+from app.strategy.state_machine import CycleStatus
+from app.strategy.take_profit import PositionLot
+from app.market.service import collect_candidates, utcnow
+from app.metrics.calculator import drawdown
+from app.models.tables import (
+    ControlState,
+    EquitySnapshot,
+    Fill,
+    InstrumentMetadata,
+    Order,
+    RankingItem,
+    RankingSnapshot,
+    StrategyCycle,
+    StrategyEvent,
+    StrategyLedger,
+    WaveLevel,
+)
+from app.ranking.engine import rank_candidates
+from app.strategy.engine import CycleState, IntentKind, StrategyEngine
+from app.strategy.level_calculator import WaveLevelQuote
+from app.strategy.state_machine import CycleStatus
+from app.strategy.take_profit import PositionLot
+from app.models.tables import InstrumentGuard
+
+
+class RankingScanService:
+    def __init__(
+        self,
+        client: ExchangeClient,
+        config: StrategyConfig,
+        executor: DemoExecutor | None = None,
+    ) -> None:
+        self.client = client
+        self.config = config
+        self.engine = StrategyEngine(config)
+        self.executor = executor
+
+    async def scan(self, session: AsyncSession) -> RankingSnapshot:
+        now = utcnow()
+        candle_open = current_closed_candle_open(now)
+        existing = await session.scalar(
+            select(RankingSnapshot).where(
+                RankingSnapshot.candle_open_at == candle_open,
+                RankingSnapshot.timeframe == self.config.ranking_timeframe,
+            )
+        )
+        if existing is not None:
+            await self._event(
+                session,
+                "ranking_scan_skipped",
+                reason="同一根15m K线已保存榜单，避免重复扫描",
+                payload={"snapshot_id": existing.id},
+            )
+            return existing
+
+        candidates, instruments, max_ts = await collect_candidates(
+            self.client,
+            self.config.instrument_type,
+            self.config.settle_currency,
+        )
+        await self._upsert_instruments(session, instruments)
+        selected = rank_candidates(candidates, self.config.ranking_limit)
+        snapshot = RankingSnapshot(
+            scanned_at=now,
+            candle_open_at=candle_open,
+            timeframe=self.config.ranking_timeframe,
+            source_ts_ms=max_ts,
+            item_count=len(selected),
+        )
+        session.add(snapshot)
+        await session.flush()
+        selected_ids = {item.inst_id for item in selected}
+        # 保存入选与未入选前若干名，便于回放；这里保存全部可交易候选的前 50 名快照项过多，
+        # 按守则至少保留每次榜单。入选标记 selected=true，同时把未入选但参与排序的前 limit*3 写入便于调试。
+        ordered = rank_candidates(candidates, max(self.config.ranking_limit * 3, 30))
+        for idx, item in enumerate(ordered, start=1):
+            session.add(
+                RankingItem(
+                    snapshot_id=snapshot.id,
+                    inst_id=item.inst_id,
+                    rank=idx,
+                    change_24h=item.change_24h,
+                    last_price=item.last,
+                    open_24h=item.open_24h,
+                    vol_24h=item.vol_24h,
+                    vol_ccy_24h=item.vol_ccy_24h,
+                    quote_volume_est=item.quote_volume_est,
+                    selected=item.inst_id in selected_ids and idx <= self.config.ranking_limit,
+                    source_ts_ms=item.ts_ms,
+                )
+            )
+        control = await self._control(session)
+        control.last_scan_at = now
+        ledger = await self._ledger(session)
+        cycles = await self._load_active_cycles(session)
+        intents = self.engine.on_ranking(
+            selected,
+            cycles,
+            instruments,
+            D(str(ledger.current_equity)),
+            stop_new_entries=control.stop_new_entries or control.pause_all,
+            ws_ok=True if self.config.execution_phase != "demo_order" else control.ws_connected,
+        )
+        for intent in intents:
+            await self._apply_intent(session, intent, ledger, instruments, now)
+        await session.commit()
+        await session.refresh(snapshot)
+        return snapshot
+
+    async def close_unsubmitted_cycles(self, session: AsyncSession) -> int:
+        """切到模拟盘下单前，关闭没有交易所订单号的理论周期，避免挡住真实开仓。"""
+        ledger = await self._ledger(session)
+        rows = (
+            await session.scalars(
+                select(StrategyCycle).where(
+                    StrategyCycle.status.notin_(["CLOSED"]),
+                    StrategyCycle.ledger_id == ledger.id,
+                )
+            )
+        ).all()
+        closed = 0
+        now = utcnow()
+        for cycle in rows:
+            real = await session.scalar(
+                select(Order).where(
+                    Order.cycle_id == cycle.id,
+                    Order.exchange_order_id.is_not(None),
+                )
+            )
+            if real is None:
+                cycle.status = CycleStatus.CLOSED.value
+                cycle.close_reason = "switch_to_demo_order"
+                cycle.closed_at = now
+                cycle.position_contracts = ZERO
+                closed += 1
+                await self._event(
+                    session,
+                    "cycle_closed_unsubmitted",
+                    inst_id=cycle.inst_id,
+                    cycle_id=cycle.id,
+                    reason="理论周期无交易所订单，关闭后允许模拟盘重新开仓",
+                    payload={"phase": self.config.execution_phase},
+                )
+        return closed
+
+    async def process_latest_ranking(self, session: AsyncSession) -> int:
+        snapshot = await session.scalar(
+            select(RankingSnapshot).order_by(RankingSnapshot.scanned_at.desc()).limit(1)
+        )
+        if snapshot is None:
+            snapshot = await self.scan(session)
+            return snapshot.item_count
+        items = (
+            await session.scalars(
+                select(RankingItem)
+                .where(RankingItem.snapshot_id == snapshot.id, RankingItem.selected.is_(True))
+                .order_by(RankingItem.rank)
+            )
+        ).all()
+        candidates, instruments, _ = await collect_candidates(
+            self.client,
+            self.config.instrument_type,
+            self.config.settle_currency,
+        )
+        await self._upsert_instruments(session, instruments)
+        selected_ids = {row.inst_id for row in items}
+        ranked = [item for item in candidates if item.inst_id in selected_ids]
+        ranked.sort(key=lambda item: next((row.rank for row in items if row.inst_id == item.inst_id), 99))
+        if not ranked:
+            ranked = rank_candidates(candidates, self.config.ranking_limit)
+        control = await self._control(session)
+        ledger = await self._ledger(session)
+        cycles = await self._load_active_cycles(session)
+        now = utcnow()
+        intents = self.engine.on_ranking(
+            ranked[: self.config.ranking_limit],
+            cycles,
+            instruments,
+            D(str(ledger.current_equity)),
+            stop_new_entries=control.stop_new_entries or control.pause_all,
+            ws_ok=True if self.config.execution_phase != "demo_order" else control.ws_connected,
+        )
+        placed = 0
+        for intent in intents:
+            await self._apply_intent(session, intent, ledger, instruments, now)
+            if intent.kind.value == "create_cycle":
+                placed += 1
+        control.last_scan_at = now
+        await session.commit()
+        return placed
+
+    async def apply_prices(
+        self,
+        session: AsyncSession,
+        prices: dict[str, Decimal],
+        marks: dict[str, Decimal] | None = None,
+    ) -> None:
+        marks = marks or prices
+        await self._sync_exchange_fills(session)
+        ledger = await self._ledger(session)
+        instruments = {
+            row.inst_id: {
+                "instId": row.inst_id,
+                "ctVal": row.ct_val,
+                "ctMult": row.ct_mult,
+                "ctType": row.ct_type,
+                "lotSz": row.lot_sz,
+                "minSz": row.min_sz,
+                "tickSz": row.tick_sz,
+                "maxMktSz": row.max_mkt_sz,
+            }
+            for row in (await session.scalars(select(InstrumentMetadata))).all()
+        }
+        rows = (
+            await session.scalars(
+                select(StrategyCycle).where(
+                    StrategyCycle.status.notin_(["CLOSED"]),
+                    StrategyCycle.ledger_id == ledger.id,
+                )
+            )
+        ).all()
+        now = utcnow()
+        for row in rows:
+            price = prices.get(row.inst_id)
+            if price is None:
+                continue
+            cycle = await self._cycle_state(session, row)
+            instrument = instruments.get(row.inst_id)
+            if instrument is None:
+                continue
+            if (
+                self.config.execution_phase == "demo_order"
+                and self.executor is not None
+                and row.status == CycleStatus.ENTRY_PENDING.value
+                and D(str(row.position_contracts)) <= ZERO
+            ):
+                await self._retry_unfilled_entry(session, row, price, instrument, D(str(ledger.current_equity)))
+            intents = self.engine.on_price(
+                cycle, price, marks.get(row.inst_id, price), instrument, D(str(ledger.current_equity))
+            )
+            if not any(intent.kind == IntentKind.CLOSE_CYCLE for intent in intents):
+                tp_intent = self.engine.after_fill(cycle, instrument)
+                if tp_intent is not None:
+                    intents.append(tp_intent)
+            for intent in intents:
+                await self._apply_intent(session, intent, ledger, instruments, now, fill_price=price)
+        await self._refresh_ledger(session, ledger, marks)
+        await session.commit()
+
+    async def _sync_exchange_fills(self, session: AsyncSession) -> None:
+        if self.config.execution_phase != "demo_order":
+            return
+        try:
+            remote = await self.client.get_fills("SWAP")
+        except Exception:
+            return
+        orders = (await session.scalars(select(Order))).all()
+        known_cl = {row.client_order_id for row in orders if row.client_order_id}
+        known_oid = {row.exchange_order_id for row in orders if row.exchange_order_id}
+        for item in remote:
+            cl_ord_id = item.get("clOrdId")
+            ord_id = item.get("ordId")
+            known = cl_ord_id in known_cl or (ord_id and ord_id in known_oid)
+            if not known and str(item.get("side") or "").lower() != "sell":
+                continue
+            await ingest_fill(session, item)
+
+    async def _retry_unfilled_entry(
+        self,
+        session: AsyncSession,
+        row: StrategyCycle,
+        price: Decimal,
+        instrument: dict,
+        equity: Decimal,
+    ) -> None:
+        live = await session.scalar(
+            select(Order).where(
+                Order.cycle_id == row.id,
+                Order.action == "OPEN",
+            )
+        )
+        if live is not None:
+            return
+        spec = _spec_from_instrument(instrument)
+        size = quote_position_size(
+            mode=self.config.sizing_mode,
+            equity=equity,
+            leverage=D(self.config.leverage),
+            margin_pct_per_level=D(self.config.margin_pct_per_level),
+            fixed_margin_usdt=D(self.config.fixed_margin_usdt),
+            fixed_notional_usdt=D(self.config.fixed_notional_usdt),
+            total_margin_pct=D(self.config.total_margin_pct),
+            ranking_limit=self.config.ranking_limit,
+        )
+        contracts = contracts_from_notional(size.notional, price, spec, D(self.config.leverage))
+        if contracts.rejected:
+            return
+        quote = QuoteGuard(
+            last=price,
+            bid=None,
+            ask=None,
+            ts_ms=int(utcnow().timestamp() * 1000),
+            trigger_price=price,
+        )
+        await self.executor.place_level(session, row, 1, contracts.contracts, quote, action="OPEN")
+
+    async def _apply_intent(
+        self,
+        session: AsyncSession,
+        intent,
+        ledger: StrategyLedger,
+        instruments: dict,
+        now: datetime,
+        fill_price: Decimal | None = None,
+    ) -> None:
+        await self._event(
+            session,
+            intent.kind.value,
+            inst_id=intent.inst_id,
+            cycle_id=intent.payload.get("cycle_id"),
+            reason=intent.reason,
+            payload=intent.payload,
+        )
+        if intent.kind == IntentKind.CREATE_CYCLE:
+            payload = intent.payload
+            if payload.get("rejected"):
+                return
+            guard = await session.get(InstrumentGuard, intent.inst_id)
+            if guard is not None and guard.halted:
+                return
+            cycle = StrategyCycle(
+                id=payload["cycle_id"],
+                short_id=payload["short_id"],
+                ledger_id=ledger.id,
+                inst_id=intent.inst_id,
+                direction="long",
+                status=CycleStatus.ENTRY_PENDING.value,
+                ranking_snapshot_id=None,
+                entry_rank=payload["entry_rank"],
+                entry_change_24h=D(payload["entry_change_24h"]),
+                anchor_price=D(payload["anchor_price"]),
+                wave_gap_pct=D(self.config.wave_gap_pct),
+                max_levels=self.config.max_levels,
+                calculation_mode=self.config.wave_calculation_mode,
+                sizing_mode=self.config.sizing_mode,
+                take_profit_mode=self.config.take_profit_mode,
+                config_snapshot_json=payload["config_snapshot"],
+            )
+            session.add(cycle)
+            for level in payload["levels"]:
+                session.add(
+                    WaveLevel(
+                        cycle_id=cycle.id,
+                        inst_id=intent.inst_id,
+                        level_number=level["level"],
+                        target_price=D(level["target_price"]),
+                        status="PENDING",
+                    )
+                )
+            if self.config.execution_phase in {"signal_only", "paper"}:
+                await session.flush()
+                await self._paper_fill_level(
+                    session,
+                    cycle,
+                    1,
+                    D(payload["anchor_price"]),
+                    D(payload["contracts"]),
+                    D(payload["target_notional"]),
+                    ledger,
+                    instruments,
+                    theoretical=self.config.execution_phase == "signal_only",
+                )
+            elif self.config.execution_phase == "demo_order" and self.executor is not None:
+                await session.flush()
+                quote = QuoteGuard(
+                    last=D(payload["anchor_price"]),
+                    bid=None,
+                    ask=None,
+                    ts_ms=int(utcnow().timestamp() * 1000),
+                    trigger_price=D(payload["anchor_price"]),
+                )
+                await self.executor.place_level(
+                    session,
+                    cycle,
+                    1,
+                    D(payload["contracts"]),
+                    quote,
+                    action="OPEN",
+                )
+        elif intent.kind == IntentKind.FILL_LEVEL:
+            cycle = await session.get(StrategyCycle, intent.payload["cycle_id"])
+            if cycle is None or intent.payload.get("rejected"):
+                return
+            if self.config.execution_phase == "demo_order":
+                if self.executor is None:
+                    return
+                quote = QuoteGuard(
+                    last=fill_price or D(intent.payload["market_price"]),
+                    bid=None,
+                    ask=None,
+                    ts_ms=int(now.timestamp() * 1000),
+                    trigger_price=D(intent.payload["target_price"]),
+                )
+                await self.executor.place_level(
+                    session,
+                    cycle,
+                    int(intent.payload["level"]),
+                    D(intent.payload["contracts"]),
+                    quote,
+                    action="DCA",
+                )
+                return
+            await self._paper_fill_level(
+                session,
+                cycle,
+                int(intent.payload["level"]),
+                fill_price or D(intent.payload["market_price"]),
+                D(intent.payload["contracts"]),
+                D(intent.payload["actual_notional"] or intent.payload["target_notional"]),
+                ledger,
+                instruments,
+                theoretical=self.config.execution_phase == "signal_only",
+            )
+        elif intent.kind == IntentKind.CLOSE_CYCLE:
+            cycle = await session.get(StrategyCycle, intent.payload["cycle_id"])
+            if cycle is None:
+                return
+            if self.config.execution_phase == "demo_order" and self.executor is not None:
+                quote = QuoteGuard(
+                    last=fill_price or D(intent.payload["market_price"]),
+                    bid=None,
+                    ask=None,
+                    ts_ms=int(now.timestamp() * 1000),
+                    trigger_price=D(intent.payload.get("take_profit_price") or intent.payload["market_price"]),
+                )
+                await self.executor.close_cycle(
+                    session,
+                    cycle,
+                    D(str(cycle.position_contracts)),
+                    quote,
+                )
+                return
+            await self._close_cycle(session, cycle, fill_price or D(intent.payload["market_price"]), ledger)
+        elif intent.kind == IntentKind.UPDATE_TAKE_PROFIT:
+            cycle = await session.get(StrategyCycle, intent.payload["cycle_id"])
+            if cycle is None:
+                return
+            cycle.take_profit_price = D(intent.payload["take_profit_price"])
+            if intent.payload.get("average_price"):
+                cycle.average_price = D(intent.payload["average_price"])
+        elif intent.kind == IntentKind.DROP_WATCH:
+            cycle = await session.get(StrategyCycle, intent.payload["cycle_id"])
+            if cycle is not None and cycle.status in {
+                CycleStatus.WATCHING.value,
+                CycleStatus.IDLE.value,
+                CycleStatus.ENTRY_PENDING.value,
+            } and D(str(cycle.position_contracts)) == ZERO:
+                cycle.status = CycleStatus.CLOSED.value
+                cycle.close_reason = "dropped_from_ranking_no_position"
+                cycle.closed_at = now
+
+    async def _paper_fill_level(
+        self,
+        session: AsyncSession,
+        cycle: StrategyCycle,
+        level_number: int,
+        price: Decimal,
+        contracts: Decimal,
+        notional: Decimal,
+        ledger: StrategyLedger,
+        instruments: dict,
+        theoretical: bool,
+    ) -> None:
+        level = await session.scalar(
+            select(WaveLevel).where(
+                WaveLevel.cycle_id == cycle.id,
+                WaveLevel.level_number == level_number,
+            )
+        )
+        if level is None or level.status == "FILLED":
+            return
+        fee_ratio = D(self.config.taker_fee_pct) / D("100")
+        fee = notional * fee_ratio
+        level.status = "FILLED"
+        level.trigger_price = price
+        level.order_price = price
+        level.fill_avg_price = price
+        level.target_contracts = contracts
+        level.filled_contracts = contracts
+        level.triggered_at = utcnow()
+        level.filled_at = utcnow()
+        fill_id = f"{'TH' if theoretical else 'PAPER'}-{cycle.short_id}-L{level_number:02d}-{uuid4().hex[:8]}"
+        session.add(
+            Fill(
+                fill_id=fill_id,
+                inst_id=cycle.inst_id,
+                side="buy",
+                position_side="long",
+                price=price,
+                size=contracts,
+                fee=fee,
+                fee_currency="USDT",
+                realized_pnl=ZERO,
+                fill_time=utcnow(),
+                client_order_id=None,
+                raw_response_json={
+                    "theoretical": theoretical,
+                    "phase": self.config.execution_phase,
+                    "notional": str(notional),
+                },
+            )
+        )
+        cycle.position_contracts = D(str(cycle.position_contracts)) + contracts
+        cycle.current_level = level_number
+        cycle.status = CycleStatus.OPEN.value
+        cycle.total_fee = D(str(cycle.total_fee)) + fee
+        lots = await self._lots(session, cycle)
+        from app.strategy.take_profit import weighted_average_price, calculate_take_profit
+
+        if lots:
+            avg = weighted_average_price(lots)
+            cycle.average_price = avg
+            tp = calculate_take_profit(
+                mode=self.config.take_profit_mode,
+                lots=lots,
+                target_pct=D(self.config.take_profit_target_pct),
+                target_net_pct=D(self.config.take_profit_target_net_pct),
+                taker_fee_pct=D(self.config.taker_fee_pct),
+                level_prices=[D(str(lv.target_price)) for lv in (await session.scalars(
+                    select(WaveLevel).where(WaveLevel.cycle_id == cycle.id).order_by(WaveLevel.level_number)
+                )).all()],
+                current_filled_level=level_number,
+            )
+            cycle.take_profit_price = tp.price
+        ledger.total_fee = D(str(ledger.total_fee)) + fee
+
+    async def _close_cycle(
+        self,
+        session: AsyncSession,
+        cycle: StrategyCycle,
+        price: Decimal,
+        ledger: StrategyLedger,
+    ) -> None:
+        lots = await self._lots(session, cycle)
+        if not lots:
+            cycle.status = CycleStatus.CLOSED.value
+            cycle.close_reason = "take_profit_no_position"
+            cycle.closed_at = utcnow()
+            return
+        from app.strategy.take_profit import total_open_notional, weighted_average_price
+
+        avg = weighted_average_price(lots)
+        open_n = total_open_notional(lots)
+        close_n = open_n / avg * price
+        close_fee = close_n * (D(self.config.taker_fee_pct) / D("100"))
+        gross = close_n - open_n
+        session.add(
+            Fill(
+                fill_id=f"TP-{cycle.short_id}-{uuid4().hex[:8]}",
+                inst_id=cycle.inst_id,
+                side="sell",
+                position_side="long",
+                price=price,
+                size=D(str(cycle.position_contracts)),
+                fee=close_fee,
+                fee_currency="USDT",
+                realized_pnl=gross,
+                fill_time=utcnow(),
+                raw_response_json={"phase": self.config.execution_phase, "notional": str(close_n)},
+            )
+        )
+        cycle.realized_pnl = D(str(cycle.realized_pnl)) + gross
+        cycle.total_fee = D(str(cycle.total_fee)) + close_fee
+        cycle.position_contracts = ZERO
+        cycle.status = CycleStatus.CLOSED.value
+        cycle.close_reason = "take_profit"
+        cycle.closed_at = utcnow()
+        ledger.realized_pnl = D(str(ledger.realized_pnl)) + gross
+        ledger.total_fee = D(str(ledger.total_fee)) + close_fee
+        ledger.unrealized_pnl = ZERO
+        ledger.current_equity = (
+            D(str(ledger.initial_equity))
+            + D(str(ledger.realized_pnl))
+            + D(str(ledger.unrealized_pnl))
+            - D(str(ledger.total_fee))
+            - D(str(ledger.total_funding))
+        )
+        ledger.available_equity = ledger.current_equity
+        if D(str(ledger.current_equity)) > D(str(ledger.peak_equity)):
+            ledger.peak_equity = ledger.current_equity
+        dd = drawdown(D(str(ledger.current_equity)), D(str(ledger.peak_equity)))
+        if dd < D(str(ledger.max_drawdown)):
+            ledger.max_drawdown = dd
+
+    async def _lots(self, session: AsyncSession, cycle: StrategyCycle) -> list[PositionLot]:
+        from app.strategy.contract_size import InstrumentSpec, notional_of
+
+        fills = (
+            await session.scalars(
+                select(Fill)
+                .join(Order, Fill.order_id == Order.id)
+                .where(Order.cycle_id == cycle.id, Fill.side == "buy")
+            )
+        ).all()
+        inst = await session.get(InstrumentMetadata, cycle.inst_id)
+        spec = None
+        if inst is not None:
+            spec = InstrumentSpec(
+                inst_id=inst.inst_id,
+                ct_val=D(inst.ct_val),
+                ct_mult=D(inst.ct_mult),
+                ct_type=inst.ct_type or "linear",
+                lot_sz=D(inst.lot_sz),
+                min_sz=D(inst.min_sz),
+                tick_sz=D(inst.tick_sz),
+            )
+        levels = (
+            await session.scalars(
+                select(WaveLevel).where(
+                    WaveLevel.cycle_id == cycle.id, WaveLevel.status == "FILLED"
+                )
+            )
+        ).all()
+        lots: list[PositionLot] = []
+        for lv in levels:
+            px = D(str(lv.fill_avg_price or lv.target_price))
+            sz = D(str(lv.filled_contracts))
+            n = notional_of(sz, px, spec) if spec is not None else px * sz
+            lots.append(PositionLot(price=px, contracts=sz, fee=ZERO, notional=n))
+        fee_sum = ZERO
+        for fill in fills:
+            if fill.fill_time >= cycle.started_at and fill.side == "buy":
+                if cycle.closed_at and fill.fill_time > cycle.closed_at:
+                    continue
+                fee_sum += D(str(fill.fee))
+        if lots:
+            lots[0] = PositionLot(
+                price=lots[0].price,
+                contracts=lots[0].contracts,
+                fee=fee_sum,
+                notional=lots[0].notional,
+            )
+        return lots
+
+    async def _refresh_ledger(
+        self,
+        session: AsyncSession,
+        ledger: StrategyLedger,
+        marks: dict[str, Decimal],
+    ) -> None:
+        from app.strategy.contract_size import InstrumentSpec, notional_of
+
+        open_cycles = (
+            await session.scalars(
+                select(StrategyCycle).where(
+                    StrategyCycle.status == CycleStatus.OPEN.value,
+                    StrategyCycle.ledger_id == ledger.id,
+                )
+            )
+        ).all()
+        unreal = ZERO
+        notional = ZERO
+        margin = ZERO
+        for cycle in open_cycles:
+            if not cycle.average_price or D(str(cycle.position_contracts)) <= ZERO:
+                continue
+            mark = marks.get(cycle.inst_id) or D(str(cycle.average_price))
+            avg = D(str(cycle.average_price))
+            qty = D(str(cycle.position_contracts))
+            inst = await session.get(InstrumentMetadata, cycle.inst_id)
+            if inst is not None:
+                spec = InstrumentSpec(
+                    inst_id=inst.inst_id,
+                    ct_val=D(inst.ct_val),
+                    ct_mult=D(inst.ct_mult),
+                    ct_type=inst.ct_type or "linear",
+                    lot_sz=D(inst.lot_sz),
+                    min_sz=D(inst.min_sz),
+                    tick_sz=D(inst.tick_sz),
+                )
+                pos_notional = notional_of(qty, avg, spec)
+                mark_notional = notional_of(qty, mark, spec)
+            else:
+                pos_notional = avg * qty
+                mark_notional = mark * qty
+            notional += mark_notional
+            unreal += mark_notional - pos_notional
+            margin += pos_notional / D(self.config.leverage)
+        ledger.unrealized_pnl = unreal
+        ledger.position_notional = notional
+        ledger.used_margin = margin
+        ledger.current_equity = (
+            D(str(ledger.initial_equity))
+            + D(str(ledger.realized_pnl))
+            + D(str(ledger.unrealized_pnl))
+            - D(str(ledger.total_fee))
+            - D(str(ledger.total_funding))
+        )
+        ledger.available_equity = D(str(ledger.current_equity)) - margin
+        last = await session.scalar(
+            select(EquitySnapshot)
+            .where(EquitySnapshot.ledger_id == ledger.id)
+            .order_by(EquitySnapshot.captured_at.desc())
+            .limit(1)
+        )
+        now = utcnow()
+        bucket = current_closed_candle_open(now)
+        last_bucket = current_closed_candle_open(last.captured_at) if last is not None else None
+        if last is None or last_bucket != bucket:
+            session.add(
+                EquitySnapshot(
+                    ledger_id=ledger.id,
+                    equity=ledger.current_equity,
+                    realized_equity=D(str(ledger.initial_equity)) + D(str(ledger.realized_pnl)) - D(str(ledger.total_fee)),
+                    unrealized_pnl=ledger.unrealized_pnl,
+                    drawdown=drawdown(D(str(ledger.current_equity)), D(str(ledger.peak_equity))),
+                    used_margin=margin,
+                )
+            )
+
+    async def _cycle_state(self, session: AsyncSession, row: StrategyCycle) -> CycleState:
+        levels = (
+            await session.scalars(
+                select(WaveLevel)
+                .where(WaveLevel.cycle_id == row.id)
+                .order_by(WaveLevel.level_number)
+            )
+        ).all()
+        filled = {lv.level_number for lv in levels if lv.status == "FILLED"}
+        pending_orders = (
+            await session.scalars(
+                select(Order).where(
+                    Order.cycle_id == row.id,
+                    Order.status.in_(["SUBMITTING", "SUBMITTED", "PARTIALLY_FILLED", "FILLED", "UNKNOWN"]),
+                )
+            )
+        ).all()
+        level_by_id = {lv.id: lv.level_number for lv in levels}
+        blocked = {
+            level_by_id[order.level_id]
+            for order in pending_orders
+            if order.level_id and order.level_id in level_by_id
+        }
+        lots = await self._lots(session, row)
+        return CycleState(
+            cycle_id=row.id,
+            short_id=row.short_id,
+            inst_id=row.inst_id,
+            status=CycleStatus(row.status),
+            anchor_price=D(str(row.anchor_price)),
+            levels=[
+                WaveLevelQuote(level_number=lv.level_number, target_price=D(str(lv.target_price)))
+                for lv in levels
+            ],
+            filled_levels=filled,
+            lots=lots,
+            take_profit_price=D(str(row.take_profit_price)) if row.take_profit_price is not None else None,
+            entry_rank=row.entry_rank or 0,
+            entry_change_24h=D(str(row.entry_change_24h or "0")),
+            in_ranking=True,
+            blocked_levels=blocked,
+            config_snapshot=row.config_snapshot_json,
+        )
+
+    async def _load_active_cycles(self, session: AsyncSession) -> list[CycleState]:
+        ledger = await self._ledger(session)
+        rows = (
+            await session.scalars(
+                select(StrategyCycle).where(
+                    StrategyCycle.status.notin_(["CLOSED"]),
+                    StrategyCycle.ledger_id == ledger.id,
+                )
+            )
+        ).all()
+        return [await self._cycle_state(session, row) for row in rows]
+
+    async def _upsert_instruments(self, session: AsyncSession, instruments: dict[str, dict]) -> None:
+        for inst_id, item in instruments.items():
+            row = await session.get(InstrumentMetadata, inst_id)
+            payload = dict(
+                inst_type=item.get("instType") or "SWAP",
+                base_ccy=item.get("baseCcy") or "",
+                quote_ccy=item.get("quoteCcy") or "",
+                settle_ccy=item.get("settleCcy") or "",
+                ct_val=item.get("ctVal") or "0",
+                ct_mult=item.get("ctMult") or "1",
+                ct_type=item.get("ctType") or "",
+                lot_sz=item.get("lotSz") or "1",
+                min_sz=item.get("minSz") or "1",
+                tick_sz=item.get("tickSz") or "0.0001",
+                max_lmt_sz=item.get("maxLmtSz"),
+                max_mkt_sz=item.get("maxMktSz"),
+                state=item.get("state") or "",
+                list_time=item.get("listTime"),
+                exp_time=item.get("expTime"),
+                raw_json=item,
+            )
+            if row is None:
+                session.add(InstrumentMetadata(inst_id=inst_id, **payload))
+            else:
+                for key, value in payload.items():
+                    setattr(row, key, value)
+
+    async def _ledger(self, session: AsyncSession) -> StrategyLedger:
+        row = await session.scalar(
+            select(StrategyLedger).where(StrategyLedger.name == self.config.strategy_name)
+        )
+        if row is None:
+            initial = D(self.config.ledger_initial_equity_usdt)
+            row = StrategyLedger(
+                name=self.config.strategy_name,
+                initial_equity=initial,
+                current_equity=initial,
+                available_equity=initial,
+                peak_equity=initial,
+            )
+            session.add(row)
+            await session.flush()
+        return row
+
+    async def _control(self, session: AsyncSession) -> ControlState:
+        row = await session.get(ControlState, "global")
+        if row is None:
+            row = ControlState(id="global", trading_env="demo")
+            session.add(row)
+            await session.flush()
+        return row
+
+    async def _event(
+        self,
+        session: AsyncSession,
+        event: str,
+        reason: str,
+        payload: dict,
+        inst_id: str | None = None,
+        cycle_id: str | None = None,
+    ) -> None:
+        session.add(
+            StrategyEvent(
+                event=event,
+                inst_id=None if inst_id == "*" else inst_id,
+                cycle_id=cycle_id,
+                payload_json=payload,
+                reason=reason,
+            )
+        )

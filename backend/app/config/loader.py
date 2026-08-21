@@ -1,0 +1,308 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field
+
+from app.core.decimal_utils import D
+
+CONFIRMED_KEYS = {
+    "timeframe",
+    "ranking_limit",
+    "leverage",
+    "ledger_initial_equity",
+    "wave_gap_pct",
+    "max_wave_levels",
+}
+
+HYPOTHESIS_KEYS = {
+    "entry_mode",
+    "wave_calculation",
+    "sizing_mode",
+    "margin_pct_per_level",
+    "take_profit_pct",
+    "drop_from_ranking_behavior",
+    "allow_multiple_cycles_per_instrument",
+    "direction",
+}
+
+
+class ConfirmedParams(BaseModel):
+    timeframe: str = "15m"
+    ranking_limit: int = 3
+    leverage: str = "10"
+    ledger_initial_equity: str = "1000"
+    wave_gap_pct: str = "3.33"
+    max_wave_levels: int = 10
+
+
+class HypothesisParams(BaseModel):
+    entry_mode: str = "immediate_on_rank"
+    wave_calculation: str = "geometric"
+    sizing_mode: str = "equity_margin_pct"
+    margin_pct_per_level: str = "2.00"
+    take_profit_pct: str = "0.50"
+    drop_from_ranking_behavior: str = "manage_existing_only"
+    allow_multiple_cycles_per_instrument: bool = False
+    direction: str = "long_only"
+
+
+class StrategyConfig(BaseModel):
+    raw: dict[str, Any]
+    confirmed: ConfirmedParams
+    hypothesis: HypothesisParams
+
+    app_name: str = "okx-wave-dca"
+    timezone: str = "UTC"
+    trading_environment: Literal["demo"] = "demo"
+    simulated_trading: bool = True
+    live_trading_enabled: bool = False
+
+    ledger_initial_equity_usdt: str = "1000"
+    instrument_type: str = "SWAP"
+    settle_currency: str = "USDT"
+
+    ranking_timeframe: str = "15m"
+    ranking_metric: str = "change_24h"
+    ranking_limit: int = 3
+    ranking_refresh_on_candle_close: bool = True
+    execution_delay_seconds: int = 3
+
+    strategy_name: str = "wave_dca"
+    direction: str = "long_only"
+
+    entry_mode: str = "immediate_on_rank"
+    pullback_pct: str = "1.00"
+
+    leverage: str = "10"
+    margin_mode: str = "isolated"
+    position_mode: str = "long_short"
+
+    wave_gap_pct: str = "3.33"
+    max_levels: int = 1
+    wave_calculation_mode: str = "geometric"
+    crossed_levels_behavior: str = "nearest_only"
+    price_rounding: str = "floor"
+
+    sizing_mode: str = "equity_margin_pct"
+    margin_pct_per_level: str = "2.00"
+    fixed_margin_usdt: str = "1.00"
+    fixed_notional_usdt: str = "10"
+    total_margin_pct: str = "2.00"
+    split_by: str = "ranking_limit"
+
+    take_profit_mode: str = "net_profit_pct"
+    take_profit_target_pct: str = "0.50"
+    take_profit_target_net_pct: str = "0.50"
+    taker_fee_pct: str = "0.05"
+
+    ranking_exit_no_position: str = "remove_from_watchlist"
+    ranking_exit_has_position: str = "continue_manage"
+    ranking_exit_allow_new_dca: bool = True
+    ranking_exit_force_close: bool = False
+
+    allow_multiple_active_cycles_per_instrument: bool = False
+
+    execution_phase: str = "signal_only"
+    order_type: str = "market"
+    max_slippage_pct: str = "0.50"
+    max_quote_age_ms: int = 3000
+    request_expiry_ms: int = 5000
+
+    retry_max_attempts: int = 5
+    retry_initial_delay_ms: int = 250
+    retry_max_delay_ms: int = 5000
+    retry_jitter: bool = True
+
+    max_active_instruments: int = 3
+    max_levels_per_instrument: int = 1
+    max_total_margin_pct: str = "100"
+    max_instrument_margin_pct: str = "40"
+    emergency_close_enabled: bool = False
+
+    profile_id: str = "short"
+    profile_label: str = "短线"
+
+    def snapshot(self) -> dict[str, Any]:
+        payload = self.model_dump(exclude={"raw"})
+        payload["param_origin"] = {
+            "confirmed": list(CONFIRMED_KEYS),
+            "hypothesis": list(HYPOTHESIS_KEYS),
+        }
+        return payload
+
+    def public_view(self) -> dict[str, Any]:
+        return {
+            "confirmed": self.confirmed.model_dump(),
+            "hypothesis": self.hypothesis.model_dump(),
+            "hypothesis_label": "待验证规则",
+            "confirmed_label": "已确认参数",
+            "implementation": self.snapshot(),
+            "profileId": self.profile_id,
+            "profileLabel": self.profile_label,
+        }
+
+
+def _nested(raw: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    cursor: Any = raw
+    for key in keys:
+        if not isinstance(cursor, dict) or key not in cursor:
+            return default
+        cursor = cursor[key]
+    return cursor
+
+
+STRATEGY_PROFILES = ("short", "wave")
+
+
+def load_strategy_config(path: str | Path, profile: str | None = None) -> StrategyConfig:
+    config_path = Path(path)
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    if raw.get("exchange", {}).get("live_trading_enabled"):
+        raise RuntimeError("配置禁止启用实盘")
+    if raw.get("exchange", {}).get("trading_environment") != "demo":
+        raise RuntimeError("配置必须锁定 trading_environment=demo")
+
+    confirmed = ConfirmedParams.model_validate(raw.get("confirmed") or {})
+    hypothesis = HypothesisParams.model_validate(raw.get("hypothesis") or {})
+    profile_id = profile or "short"
+    if profile_id not in STRATEGY_PROFILES:
+        raise ValueError(f"未知策略档本: {profile_id}")
+    overlay = ((raw.get("strategies") or {}).get(profile_id) or {})
+    profile_label = str(overlay.get("label") or ("短线" if profile_id == "short" else "波差"))
+    margin_pct = str(
+        overlay.get(
+            "margin_pct_per_level",
+            _nested(raw, "position_sizing", "margin_pct_per_level", default=hypothesis.margin_pct_per_level),
+        )
+    )
+    max_levels = int(
+        overlay.get("max_levels", _nested(raw, "wave", "max_levels", default=confirmed.max_wave_levels))
+    )
+    max_levels_per_instrument = int(
+        overlay.get(
+            "max_levels_per_instrument",
+            _nested(raw, "risk", "max_levels_per_instrument", default=max_levels),
+        )
+    )
+    hypothesis = hypothesis.model_copy(update={"margin_pct_per_level": margin_pct})
+
+    return StrategyConfig(
+        raw=raw,
+        confirmed=confirmed,
+        hypothesis=hypothesis,
+        app_name=_nested(raw, "app", "name", default="okx-wave-dca"),
+        timezone=_nested(raw, "app", "timezone", default="UTC"),
+        trading_environment="demo",
+        simulated_trading=True,
+        live_trading_enabled=False,
+        ledger_initial_equity_usdt=str(
+            _nested(raw, "ledger", "initial_equity_usdt", default=confirmed.ledger_initial_equity)
+        ),
+        instrument_type=_nested(raw, "market", "instrument_type", default="SWAP"),
+        settle_currency=_nested(raw, "market", "settle_currency", default="USDT"),
+        ranking_timeframe=_nested(raw, "ranking", "timeframe", default=confirmed.timeframe),
+        ranking_metric=_nested(raw, "ranking", "metric", default="change_24h"),
+        ranking_limit=int(_nested(raw, "ranking", "limit", default=confirmed.ranking_limit)),
+        ranking_refresh_on_candle_close=bool(
+            _nested(raw, "ranking", "refresh_on_candle_close", default=True)
+        ),
+        execution_delay_seconds=int(
+            _nested(
+                raw,
+                "scheduler",
+                "execution_delay_seconds",
+                default=_nested(raw, "ranking", "execution_delay_seconds", default=3),
+            )
+        ),
+        strategy_name=profile_id,
+        direction=_nested(raw, "strategy", "direction", default=hypothesis.direction),
+        entry_mode=_nested(raw, "entry", "mode", default=hypothesis.entry_mode),
+        pullback_pct=str(_nested(raw, "entry", "pullback_pct", default="1.00")),
+        leverage=str(_nested(raw, "account", "leverage", default=confirmed.leverage)),
+        margin_mode=_nested(raw, "account", "margin_mode", default="isolated"),
+        position_mode=_nested(raw, "account", "position_mode", default="long_short"),
+        wave_gap_pct=str(_nested(raw, "wave", "gap_pct", default=confirmed.wave_gap_pct)),
+        max_levels=max_levels,
+        wave_calculation_mode=_nested(
+            raw, "wave", "calculation_mode", default=hypothesis.wave_calculation
+        ),
+        crossed_levels_behavior=_nested(
+            raw, "wave", "crossed_levels_behavior", default="nearest_only"
+        ),
+        price_rounding=_nested(raw, "wave", "price_rounding", default="floor"),
+        sizing_mode=_nested(raw, "position_sizing", "mode", default=hypothesis.sizing_mode),
+        margin_pct_per_level=margin_pct,
+        fixed_margin_usdt=str(_nested(raw, "position_sizing", "fixed_margin_usdt", default="1.00")),
+        fixed_notional_usdt=str(
+            _nested(raw, "position_sizing", "fixed_notional_usdt", default="10")
+        ),
+        total_margin_pct=str(overlay.get("total_margin_pct", margin_pct)),
+        split_by=_nested(raw, "position_sizing", "split_by", default="ranking_limit"),
+        take_profit_mode=_nested(raw, "take_profit", "mode", default="net_profit_pct"),
+        take_profit_target_pct=str(
+            _nested(raw, "take_profit", "target_pct", default=hypothesis.take_profit_pct)
+        ),
+        take_profit_target_net_pct=str(
+            _nested(raw, "take_profit", "target_net_pct", default=hypothesis.take_profit_pct)
+        ),
+        taker_fee_pct=str(_nested(raw, "take_profit", "taker_fee_pct", default="0.05")),
+        ranking_exit_no_position=_nested(
+            raw, "ranking_exit", "no_position", default="remove_from_watchlist"
+        ),
+        ranking_exit_has_position=_nested(
+            raw, "ranking_exit", "has_position", default="continue_manage"
+        ),
+        ranking_exit_allow_new_dca=bool(
+            _nested(raw, "ranking_exit", "allow_new_dca", default=True)
+        ),
+        ranking_exit_force_close=bool(
+            _nested(raw, "ranking_exit", "force_close", default=False)
+        ),
+        allow_multiple_active_cycles_per_instrument=bool(
+            _nested(
+                raw,
+                "cycle",
+                "allow_multiple_active_cycles_per_instrument",
+                default=hypothesis.allow_multiple_cycles_per_instrument,
+            )
+        ),
+        execution_phase=_nested(raw, "execution", "phase", default="signal_only"),
+        order_type=_nested(raw, "execution", "order_type", default="market"),
+        max_slippage_pct=str(_nested(raw, "execution", "max_slippage_pct", default="0.50")),
+        max_quote_age_ms=int(_nested(raw, "execution", "max_quote_age_ms", default=3000)),
+        request_expiry_ms=int(_nested(raw, "execution", "request_expiry_ms", default=5000)),
+        retry_max_attempts=int(_nested(raw, "retry", "max_attempts", default=5)),
+        retry_initial_delay_ms=int(_nested(raw, "retry", "initial_delay_ms", default=250)),
+        retry_max_delay_ms=int(_nested(raw, "retry", "max_delay_ms", default=5000)),
+        retry_jitter=bool(_nested(raw, "retry", "jitter", default=True)),
+        max_active_instruments=int(_nested(raw, "risk", "max_active_instruments", default=3)),
+        max_levels_per_instrument=max_levels_per_instrument,
+        max_total_margin_pct=str(_nested(raw, "risk", "max_total_margin_pct", default="100")),
+        max_instrument_margin_pct=str(
+            _nested(raw, "risk", "max_instrument_margin_pct", default="40")
+        ),
+        emergency_close_enabled=bool(
+            _nested(raw, "risk", "emergency_close_enabled", default=False)
+        ),
+        profile_id=profile_id,
+        profile_label=profile_label,
+    )
+
+
+def load_all_strategy_profiles(path: str | Path) -> dict[str, StrategyConfig]:
+    return {name: load_strategy_config(path, name) for name in STRATEGY_PROFILES}
+
+
+def assert_decimal_fields(config: StrategyConfig) -> None:
+    for field in (
+        config.ledger_initial_equity_usdt,
+        config.wave_gap_pct,
+        config.leverage,
+        config.margin_pct_per_level,
+        config.take_profit_target_pct,
+        config.taker_fee_pct,
+    ):
+        D(field)

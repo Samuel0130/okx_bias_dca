@@ -1,0 +1,76 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: okx_dca
+      POSTGRES_PASSWORD: okx_dca
+      POSTGRES_DB: okx_dca
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U okx_dca"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file: .env
+    environment:
+      APP_ENV: development
+      TRADING_ENV: demo
+      OKX_SIMULATED_TRADING: "1"
+      ENABLE_LIVE_TRADING: "false"
+      DATABASE_URL: postgresql+asyncpg://okx_dca:okx_dca@postgres:5432/okx_dca
+      REDIS_URL: redis://redis:6379/0
+      STRATEGY_CONFIG_PATH: /app/config/strategy.demo.yaml
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file: .env
+    environment:
+      APP_ENV: development
+      TRADING_ENV: demo
+      OKX_SIMULATED_TRADING: "1"
+      ENABLE_LIVE_TRADING: "false"
+      DATABASE_URL: postgresql+asyncpg://okx_dca:okx_dca@postgres:5432/okx_dca
+      REDIS_URL: redis://redis:6379/0
+      STRATEGY_CONFIG_PATH: /app/config/strategy.demo.yaml
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+    environment:
+      NEXT_PUBLIC_API_BASE: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
+volumes:
+  postgres-data:
