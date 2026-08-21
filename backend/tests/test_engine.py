@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -12,7 +13,7 @@ from app.strategy.take_profit import PositionLot, stop_price_from_last_fill, tra
 from tests.conftest import ROOT, demo_config
 
 
-def _cand(inst: str, change: str, last: str = "100") -> RankingCandidate:
+def _cand(inst: str, change: str, last: str = "100", quote_volume: str = "2000000") -> RankingCandidate:
     return RankingCandidate(
         inst_id=inst,
         last=D(last),
@@ -20,7 +21,7 @@ def _cand(inst: str, change: str, last: str = "100") -> RankingCandidate:
         change_24h=D(change),
         vol_24h=D("1"),
         vol_ccy_24h=D("1"),
-        quote_volume_est=D("100"),
+        quote_volume_est=D(quote_volume),
         ts_ms=1,
         state="live",
         settle_ccy="USDT",
@@ -415,3 +416,111 @@ def test_wave_arms_trail_from_level_four():
     trails = [i for i in intents if i.kind == IntentKind.UPDATE_TRAIL]
     assert len(trails) == 1
     assert D(trails[0].payload["trail_stop_price"]) == trailing_stop_price(D("110"), D("3.33"), D("100.6"))
+
+
+def test_skips_open_when_quote_volume_too_thin():
+    engine = StrategyEngine(demo_config())
+    ranked = [_cand("CHZ-USDT-SWAP", "20", quote_volume="900000")]
+    intents = engine.on_ranking(ranked, [], {"CHZ-USDT-SWAP": _inst("CHZ-USDT-SWAP")}, Decimal("1000"), False, True)
+    assert not any(i.kind == IntentKind.CREATE_CYCLE for i in intents)
+    assert any("估算成交额低于" in i.reason for i in intents)
+
+
+def test_opens_when_quote_volume_meets_floor():
+    engine = StrategyEngine(demo_config())
+    ranked = [_cand("BCH-USDT-SWAP", "20", quote_volume="1000000")]
+    intents = engine.on_ranking(ranked, [], {"BCH-USDT-SWAP": _inst("BCH-USDT-SWAP")}, Decimal("1000"), False, True)
+    assert any(i.kind == IntentKind.CREATE_CYCLE for i in intents)
+
+
+def test_thin_existing_position_is_not_closed_for_volume():
+    engine = StrategyEngine(demo_config())
+    held = [
+        _wave_cycle(
+            cycle_id="chz",
+            short_id="CHZ",
+            inst_id="CHZ-USDT-SWAP",
+            lots=[_lot()],
+        )
+    ]
+    ranked = [_cand("BCH-USDT-SWAP", "20", quote_volume="5000000")]
+    intents = engine.on_ranking(
+        ranked,
+        held,
+        {"BCH-USDT-SWAP": _inst("BCH-USDT-SWAP"), "CHZ-USDT-SWAP": _inst("CHZ-USDT-SWAP")},
+        Decimal("1000"),
+        False,
+        True,
+        hold_ranked=ranked,
+        protect_hold_ids={"CHZ-USDT-SWAP"},
+    )
+    assert not any(i.kind == IntentKind.CLOSE_CYCLE and i.inst_id == "CHZ-USDT-SWAP" for i in intents)
+    assert any(i.kind == IntentKind.CREATE_CYCLE and i.inst_id == "BCH-USDT-SWAP" for i in intents)
+
+
+def test_time_stop_closes_when_still_underwater():
+    engine = StrategyEngine(demo_config())
+    opened = datetime(2026, 8, 22, 0, 0, tzinfo=timezone.utc)
+    cycle = _wave_cycle(
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels={1},
+        lots=[_lot()],
+        take_profit_price=D("100.6"),
+        opened_at=opened,
+    )
+    early = engine.on_price(
+        cycle, D("99.5"), D("99.5"), _inst("AAA-USDT-SWAP"), Decimal("1000"), now=opened + timedelta(minutes=29)
+    )
+    assert not any(i.kind == IntentKind.CLOSE_CYCLE for i in early)
+    hit = engine.on_price(
+        cycle, D("99.5"), D("99.5"), _inst("AAA-USDT-SWAP"), Decimal("1000"), now=opened + timedelta(minutes=30)
+    )
+    closes = [i for i in hit if i.kind == IntentKind.CLOSE_CYCLE]
+    assert len(closes) == 1
+    assert closes[0].payload["close_reason"] == "time_stop"
+
+
+def test_time_stop_skips_when_above_average_or_trail_armed():
+    engine = StrategyEngine(demo_config())
+    opened = datetime(2026, 8, 22, 0, 0, tzinfo=timezone.utc)
+    now = opened + timedelta(minutes=30)
+    above = _wave_cycle(
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels={1},
+        lots=[_lot()],
+        take_profit_price=D("100.6"),
+        opened_at=opened,
+    )
+    above_intents = engine.on_price(above, D("100.2"), D("100.2"), _inst("AAA-USDT-SWAP"), Decimal("1000"), now=now)
+    assert not any(i.payload.get("close_reason") == "time_stop" for i in above_intents)
+    armed = _wave_cycle(
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels={1},
+        lots=[_lot()],
+        take_profit_price=D("100.6"),
+        opened_at=opened,
+        trail_armed=True,
+        trail_high=D("101"),
+        trail_stop_price=D("97.6"),
+    )
+    armed_intents = engine.on_price(armed, D("99"), D("99"), _inst("AAA-USDT-SWAP"), Decimal("1000"), now=now)
+    assert not any(i.payload.get("close_reason") == "time_stop" for i in armed_intents)
+
+
+def test_wave_does_not_use_time_stop():
+    engine = StrategyEngine(load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave"))
+    opened = datetime(2026, 8, 22, 0, 0, tzinfo=timezone.utc)
+    cycle = _wave_cycle(
+        lots=[_lot()],
+        take_profit_price=D("100.6"),
+        opened_at=opened,
+    )
+    intents = engine.on_price(
+        cycle,
+        D("99.5"),
+        D("99.5"),
+        _inst("AAA-USDT-SWAP"),
+        Decimal("1000"),
+        now=opened + timedelta(minutes=30),
+    )
+    assert not any(i.payload.get("close_reason") == "time_stop" for i in intents)

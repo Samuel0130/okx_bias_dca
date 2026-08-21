@@ -251,7 +251,7 @@ async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
     if order.action in {"CLOSE", "TP"} and order.status == "FILLED":
         cycle.position_contracts = ZERO
         cycle.status = CycleStatus.CLOSED.value
-        if cycle.close_reason not in {"stop_loss", "trail_stop", "dropped_from_ranking"}:
+        if cycle.close_reason not in {"stop_loss", "trail_stop", "dropped_from_ranking", "time_stop"}:
             cycle.close_reason = "take_profit"
         cycle.closed_at = fill.fill_time
         cycle.realized_pnl = D(str(cycle.realized_pnl)) + fill.realized_pnl

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import StrEnum
 from uuid import uuid4
@@ -64,9 +65,16 @@ class CycleState:
     trail_armed: bool = False
     trail_high: Decimal | None = None
     trail_stop_price: Decimal | None = None
+    opened_at: datetime | None = None
 
     def current_filled(self) -> int:
         return len(self.filled_levels)
+
+
+def _aware_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 def _spec_from_instrument(inst: dict) -> InstrumentSpec:
@@ -99,11 +107,13 @@ class StrategyEngine:
         ws_ok: bool,
         hold_ranked: list[RankingCandidate] | None = None,
         last_by_inst: dict[str, Decimal] | None = None,
+        protect_hold_ids: set[str] | None = None,
     ) -> list[Intent]:
         intents: list[Intent] = []
         entry_ids = {item.inst_id for item in ranked if not is_excluded_inst(item.inst_id)}
         hold_list = hold_ranked if hold_ranked is not None else ranked
         hold_ids = {item.inst_id for item in hold_list if not is_excluded_inst(item.inst_id)}
+        protect_ids = {inst for inst in (protect_hold_ids or set()) if not is_excluded_inst(inst)}
         prices = dict(last_by_inst or {})
         for item in list(ranked) + list(hold_list):
             prices.setdefault(item.inst_id, item.last)
@@ -115,6 +125,14 @@ class StrategyEngine:
             excluded = is_excluded_inst(cycle.inst_id)
             if not excluded and cycle.inst_id in hold_ids:
                 cycle.in_ranking = cycle.inst_id in entry_ids
+                continue
+            has_exposure = (
+                bool(cycle.lots)
+                or cycle.current_filled() > 0
+                or cycle.status == CycleStatus.ENTRY_PENDING
+            )
+            if not excluded and has_exposure and cycle.inst_id in protect_ids:
+                cycle.in_ranking = False
                 continue
             cycle.in_ranking = False
             last_px = prices.get(cycle.inst_id)
@@ -159,6 +177,17 @@ class StrategyEngine:
         for item in ranked:
             if is_excluded_inst(item.inst_id):
                 intents.append(Intent(IntentKind.SKIP, item.inst_id, "测试币不交易", {}))
+                continue
+            min_quote = D(self.config.ranking_min_quote_volume_usdt)
+            if min_quote > ZERO and item.quote_volume_est < min_quote:
+                intents.append(
+                    Intent(
+                        IntentKind.SKIP,
+                        item.inst_id,
+                        f"估算成交额低于 {min_quote} U，跳过开仓",
+                        {"quote_volume_est": str(item.quote_volume_est)},
+                    )
+                )
                 continue
             existing = active_by_inst.get(item.inst_id)
             if existing is not None:
@@ -268,6 +297,7 @@ class StrategyEngine:
         mark_price: Decimal,
         instrument: dict,
         equity: Decimal,
+        now: datetime | None = None,
     ) -> list[Intent]:
         intents: list[Intent] = []
         if cycle.status in {CycleStatus.CLOSED, CycleStatus.PAUSED, CycleStatus.ERROR}:
@@ -293,6 +323,10 @@ class StrategyEngine:
                         },
                     )
                 )
+                return intents
+            timed = self._time_stop_intent(cycle, market_price, mark_price, now)
+            if timed is not None:
+                intents.append(timed)
                 return intents
 
         if cycle.status == CycleStatus.OPEN and cycle.lots and cycle.take_profit_price is not None:
@@ -381,6 +415,35 @@ class StrategyEngine:
                 )
             )
         return intents
+
+    def _time_stop_intent(
+        self,
+        cycle: CycleState,
+        market_price: Decimal,
+        mark_price: Decimal,
+        now: datetime | None,
+    ) -> Intent | None:
+        minutes = int(self.config.time_stop_after_minutes or 0)
+        if minutes <= 0 or cycle.opened_at is None or not cycle.lots or cycle.trail_armed:
+            return None
+        clock = now or datetime.now(timezone.utc)
+        if _aware_utc(clock) - _aware_utc(cycle.opened_at) < timedelta(minutes=minutes):
+            return None
+        avg = weighted_average_price(cycle.lots)
+        if avg <= ZERO or min(market_price, mark_price) >= avg:
+            return None
+        return Intent(
+            IntentKind.CLOSE_CYCLE,
+            cycle.inst_id,
+            f"开仓已满 {minutes} 分钟仍在均价下方，时间止损",
+            {
+                "cycle_id": cycle.cycle_id,
+                "market_price": str(market_price),
+                "mark_price": str(mark_price),
+                "average_price": str(avg),
+                "close_reason": "time_stop",
+            },
+        )
 
     def _pullback_entry_intents(
         self,

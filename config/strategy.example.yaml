@@ -44,6 +44,7 @@ ranking:
   hold_limit: 10
   refresh_on_candle_close: true
   execution_delay_seconds: 3
+  min_quote_volume_usdt: "1000000"
 
 strategy:
   name: wave_dca
@@ -86,6 +87,9 @@ stop_loss:
   enabled: true
   after_last_level_pct: "3.33"
   max_avg_drawdown_pct: "7.00"
+
+time_stop:
+  after_minutes: 0
 
 ranking_exit:
   no_position: remove_from_watchlist

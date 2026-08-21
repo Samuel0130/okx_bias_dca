@@ -260,6 +260,8 @@ class DemoExecutor:
             tag = "TR"
         elif close_reason == "dropped_from_ranking":
             tag = "RK"
+        elif close_reason == "time_stop":
+            tag = "TS"
         else:
             tag = "TP"
         cl_ord_id = make_cl_ord_id(cycle.short_id, tag, "CLOSE", 1)

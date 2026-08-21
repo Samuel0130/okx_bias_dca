@@ -21,7 +21,7 @@ from app.models.tables import (
     StrategyLedger,
     WaveLevel,
 )
-from app.ranking.engine import is_excluded_inst
+from app.ranking.engine import is_excluded_inst, is_liquid_enough
 from app.strategy.contract_size import InstrumentSpec, notional_of
 from app.strategy.state_machine import CycleStatus
 
@@ -52,7 +52,13 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
             )
         ).all() if ledger is not None else []
         cycle_map = {c.inst_id: c for c in cycles}
-        usable = [row for row in rows if not is_excluded_inst(row.inst_id)]
+        min_quote = D(config.ranking_min_quote_volume_usdt)
+        usable = [
+            row
+            for row in rows
+            if not is_excluded_inst(row.inst_id)
+            and is_liquid_enough(D(str(row.quote_volume_est)), min_quote)
+        ]
         hold_n = max(int(config.ranking_hold_limit), int(config.ranking_limit))
         entry_n = int(config.ranking_limit)
         for idx, row in enumerate(usable[:hold_n], start=1):

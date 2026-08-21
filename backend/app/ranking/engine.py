@@ -39,10 +39,18 @@ def is_tradable_usdt_swap(
     return inst_type == "SWAP" and settle_ccy == "USDT" and state == "live"
 
 
+def is_liquid_enough(quote_volume_est: Decimal, min_quote_volume: Decimal) -> bool:
+    if min_quote_volume <= ZERO:
+        return True
+    return quote_volume_est >= min_quote_volume
+
+
 def rank_candidates(
     candidates: list[RankingCandidate],
     limit: int,
+    min_quote_volume: Decimal | None = None,
 ) -> list[RankingCandidate]:
+    min_vol = min_quote_volume if min_quote_volume is not None else ZERO
     valid = [
         item
         for item in candidates
@@ -50,6 +58,7 @@ def rank_candidates(
         and item.last > ZERO
         and item.open_24h > ZERO
         and not is_excluded_inst(item.inst_id)
+        and is_liquid_enough(item.quote_volume_est, min_vol)
     ]
     ordered = sorted(valid, key=lambda item: item.change_24h, reverse=True)
     return ordered[:limit]

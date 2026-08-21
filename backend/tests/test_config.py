@@ -19,6 +19,7 @@ def test_wave_profile_uses_four_levels():
     assert config.margin_pct_per_level == "3.33"
     assert config.max_levels_per_instrument == 4
     assert config.stop_loss_max_avg_drawdown_pct == "7.00"
+    assert config.time_stop_after_minutes == 0
 
 
 def test_short_profile_is_single_level():
@@ -27,6 +28,8 @@ def test_short_profile_is_single_level():
     assert config.max_levels == 1
     assert config.margin_pct_per_level == "2.00"
     assert config.entry_mode == "immediate_on_rank"
+    assert config.time_stop_after_minutes == 30
+    assert config.ranking_min_quote_volume_usdt == "1000000"
 
 
 def test_pullback_profile_waits_for_dip():
@@ -35,6 +38,7 @@ def test_pullback_profile_waits_for_dip():
     assert config.entry_mode == "pullback_on_rank"
     assert config.pullback_pct == "1.00"
     assert config.max_levels == 1
+    assert config.time_stop_after_minutes == 30
 
 
 def test_live_trading_rejected_in_yaml(tmp_path):

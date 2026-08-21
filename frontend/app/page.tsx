@@ -120,6 +120,7 @@ function closeReasonLabel(reason: string | null | undefined): string {
     dropped_from_ranking: "掉出前十",
     trail_stop: "移动止损",
     stop_loss: "止损",
+    time_stop: "时间止损",
     exchange_forced_close: "强平",
     exchange_rejected: "拒单",
     reconcile_qty: "对账平仓",

@@ -30,7 +30,7 @@ from app.models.tables import (
     StrategyLedger,
     WaveLevel,
 )
-from app.ranking.engine import RankingCandidate, is_excluded_inst, rank_candidates
+from app.ranking.engine import RankingCandidate, is_excluded_inst, is_liquid_enough, rank_candidates
 from app.strategy.contract_size import contracts_from_notional
 from app.strategy.engine import CycleState, Intent, IntentKind, StrategyEngine, _spec_from_instrument
 from app.strategy.level_calculator import WaveLevelQuote
@@ -72,6 +72,9 @@ class RankingScanService:
         self.engine = StrategyEngine(config)
         self.executor = executor
 
+    def _min_quote_volume(self) -> Decimal:
+        return D(self.config.ranking_min_quote_volume_usdt)
+
     async def scan(self, session: AsyncSession) -> RankingSnapshot:
         now = utcnow()
         candle_open = current_closed_candle_open(now)
@@ -97,9 +100,12 @@ class RankingScanService:
         )
         await self._upsert_instruments(session, instruments)
         hold_n = max(self.config.ranking_hold_limit, self.config.ranking_limit)
-        ordered = rank_candidates(candidates, max(hold_n * 2, 30))
-        entry = ordered[: self.config.ranking_limit]
-        hold = ordered[:hold_n]
+        min_vol = self._min_quote_volume()
+        ordered = rank_candidates(candidates, 50)
+        liquid = [item for item in ordered if is_liquid_enough(item.quote_volume_est, min_vol)]
+        entry = liquid[: self.config.ranking_limit]
+        hold = liquid[:hold_n]
+        raw_hold_ids = {item.inst_id for item in ordered[:hold_n]}
         snapshot = RankingSnapshot(
             scanned_at=now,
             candle_open_at=candle_open,
@@ -139,6 +145,7 @@ class RankingScanService:
             ws_ok=True if self.config.execution_phase != "demo_order" else control.ws_connected,
             hold_ranked=hold,
             last_by_inst={item.inst_id: item.last for item in candidates},
+            protect_hold_ids=raw_hold_ids,
         )
         for intent in intents:
             await self._apply_intent(session, intent, ledger, instruments, now)
@@ -203,10 +210,15 @@ class RankingScanService:
         )
         await self._upsert_instruments(session, instruments)
         live = {item.inst_id: item for item in candidates}
+        min_vol = self._min_quote_volume()
         usable = [row for row in items if not is_excluded_inst(row.inst_id)]
+        liquid_rows = [
+            row for row in usable if is_liquid_enough(D(str(row.quote_volume_est)), min_vol)
+        ]
         hold_n = max(self.config.ranking_hold_limit, self.config.ranking_limit)
-        hold_rows = usable[:hold_n]
-        entry_rows = usable[: self.config.ranking_limit]
+        hold_rows = liquid_rows[:hold_n]
+        entry_rows = liquid_rows[: self.config.ranking_limit]
+        raw_hold_ids = {row.inst_id for row in usable[:hold_n]}
 
         def _as_ranked(rows) -> list[RankingCandidate]:
             out: list[RankingCandidate] = []
@@ -235,9 +247,14 @@ class RankingScanService:
         ranked = _as_ranked(entry_rows)
         hold = _as_ranked(hold_rows)
         if not ranked:
-            ordered = rank_candidates(candidates, hold_n)
+            ordered = rank_candidates(candidates, hold_n, min_quote_volume=min_vol)
             ranked = ordered[: self.config.ranking_limit]
             hold = ordered[:hold_n]
+            raw_hold_ids = {item.inst_id for item in rank_candidates(candidates, hold_n)}
+        else:
+            live_raw = rank_candidates(candidates, hold_n)
+            if live_raw:
+                raw_hold_ids = {item.inst_id for item in live_raw}
         control = await self._control(session)
         ledger = await self._ledger(session)
         cycles = await self._load_active_cycles(session)
@@ -251,6 +268,7 @@ class RankingScanService:
             ws_ok=True if self.config.execution_phase != "demo_order" else control.ws_connected,
             hold_ranked=hold,
             last_by_inst={item.inst_id: item.last for item in candidates},
+            protect_hold_ids=raw_hold_ids,
         )
         placed = 0
         for intent in intents:
@@ -296,19 +314,29 @@ class RankingScanService:
             )
         ).all()
         now = utcnow()
-        ranks = await self._latest_ranks(session)
+        min_vol = self._min_quote_volume()
+        liquid_ranks = await self._latest_ranks(session, min_quote=min_vol)
+        raw_ranks = await self._latest_ranks(session)
         hold_n = max(self.config.ranking_hold_limit, self.config.ranking_limit)
         for row in rows:
             price = prices.get(row.inst_id)
             if price is None:
                 continue
-            cycle = await self._cycle_state(session, row, ranks=ranks)
+            cycle = await self._cycle_state(session, row, ranks=liquid_ranks)
             instrument = instruments.get(row.inst_id)
             if instrument is None:
                 continue
-            rank = ranks.get(row.inst_id)
+            rank = liquid_ranks.get(row.inst_id)
+            raw_rank = raw_ranks.get(row.inst_id)
+            has_pos = (
+                D(str(row.position_contracts or "0")) > ZERO
+                or bool(cycle.lots)
+                or row.status == CycleStatus.ENTRY_PENDING.value
+            )
+            in_liquid_hold = rank is not None and rank <= hold_n
+            in_raw_hold = raw_rank is not None and raw_rank <= hold_n
             left_hold = is_excluded_inst(row.inst_id) or (
-                bool(ranks) and (rank is None or rank > hold_n)
+                bool(raw_ranks) and not in_liquid_hold and not (has_pos and in_raw_hold)
             )
             if left_hold:
                 has_pos = D(str(row.position_contracts or "0")) > ZERO or bool(cycle.lots)
@@ -358,7 +386,12 @@ class RankingScanService:
             ):
                 await self._retry_unfilled_entry(session, row, price, instrument, D(str(ledger.current_equity)))
             intents = self.engine.on_price(
-                cycle, price, marks.get(row.inst_id, price), instrument, D(str(ledger.current_equity))
+                cycle,
+                price,
+                marks.get(row.inst_id, price),
+                instrument,
+                D(str(ledger.current_equity)),
+                now=now,
             )
             if not any(intent.kind == IntentKind.CLOSE_CYCLE for intent in intents):
                 tp_intent = self.engine.after_fill(cycle, instrument)
@@ -872,7 +905,11 @@ class RankingScanService:
                 )
             )
 
-    async def _latest_ranks(self, session: AsyncSession) -> dict[str, int]:
+    async def _latest_ranks(
+        self,
+        session: AsyncSession,
+        min_quote: Decimal | None = None,
+    ) -> dict[str, int]:
         snapshot = await session.scalar(
             select(RankingSnapshot).order_by(RankingSnapshot.scanned_at.desc()).limit(1)
         )
@@ -887,6 +924,10 @@ class RankingScanService:
             (row for row in rows if not is_excluded_inst(row.inst_id)),
             key=lambda row: int(row.rank),
         )
+        if min_quote is not None and min_quote > ZERO:
+            ordered = [
+                row for row in ordered if is_liquid_enough(D(str(row.quote_volume_est)), min_quote)
+            ]
         return {row.inst_id: idx for idx, row in enumerate(ordered, start=1)}
 
     async def _cycle_state(
@@ -918,6 +959,10 @@ class RankingScanService:
             if order.level_id and order.level_id in level_by_id
         }
         lots = await self._lots(session, row)
+        fill_times = [lv.filled_at for lv in levels if lv.status == "FILLED" and lv.filled_at is not None]
+        opened_at = min(fill_times) if fill_times else None
+        if opened_at is None and row.status == CycleStatus.OPEN.value:
+            opened_at = row.started_at
         return CycleState(
             cycle_id=row.id,
             short_id=row.short_id,
@@ -941,6 +986,7 @@ class RankingScanService:
             trail_armed=bool(row.trail_armed),
             trail_high=D(str(row.trail_high)) if row.trail_high is not None else None,
             trail_stop_price=D(str(row.trail_stop_price)) if row.trail_stop_price is not None else None,
+            opened_at=opened_at,
         )
 
     async def _load_active_cycles(self, session: AsyncSession) -> list[CycleState]:

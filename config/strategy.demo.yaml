@@ -41,6 +41,8 @@ strategies:
     max_levels: 1
     max_levels_per_instrument: 1
     trail_min_filled_levels: 1
+    # 开仓成交起满 30 分钟仍在均价下方、且移动止损未锁上，市价平掉。
+    time_stop_minutes: 30
   wave:
     label: 波差
     entry_mode: immediate_on_rank
@@ -49,6 +51,7 @@ strategies:
     max_levels: 4
     max_levels_per_instrument: 4
     trail_min_filled_levels: 4
+    time_stop_minutes: 0
   pullback:
     label: 回踩
     entry_mode: pullback_on_rank
@@ -58,6 +61,7 @@ strategies:
     max_levels: 1
     max_levels_per_instrument: 1
     trail_min_filled_levels: 1
+    time_stop_minutes: 30
 
 ledger:
   initial_equity_usdt: "1000"
@@ -73,6 +77,8 @@ ranking:
   hold_limit: 10
   refresh_on_candle_close: true
   execution_delay_seconds: 3
+  # 估算 24h 成交额低于该值（USDT）不开新仓，已有仓不因此平掉。
+  min_quote_volume_usdt: "1000000"
 
 strategy:
   name: wave_dca
@@ -118,6 +124,10 @@ stop_loss:
   after_last_level_pct: "3.33"
   # 相对持仓均价再跌这么多也止损。10x 逐仓大约 10% 强平，7% 先平掉。
   max_avg_drawdown_pct: "7.00"
+
+# 时间止损默认关。短线 / 回踩在 strategies.*.time_stop_minutes 打开。
+time_stop:
+  after_minutes: 0
 
 ranking_exit:
   no_position: remove_from_watchlist

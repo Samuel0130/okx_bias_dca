@@ -69,6 +69,7 @@ class StrategyConfig(BaseModel):
     ranking_limit: int = 3
     ranking_hold_limit: int = 10
     ranking_refresh_on_candle_close: bool = True
+    ranking_min_quote_volume_usdt: str = "1000000"
     execution_delay_seconds: int = 3
 
     strategy_name: str = "wave_dca"
@@ -105,6 +106,7 @@ class StrategyConfig(BaseModel):
     stop_loss_enabled: bool = True
     stop_loss_after_last_level_pct: str = "3.33"
     stop_loss_max_avg_drawdown_pct: str = "7.00"
+    time_stop_after_minutes: int = 0
 
     ranking_exit_no_position: str = "remove_from_watchlist"
     ranking_exit_has_position: str = "close_below_hold"
@@ -223,6 +225,9 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         ranking_refresh_on_candle_close=bool(
             _nested(raw, "ranking", "refresh_on_candle_close", default=True)
         ),
+        ranking_min_quote_volume_usdt=str(
+            _nested(raw, "ranking", "min_quote_volume_usdt", default="1000000")
+        ),
         execution_delay_seconds=int(
             _nested(
                 raw,
@@ -282,6 +287,12 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         stop_loss_max_avg_drawdown_pct=str(
             _nested(raw, "stop_loss", "max_avg_drawdown_pct", default="7.00")
         ),
+        time_stop_after_minutes=int(
+            overlay.get(
+                "time_stop_minutes",
+                _nested(raw, "time_stop", "after_minutes", default=0),
+            )
+        ),
         ranking_exit_no_position=_nested(
             raw, "ranking_exit", "no_position", default="remove_from_watchlist"
         ),
@@ -340,5 +351,6 @@ def assert_decimal_fields(config: StrategyConfig) -> None:
         config.take_profit_trail_pct,
         config.stop_loss_after_last_level_pct,
         config.stop_loss_max_avg_drawdown_pct,
+        config.ranking_min_quote_volume_usdt,
     ):
         D(field)
