@@ -28,6 +28,11 @@ type Dashboard = {
     startedAt: string | null;
     strategyReady?: boolean;
     lastError?: string | null;
+    stopLossPct?: string;
+    trailPct?: string;
+    trailEnabled?: boolean;
+    trailMinLevels?: number;
+    profileLabel?: string;
   };
   config: {
     confirmed: Record<string, string | number>;
@@ -66,7 +71,10 @@ type Cycle = {
   entryRank: number | null;
   anchorPrice: string;
   averagePrice: string | null;
-  takeProfitPrice: string | null;
+    takeProfitPrice: string | null;
+  trailArmed?: boolean;
+  trailHigh?: string | null;
+  trailStopPrice?: string | null;
   currentLevel: number;
   positionContracts: string;
   margin?: string | null;
@@ -103,6 +111,19 @@ function symbolOf(instId: string): string {
   return instId.replace("-USDT-SWAP", "");
 }
 
+function closeReasonLabel(reason: string | null | undefined): string {
+  if (!reason) return "";
+  const map: Record<string, string> = {
+    take_profit: "止盈",
+    trail_stop: "移动止损",
+    stop_loss: "止损",
+    exchange_forced_close: "强平",
+    exchange_rejected: "拒单",
+    reconcile_qty: "对账平仓",
+  };
+  return map[reason] || reason;
+}
+
 function statusLabel(status: string): string {
   const map: Record<string, string> = {
     OPEN: "持仓中",
@@ -122,6 +143,19 @@ function pnlClass(value: unknown): string {
   const n = Number(value);
   if (!Number.isFinite(n) || n === 0) return "text-slate-200";
   return n > 0 ? "text-accent" : "text-danger";
+}
+
+function fmtCost(value: unknown, digits = 2): string {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "-";
+  if (n === 0) return fmt(0, digits);
+  return fmt(-Math.abs(n), digits);
+}
+
+function costClass(value: unknown): string {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n === 0) return "text-slate-200";
+  return "text-danger";
 }
 
 function parseUtc(iso: string | null | undefined): Date | null {
@@ -250,6 +284,16 @@ export default function Page() {
             <Badge>{data?.banner.leverage || 10}x</Badge>
             <Badge>每账本 {fmt(data?.banner.ledgerInitial || 1000, 0)}U</Badge>
             <Badge>波差{data?.banner.waveGapPct || "3.33"}%/档</Badge>
+            <Badge>末档止损 {data?.banner.stopLossPct || "3.33"}%</Badge>
+            <Badge>
+              {data?.banner.trailEnabled === false
+                ? "止盈即平"
+                : `移动止损 ${data?.banner.trailPct || "3.33"}%${
+                    data?.banner.trailMinLevels && data.banner.trailMinLevels > 1
+                      ? ` · ${data.banner.profileLabel || "波差"}满${data.banner.trailMinLevels}档`
+                      : ""
+                  }`}
+            </Badge>
             <span className="text-accent font-medium">{runtime}</span>
           </div>
         </div>
@@ -302,7 +346,7 @@ export default function Page() {
           </button>
         </div>
           <p className="mt-3 text-xs leading-6 text-muted">
-            点卡片切换短线 / 波差账本。两套策略共用涨幅榜前 3 名，各自独立记账：短线每单 2% 单档；波差每档 3.33%、最多 10 档。名义 = 权益 × 开仓% × 杠杆。
+            点卡片切换短线 / 波差账本。两套策略共用涨幅榜前 3 名开新仓；已有持仓掉榜后继续管，同时持币数不设上限。短线每单 2% 单档；波差每档 3.33%、最多 10 档。最后一档成交后再跌 3.33% 整周期止损。净利 0.50% 后改为移动止损，按新高回撤 3.33%；波差要先补满 4 档才开始拖。名义 = 权益 × 开仓% × 杠杆。
             {notice ? <span className="ml-2 text-accent">{notice}</span> : null}
           </p>
       </section>
@@ -357,7 +401,9 @@ export default function Page() {
               <Stat k="权益" v={fmt(ledger.currentEquity)} />
               <Stat k="已实现" v={fmt(ledger.realizedPnl)} color={pnlClass(ledger.realizedPnl)} />
               <Stat k="浮动" v={fmt(ledger.unrealizedPnl)} color={pnlClass(ledger.unrealizedPnl)} />
-              <Stat k="手续费" v={fmt(ledger.totalFee)} />
+              <Stat k="手续费" v={fmtCost(ledger.totalFee)} color={costClass(ledger.totalFee)} />
+              <Stat k="资金费" v={fmt(ledger.funding)} color={pnlClass(ledger.funding)} />
+              <Stat k="强平清算费" v={fmtCost(ledger.liquidationFee)} color={costClass(ledger.liquidationFee)} />
               <Stat
                 k="胜率"
                 v={
@@ -454,7 +500,11 @@ export default function Page() {
                         <td className="text-right">{row.averagePrice ? fmt(row.averagePrice, 6) : "-"}</td>
                         <td className="text-right">{row.margin ? `${fmt(row.margin)} U` : "-"}</td>
                         <td className={`text-right ${holding ? "text-sky-300" : "text-muted"}`}>
-                          {holding ? "持仓中" : clock(row.closedAt)}
+                          {holding
+                            ? row.trailArmed
+                              ? `移动止损 ${row.trailStopPrice ? fmt(row.trailStopPrice, 6) : ""}`.trim()
+                              : "持仓中"
+                            : `${clock(row.closedAt)}${row.closeReason ? ` · ${closeReasonLabel(row.closeReason)}` : ""}`}
                         </td>
                         <td className={`text-right ${pnlClass(pnl)}`}>
                           {holding ? (avg && last ? fmtPct(pnl) : "-") : `${fmt(row.realizedPnl)} U`}

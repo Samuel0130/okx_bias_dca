@@ -39,6 +39,26 @@ def total_open_notional(lots: list[PositionLot]) -> Decimal:
     return sum((lot.notional for lot in lots), ZERO)
 
 
+def stop_price_from_last_fill(last_price: Decimal, stop_pct: Decimal) -> Decimal:
+    if last_price <= ZERO:
+        raise ValueError("最后一档价格必须为正")
+    if stop_pct <= ZERO:
+        raise ValueError("止损比例必须为正")
+    return last_price * (ONE - pct_to_ratio(stop_pct))
+
+
+def trailing_stop_price(high_watermark: Decimal, trail_pct: Decimal, floor_price: Decimal) -> Decimal:
+    """新高回撤 trail_pct，但止损不低于已锁定的止盈价。"""
+    if high_watermark <= ZERO:
+        raise ValueError("最高价必须为正")
+    if trail_pct <= ZERO:
+        raise ValueError("移动止损比例必须为正")
+    if floor_price <= ZERO:
+        raise ValueError("止盈锁定价必须为正")
+    candidate = high_watermark * (ONE - pct_to_ratio(trail_pct))
+    return candidate if candidate > floor_price else floor_price
+
+
 def previous_level_price(level_prices: list[Decimal], filled_level: int) -> Decimal:
     if filled_level <= 1:
         return level_prices[0]

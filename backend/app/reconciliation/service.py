@@ -4,6 +4,7 @@ from app.config.loader import StrategyConfig
 from app.core.decimal_utils import D, ZERO
 from app.exchange.base import ExchangeClient
 from app.exchange.errors import OkxApiError
+from app.execution.bill_sync import sync_account_bills
 from app.execution.fill_sync import ingest_fill, trim_to_exchange_qty
 from app.execution.order_state import map_okx_state
 from app.reconciliation.match import unknown_exchange_positions
@@ -137,6 +138,8 @@ class ReconciliationService:
 
             for fill in fills:
                 await ingest_fill(session, fill)
+
+            await sync_account_bills(session, self.client, force=True)
 
             okx_qty: dict[str, object] = {}
             marks: dict[str, object] = {}

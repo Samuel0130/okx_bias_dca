@@ -12,6 +12,7 @@ from app.core.decimal_utils import D, ZERO
 from app.core.scheduler_time import current_closed_candle_open
 from app.exchange.base import ExchangeClient
 from app.execution.demo_executor import DemoExecutor
+from app.execution.bill_sync import recompute_ledger_equity, sync_account_bills
 from app.execution.fill_sync import ingest_fill, trim_to_exchange_qty
 from app.execution.guards import QuoteGuard
 from app.market.service import collect_candidates, utcnow
@@ -233,6 +234,10 @@ class RankingScanService:
     ) -> None:
         marks = marks or prices
         await self._sync_exchange_fills(session)
+        try:
+            await sync_account_bills(session, self.client)
+        except Exception:
+            pass
         ledger = await self._ledger(session)
         instruments = {
             row.inst_id: {
@@ -467,16 +472,28 @@ class RankingScanService:
                     bid=None,
                     ask=None,
                     ts_ms=int(now.timestamp() * 1000),
-                    trigger_price=D(intent.payload.get("take_profit_price") or intent.payload["market_price"]),
+                    trigger_price=D(
+                intent.payload.get("stop_loss_price")
+                or intent.payload.get("trail_stop_price")
+                or intent.payload.get("take_profit_price")
+                or intent.payload["market_price"]
+            ),
                 )
                 await self.executor.close_cycle(
                     session,
                     cycle,
                     D(str(cycle.position_contracts)),
                     quote,
+                    close_reason=str(intent.payload.get("close_reason") or "take_profit"),
                 )
                 return
-            await self._close_cycle(session, cycle, fill_price or D(intent.payload["market_price"]), ledger)
+            await self._close_cycle(
+                session,
+                cycle,
+                fill_price or D(intent.payload["market_price"]),
+                ledger,
+                reason=str(intent.payload.get("close_reason") or "take_profit"),
+            )
         elif intent.kind == IntentKind.UPDATE_TAKE_PROFIT:
             cycle = await session.get(StrategyCycle, intent.payload["cycle_id"])
             if cycle is None:
@@ -484,6 +501,15 @@ class RankingScanService:
             cycle.take_profit_price = D(intent.payload["take_profit_price"])
             if intent.payload.get("average_price"):
                 cycle.average_price = D(intent.payload["average_price"])
+        elif intent.kind == IntentKind.UPDATE_TRAIL:
+            cycle = await session.get(StrategyCycle, intent.payload["cycle_id"])
+            if cycle is None:
+                return
+            cycle.trail_armed = bool(intent.payload.get("trail_armed"))
+            if intent.payload.get("trail_high"):
+                cycle.trail_high = D(intent.payload["trail_high"])
+            if intent.payload.get("trail_stop_price"):
+                cycle.trail_stop_price = D(intent.payload["trail_stop_price"])
         elif intent.kind == IntentKind.DROP_WATCH:
             cycle = await session.get(StrategyCycle, intent.payload["cycle_id"])
             if cycle is not None and cycle.status in {
@@ -576,6 +602,7 @@ class RankingScanService:
         cycle: StrategyCycle,
         price: Decimal,
         ledger: StrategyLedger,
+        reason: str = "take_profit",
     ) -> None:
         lots = await self._lots(session, cycle)
         if not lots:
@@ -609,18 +636,12 @@ class RankingScanService:
         cycle.total_fee = D(str(cycle.total_fee)) + close_fee
         cycle.position_contracts = ZERO
         cycle.status = CycleStatus.CLOSED.value
-        cycle.close_reason = "take_profit"
+        cycle.close_reason = reason
         cycle.closed_at = utcnow()
         ledger.realized_pnl = D(str(ledger.realized_pnl)) + gross
         ledger.total_fee = D(str(ledger.total_fee)) + close_fee
         ledger.unrealized_pnl = ZERO
-        ledger.current_equity = (
-            D(str(ledger.initial_equity))
-            + D(str(ledger.realized_pnl))
-            + D(str(ledger.unrealized_pnl))
-            - D(str(ledger.total_fee))
-            - D(str(ledger.total_funding))
-        )
+        recompute_ledger_equity(ledger)
         ledger.available_equity = ledger.current_equity
         if D(str(ledger.current_equity)) > D(str(ledger.peak_equity)):
             ledger.peak_equity = ledger.current_equity
@@ -725,13 +746,7 @@ class RankingScanService:
         ledger.unrealized_pnl = unreal
         ledger.position_notional = notional
         ledger.used_margin = margin
-        ledger.current_equity = (
-            D(str(ledger.initial_equity))
-            + D(str(ledger.realized_pnl))
-            + D(str(ledger.unrealized_pnl))
-            - D(str(ledger.total_fee))
-            - D(str(ledger.total_funding))
-        )
+        recompute_ledger_equity(ledger)
         ledger.available_equity = D(str(ledger.current_equity)) - margin
         last = await session.scalar(
             select(EquitySnapshot)
@@ -747,7 +762,13 @@ class RankingScanService:
                 EquitySnapshot(
                     ledger_id=ledger.id,
                     equity=ledger.current_equity,
-                    realized_equity=D(str(ledger.initial_equity)) + D(str(ledger.realized_pnl)) - D(str(ledger.total_fee)),
+                    realized_equity=(
+                        D(str(ledger.initial_equity))
+                        + D(str(ledger.realized_pnl))
+                        - D(str(ledger.total_fee))
+                        - D(str(ledger.total_liquidation_fee or 0))
+                        + D(str(ledger.total_funding))
+                    ),
                     unrealized_pnl=ledger.unrealized_pnl,
                     drawdown=drawdown(D(str(ledger.current_equity)), D(str(ledger.peak_equity))),
                     used_margin=margin,
@@ -796,6 +817,9 @@ class RankingScanService:
             in_ranking=True,
             blocked_levels=blocked,
             config_snapshot=row.config_snapshot_json,
+            trail_armed=bool(row.trail_armed),
+            trail_high=D(str(row.trail_high)) if row.trail_high is not None else None,
+            trail_stop_price=D(str(row.trail_stop_price)) if row.trail_stop_price is not None else None,
         )
 
     async def _load_active_cycles(self, session: AsyncSession) -> list[CycleState]:

@@ -15,7 +15,13 @@ from app.strategy.level_calculator import (
     crossed_unfilled_levels,
 )
 from app.strategy.position_sizer import quote_position_size
-from app.strategy.take_profit import PositionLot, calculate_take_profit, weighted_average_price
+from app.strategy.take_profit import (
+    PositionLot,
+    calculate_take_profit,
+    stop_price_from_last_fill,
+    trailing_stop_price,
+    weighted_average_price,
+)
 
 
 def test_float_rejected():
@@ -226,6 +232,16 @@ def test_previous_level_tp():
         current_filled_level=2,
     )
     assert tp.price == D("100")
+
+
+def test_stop_price_is_one_gap_below_last_fill():
+    assert stop_price_from_last_fill(D("100"), D("3.33")) == D("96.67")
+
+
+def test_trailing_stop_locks_floor_then_follows_high():
+    floor = D("100.5")
+    assert trailing_stop_price(D("100.5"), D("0.50"), floor) == floor
+    assert trailing_stop_price(D("110"), D("0.50"), floor) == D("109.45")
 
 
 def test_next_scan_aligns_utc():

@@ -52,6 +52,7 @@ class StrategyLedger(Base):
     unrealized_pnl: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
     total_fee: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
     total_funding: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
+    total_liquidation_fee: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
     peak_equity: Mapped[Decimal] = mapped_column(DEC, nullable=False)
     max_drawdown: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -141,6 +142,9 @@ class StrategyCycle(Base):
     average_price: Mapped[Decimal | None] = mapped_column(DEC, nullable=True)
     position_contracts: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
     take_profit_price: Mapped[Decimal | None] = mapped_column(DEC, nullable=True)
+    trail_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    trail_high: Mapped[Decimal | None] = mapped_column(DEC, nullable=True)
+    trail_stop_price: Mapped[Decimal | None] = mapped_column(DEC, nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     close_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -212,6 +216,22 @@ class Fill(Base):
     fee_currency: Mapped[str] = mapped_column(String(16), nullable=False, default="USDT")
     realized_pnl: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
     fill_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    raw_response_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+
+class AccountBill(Base):
+    __tablename__ = "account_bills"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uuid_str)
+    bill_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    inst_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    bill_type: Mapped[str] = mapped_column(String(8), nullable=False)
+    sub_type: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    pnl: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
+    fee: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
+    size: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
+    bill_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    allocated_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     raw_response_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 

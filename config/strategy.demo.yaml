@@ -39,12 +39,14 @@ strategies:
     total_margin_pct: "2.00"
     max_levels: 1
     max_levels_per_instrument: 1
+    trail_min_filled_levels: 1
   wave:
     label: 波差
     margin_pct_per_level: "3.33"
     total_margin_pct: "3.33"
     max_levels: 10
     max_levels_per_instrument: 10
+    trail_min_filled_levels: 4
 
 ledger:
   initial_equity_usdt: "1000"
@@ -93,6 +95,15 @@ take_profit:
   target_pct: "0.50"
   target_net_pct: "0.50"
   taker_fee_pct: "0.05"
+  # 碰到 0.50% 先锁止盈价，随后按新高回撤 3.33% 上移。波差要先满 4 档才开始拖。
+  trail:
+    enabled: true
+    pct: "3.33"
+
+stop_loss:
+  enabled: true
+  # 短线 1 档、波差 10 档都打满后，再跌这么多（相对最后一档价格）就整周期市价止损。
+  after_last_level_pct: "3.33"
 
 ranking_exit:
   no_position: remove_from_watchlist
@@ -117,7 +128,8 @@ retry:
   jitter: true
 
 risk:
-  max_active_instruments: 3
+  # 0 = 不限制同时持币数。新开仓仍只看涨幅榜前 N 名；掉榜旧仓继续管，不挡新前三开仓。
+  max_active_instruments: 0
   max_levels_per_instrument: 1
   max_total_margin_pct: "100"
   max_instrument_margin_pct: "40"

@@ -30,6 +30,30 @@ def test_isolated_long_short_leverage_requires_pos_side():
     }
 
 
+def test_close_allows_favorable_move_past_take_profit():
+    quote = QuoteGuard(
+        last=D("0.0014266"),
+        bid=None,
+        ask=None,
+        ts_ms=10_000,
+        trigger_price=D("0.00094445"),
+    )
+    blocked, reason = can_submit_market(
+        quote, max_quote_age_ms=20_000, max_slippage_pct=D("0.50"), now_ms=10_000
+    )
+    assert blocked is False
+    assert "偏离" in reason
+    ok, why = can_submit_market(
+        quote,
+        max_quote_age_ms=20_000,
+        max_slippage_pct=D("0.50"),
+        now_ms=10_000,
+        check_trigger_deviation=False,
+    )
+    assert ok is True
+    assert why == "ok"
+
+
 def test_quote_guard_blocks_stale_and_wide_spread():
     quote = QuoteGuard(last=D("100"), bid=D("99"), ask=D("101"), ts_ms=0, trigger_price=D("100"))
     ok, reason = can_submit_market(

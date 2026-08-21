@@ -97,6 +97,12 @@ class StrategyConfig(BaseModel):
     take_profit_target_pct: str = "0.50"
     take_profit_target_net_pct: str = "0.50"
     taker_fee_pct: str = "0.05"
+    take_profit_trail_enabled: bool = True
+    take_profit_trail_pct: str = "3.33"
+    take_profit_trail_min_levels: int = 1
+
+    stop_loss_enabled: bool = True
+    stop_loss_after_last_level_pct: str = "3.33"
 
     ranking_exit_no_position: str = "remove_from_watchlist"
     ranking_exit_has_position: str = "continue_manage"
@@ -116,7 +122,7 @@ class StrategyConfig(BaseModel):
     retry_max_delay_ms: int = 5000
     retry_jitter: bool = True
 
-    max_active_instruments: int = 3
+    max_active_instruments: int = 0
     max_levels_per_instrument: int = 1
     max_total_margin_pct: str = "100"
     max_instrument_margin_pct: str = "40"
@@ -249,6 +255,18 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
             _nested(raw, "take_profit", "target_net_pct", default=hypothesis.take_profit_pct)
         ),
         taker_fee_pct=str(_nested(raw, "take_profit", "taker_fee_pct", default="0.05")),
+        take_profit_trail_enabled=bool(_nested(raw, "take_profit", "trail", "enabled", default=True)),
+        take_profit_trail_pct=str(_nested(raw, "take_profit", "trail", "pct", default="3.33")),
+        take_profit_trail_min_levels=int(
+            overlay.get(
+                "trail_min_filled_levels",
+                _nested(raw, "take_profit", "trail", "min_filled_levels", default=1),
+            )
+        ),
+        stop_loss_enabled=bool(_nested(raw, "stop_loss", "enabled", default=True)),
+        stop_loss_after_last_level_pct=str(
+            _nested(raw, "stop_loss", "after_last_level_pct", default="3.33")
+        ),
         ranking_exit_no_position=_nested(
             raw, "ranking_exit", "no_position", default="remove_from_watchlist"
         ),
@@ -278,7 +296,7 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         retry_initial_delay_ms=int(_nested(raw, "retry", "initial_delay_ms", default=250)),
         retry_max_delay_ms=int(_nested(raw, "retry", "max_delay_ms", default=5000)),
         retry_jitter=bool(_nested(raw, "retry", "jitter", default=True)),
-        max_active_instruments=int(_nested(raw, "risk", "max_active_instruments", default=3)),
+        max_active_instruments=int(_nested(raw, "risk", "max_active_instruments", default=0)),
         max_levels_per_instrument=max_levels_per_instrument,
         max_total_margin_pct=str(_nested(raw, "risk", "max_total_margin_pct", default="100")),
         max_instrument_margin_pct=str(
@@ -304,5 +322,7 @@ def assert_decimal_fields(config: StrategyConfig) -> None:
         config.margin_pct_per_level,
         config.take_profit_target_pct,
         config.taker_fee_pct,
+        config.take_profit_trail_pct,
+        config.stop_loss_after_last_level_pct,
     ):
         D(field)

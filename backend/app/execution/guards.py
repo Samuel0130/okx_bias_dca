@@ -39,15 +39,17 @@ def can_submit_market(
     max_quote_age_ms: int,
     max_slippage_pct: Decimal,
     now_ms: int | None = None,
+    check_trigger_deviation: bool = True,
 ) -> tuple[bool, str]:
     if quote_age_ms(quote, now_ms) > max_quote_age_ms:
         return False, "行情超过有效期，禁止下单"
     spread = spread_pct(quote)
     if spread is not None and spread > pct_to_ratio(max_slippage_pct):
         return False, "买卖价差过大，禁止下单"
-    deviation = deviation_from_trigger(quote)
-    if deviation is not None and deviation > pct_to_ratio(max_slippage_pct):
-        return False, "当前价格偏离策略触发价过多，禁止下单"
+    if check_trigger_deviation:
+        deviation = deviation_from_trigger(quote)
+        if deviation is not None and deviation > pct_to_ratio(max_slippage_pct):
+            return False, "当前价格偏离策略触发价过多，禁止下单"
     return True, "ok"
 
 

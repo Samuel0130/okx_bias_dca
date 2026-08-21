@@ -36,6 +36,32 @@ async def get_session() -> AsyncIterator[AsyncSession]:
         yield session
 
 
+def _ensure_columns(sync_conn) -> None:
+    if sync_conn.dialect.name != "sqlite":
+        return
+    ledgers = sync_conn.exec_driver_sql("PRAGMA table_info(strategy_ledgers)").fetchall()
+    ledger_names = {row[1] for row in ledgers}
+    if ledgers and "total_liquidation_fee" not in ledger_names:
+        sync_conn.exec_driver_sql(
+            "ALTER TABLE strategy_ledgers ADD COLUMN total_liquidation_fee NUMERIC(36, 18) DEFAULT 0 NOT NULL"
+        )
+    cycles = sync_conn.exec_driver_sql("PRAGMA table_info(strategy_cycles)").fetchall()
+    cycle_names = {row[1] for row in cycles}
+    if not cycles:
+        return
+    if "trail_armed" not in cycle_names:
+        sync_conn.exec_driver_sql(
+            "ALTER TABLE strategy_cycles ADD COLUMN trail_armed BOOLEAN DEFAULT 0 NOT NULL"
+        )
+    if "trail_high" not in cycle_names:
+        sync_conn.exec_driver_sql("ALTER TABLE strategy_cycles ADD COLUMN trail_high NUMERIC(36, 18)")
+    if "trail_stop_price" not in cycle_names:
+        sync_conn.exec_driver_sql(
+            "ALTER TABLE strategy_cycles ADD COLUMN trail_stop_price NUMERIC(36, 18)"
+        )
+
+
 async def create_schema() -> None:
     async with get_engine().begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_ensure_columns)

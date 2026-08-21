@@ -193,6 +193,20 @@ class OkxDemoClient(ExchangeClient):
             private=True,
         )
 
+    async def get_bills(
+        self,
+        inst_type: str = "SWAP",
+        bill_type: str | None = None,
+        after: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"instType": inst_type, "limit": str(limit)}
+        if bill_type:
+            params["type"] = str(bill_type)
+        if after:
+            params["after"] = after
+        return await self._request("GET", "/api/v5/account/bills", params=params, private=True)
+
     async def close(self) -> None:
         if self._client is not None:
             await self._client.aclose()

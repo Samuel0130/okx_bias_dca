@@ -247,12 +247,14 @@ class DemoExecutor:
         cycle: StrategyCycle,
         contracts: Decimal,
         quote: QuoteGuard,
+        close_reason: str = "take_profit",
     ) -> Order | None:
         ready, reason = await self.ensure_ready(session)
         if not ready:
             await _event(session, "order_blocked", cycle.inst_id, cycle.id, reason, {})
             return None
-        cl_ord_id = make_cl_ord_id(cycle.short_id, "TP", "CLOSE", 1)
+        tag = "SL" if close_reason == "stop_loss" else ("TR" if close_reason == "trail_stop" else "TP")
+        cl_ord_id = make_cl_ord_id(cycle.short_id, tag, "CLOSE", 1)
         existing = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
         if existing and existing.status in DO_NOT_REPLACE:
             await self._refresh_remote(session, existing)
@@ -261,6 +263,8 @@ class DemoExecutor:
             quote,
             max_quote_age_ms=self.config.max_quote_age_ms,
             max_slippage_pct=D(self.config.max_slippage_pct),
+            # 市价止盈/止损：现价高于止盈价是有利偏离，不能按开仓滑点拦住。
+            check_trigger_deviation=False,
         )
         if not ok:
             await _event(session, "order_blocked", cycle.inst_id, cycle.id, why, {"action": "CLOSE"})
@@ -278,6 +282,7 @@ class DemoExecutor:
         )
         if existing is None:
             session.add(order)
+        cycle.close_reason = close_reason
         body = {
             "instId": cycle.inst_id,
             "tdMode": self.config.margin_mode,
@@ -302,6 +307,7 @@ class DemoExecutor:
         order.exchange_order_id = row.get("ordId") or None
         order.status = "SUBMITTED"
         cycle.status = CycleStatus.CLOSING.value
+        cycle.close_reason = close_reason
         return order
 
     async def replace_take_profit(

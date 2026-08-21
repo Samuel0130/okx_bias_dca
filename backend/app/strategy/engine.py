@@ -16,13 +16,14 @@ from app.strategy.level_calculator import (
 )
 from app.strategy.position_sizer import quote_position_size
 from app.strategy.state_machine import CycleStatus
-from app.strategy.take_profit import PositionLot, calculate_take_profit
+from app.strategy.take_profit import PositionLot, calculate_take_profit, stop_price_from_last_fill, trailing_stop_price
 
 
 class IntentKind(StrEnum):
     CREATE_CYCLE = "create_cycle"
     FILL_LEVEL = "fill_level"
     UPDATE_TAKE_PROFIT = "update_take_profit"
+    UPDATE_TRAIL = "update_trail"
     CLOSE_CYCLE = "close_cycle"
     DROP_WATCH = "drop_watch"
     PAUSE_AND_ALERT = "pause_and_alert"
@@ -53,6 +54,9 @@ class CycleState:
     in_ranking: bool = True
     blocked_levels: set[int] = field(default_factory=set)
     config_snapshot: dict = field(default_factory=dict)
+    trail_armed: bool = False
+    trail_high: Decimal | None = None
+    trail_stop_price: Decimal | None = None
 
     def current_filled(self) -> int:
         return len(self.filled_levels)
@@ -143,7 +147,10 @@ class StrategyEngine:
                         )
                     )
                 continue
-            if active_count >= self.config.max_active_instruments:
+            if (
+                self.config.max_active_instruments > 0
+                and active_count >= self.config.max_active_instruments
+            ):
                 intents.append(
                     Intent(
                         IntentKind.SKIP,
@@ -235,22 +242,49 @@ class StrategyEngine:
             return intents
 
         filled = set(cycle.filled_levels) | set(getattr(cycle, "blocked_levels", set()) or set())
-        if (
-            cycle.status == CycleStatus.OPEN
-            and cycle.lots
-            and cycle.take_profit_price is not None
-            and market_price >= cycle.take_profit_price
-        ):
+        if cycle.status == CycleStatus.OPEN and cycle.lots and cycle.take_profit_price is not None:
+            if self.config.take_profit_trail_enabled:
+                trail = self._trail_intents(cycle, market_price, mark_price)
+                intents.extend(trail)
+                if any(i.kind == IntentKind.CLOSE_CYCLE for i in trail):
+                    return intents
+                if cycle.trail_armed or any(i.kind == IntentKind.UPDATE_TRAIL for i in trail):
+                    return intents
+            elif market_price >= cycle.take_profit_price:
+                intents.append(
+                    Intent(
+                        IntentKind.CLOSE_CYCLE,
+                        cycle.inst_id,
+                        "价格达到止盈条件",
+                        {
+                            "cycle_id": cycle.cycle_id,
+                            "market_price": str(market_price),
+                            "take_profit_price": str(cycle.take_profit_price),
+                            "mark_price": str(mark_price),
+                            "close_reason": "take_profit",
+                        },
+                    )
+                )
+                return intents
+
+        if cycle.status == CycleStatus.OPEN and cycle.lots and self._stop_loss_hit(cycle, market_price, mark_price):
+            last_px = _last_filled_level_price(cycle)
+            stop_px = (
+                stop_price_from_last_fill(last_px, D(self.config.stop_loss_after_last_level_pct))
+                if last_px is not None
+                else market_price
+            )
             intents.append(
                 Intent(
                     IntentKind.CLOSE_CYCLE,
                     cycle.inst_id,
-                    "价格达到止盈条件",
+                    "最后一档后再跌触发止损",
                     {
                         "cycle_id": cycle.cycle_id,
                         "market_price": str(market_price),
-                        "take_profit_price": str(cycle.take_profit_price),
                         "mark_price": str(mark_price),
+                        "stop_loss_price": str(stop_px),
+                        "close_reason": "stop_loss",
                     },
                 )
             )
@@ -316,6 +350,87 @@ class StrategyEngine:
             )
         return intents
 
+    def _stop_loss_hit(
+        self,
+        cycle: CycleState,
+        market_price: Decimal,
+        mark_price: Decimal,
+    ) -> bool:
+        if not self.config.stop_loss_enabled:
+            return False
+        if not cycle.filled_levels:
+            return False
+        if max(cycle.filled_levels) < self.config.max_levels:
+            return False
+        last_px = _last_filled_level_price(cycle)
+        if last_px is None:
+            return False
+        stop_px = stop_price_from_last_fill(last_px, D(self.config.stop_loss_after_last_level_pct))
+        return min(market_price, mark_price) <= stop_px
+
+    def _trail_intents(
+        self,
+        cycle: CycleState,
+        market_price: Decimal,
+        mark_price: Decimal,
+    ) -> list[Intent]:
+        tp = cycle.take_profit_price
+        if tp is None:
+            return []
+        high_now = market_price if market_price >= mark_price else mark_price
+        low_now = market_price if market_price <= mark_price else mark_price
+        filled_n = max(cycle.filled_levels) if cycle.filled_levels else 0
+        can_arm = filled_n >= self.config.take_profit_trail_min_levels
+        armed = cycle.trail_armed or (can_arm and high_now >= tp)
+        if not armed:
+            return []
+        just_armed = not cycle.trail_armed
+        high = cycle.trail_high if cycle.trail_armed and cycle.trail_high is not None else high_now
+        if high_now > high:
+            high = high_now
+        stop = trailing_stop_price(high, D(self.config.take_profit_trail_pct), tp)
+        intents: list[Intent] = []
+        changed = (
+            just_armed
+            or cycle.trail_high is None
+            or cycle.trail_stop_price is None
+            or high != cycle.trail_high
+            or stop != cycle.trail_stop_price
+        )
+        if changed:
+            intents.append(
+                Intent(
+                    IntentKind.UPDATE_TRAIL,
+                    cycle.inst_id,
+                    "止盈触发，锁定并上移移动止损",
+                    {
+                        "cycle_id": cycle.cycle_id,
+                        "trail_armed": True,
+                        "trail_high": str(high),
+                        "trail_stop_price": str(stop),
+                        "take_profit_price": str(tp),
+                    },
+                )
+            )
+        # 刚触发的这一跳只锁仓，避免 last==止盈价时立刻被市价平掉。
+        if (not just_armed) and low_now <= stop:
+            intents.append(
+                Intent(
+                    IntentKind.CLOSE_CYCLE,
+                    cycle.inst_id,
+                    "价格回落到移动止损",
+                    {
+                        "cycle_id": cycle.cycle_id,
+                        "market_price": str(market_price),
+                        "mark_price": str(mark_price),
+                        "take_profit_price": str(tp),
+                        "trail_stop_price": str(stop),
+                        "close_reason": "trail_stop",
+                    },
+                )
+            )
+        return intents
+
     def after_fill(self, cycle: CycleState, instrument: dict) -> Intent | None:
         if not cycle.lots:
             return None
@@ -342,6 +457,16 @@ class StrategyEngine:
                 "hypothesis": True,
             },
         )
+
+
+def _last_filled_level_price(cycle: CycleState) -> Decimal | None:
+    if not cycle.filled_levels:
+        return None
+    last_n = max(cycle.filled_levels)
+    for level in cycle.levels:
+        if level.level_number == last_n:
+            return level.target_price
+    return None
 
 
 def apply_fill_to_cycle(
