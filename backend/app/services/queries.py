@@ -67,6 +67,7 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
         ]
         hold_n = max(int(config.ranking_hold_limit), int(config.ranking_limit))
         entry_n = int(config.ranking_limit)
+        skip_n = int(config.ranking_skip or 0)
         hold_rows = take_open_slots(liquid_rows, hold_n, liquidated)
         shown = {row.inst_id for row in hold_rows}
         for idx, row in enumerate(hold_rows, start=1):
@@ -79,7 +80,7 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
                     "last": str(row.last_price),
                     "quoteVolumeEst": str(row.quote_volume_est),
                     "selectedAt": isoformat_z(snapshot.scanned_at),
-                    "selected": idx <= entry_n,
+                    "selected": skip_n < idx <= entry_n,
                     "liquidated": False,
                     "hasPosition": bool(cycle and D(str(cycle.position_contracts)) > ZERO),
                     "currentLevel": cycle.current_level if cycle else 0,

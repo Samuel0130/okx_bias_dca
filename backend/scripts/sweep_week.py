@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import os
 import sys
 from pathlib import Path
 
@@ -380,7 +381,8 @@ def main() -> None:
         stage_split(market_a, market_b, candidates)
         return
 
-    market = load_market(start, end, quiet=True)
+    # 在线拉数时必须把进度打出来，否则断网缺口只能在最后的完整性门槛才被发现。
+    market = load_market(start, end, quiet=os.environ.get("BACKTEST_OFFLINE") == "1")
     print(f"窗口 {len(market.stamps)} 根 15m，1m 覆盖 {len(market.bars_1)}")
 
     if args.stage == "baseline":

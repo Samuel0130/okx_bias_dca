@@ -16,6 +16,12 @@ def test_config_splits_confirmed_and_hypothesis():
     assert view["hypothesis"]["entry_mode"] == "pullback_on_rank"
 
 
+def test_ranking_uses_top_three_without_skip():
+    config = demo_config()
+    assert config.ranking_limit == 3
+    assert config.ranking_skip == 0
+
+
 def test_all_profiles_enter_on_pullback():
     """立即追涨在回测里是负期望，三套账本都应走回踩入场。"""
     for name in ("short", "wave", "pullback"):
@@ -46,11 +52,11 @@ def test_short_profile_is_single_level():
 def test_profiles_override_take_profit_and_stop_independently():
     """三套账本必须能各自设置止盈、止损、移动止损、波差。"""
     short, wave, pullback = _profile("short"), _profile("wave"), _profile("pullback")
-    assert (short.take_profit_target_net_pct, short.stop_loss_max_avg_drawdown_pct) == ("1.50", "2.00")
-    assert (wave.take_profit_target_net_pct, wave.stop_loss_max_avg_drawdown_pct) == ("2.00", "2.50")
-    assert (pullback.take_profit_target_net_pct, pullback.stop_loss_max_avg_drawdown_pct) == ("2.00", "2.00")
+    assert (short.take_profit_target_net_pct, short.stop_loss_max_avg_drawdown_pct) == ("1.50", "3.00")
+    assert (wave.take_profit_target_net_pct, wave.stop_loss_max_avg_drawdown_pct) == ("1.50", "3.00")
+    assert (pullback.take_profit_target_net_pct, pullback.stop_loss_max_avg_drawdown_pct) == ("2.00", "3.00")
     assert short.take_profit_trail_pct == "1.50"
-    assert wave.wave_gap_pct == "2.00"
+    assert wave.wave_gap_pct == "4.00"
 
 
 def test_profiles_disable_last_level_stop_in_favour_of_average_stop():
@@ -65,12 +71,13 @@ def test_profiles_use_unconditional_max_hold():
     for name in ("short", "wave", "pullback"):
         config = _profile(name)
         assert config.time_stop_after_minutes == 0
-        assert config.max_hold_minutes == 30
+        assert config.max_hold_minutes == 15
 
 
-def test_wave_trail_min_levels_allows_profit_before_full_dca():
-    """trail_min_filled_levels 必须为 1，否则没打满档的仓位没有获利出场路径。"""
-    assert _profile("wave").take_profit_trail_min_levels == 1
+def test_profiles_disable_trail_so_fixed_take_profit_fires():
+    """档数门槛 99 = 关闭移动止损，只用固定止盈，避免 trail 把 15 分钟内的反弹吃掉。"""
+    for name in ("short", "wave", "pullback"):
+        assert _profile(name).take_profit_trail_min_levels == 99
 
 
 def test_live_trading_rejected_in_yaml(tmp_path):

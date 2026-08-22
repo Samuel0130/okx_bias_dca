@@ -36,6 +36,7 @@ from app.ranking.engine import (
     is_excluded_inst,
     is_liquid_enough,
     rank_candidates,
+    take_entry_slots,
     take_open_slots,
 )
 from app.strategy.contract_size import contracts_from_notional
@@ -127,7 +128,7 @@ class RankingScanService:
         min_vol = self._min_quote_volume()
         ordered = rank_candidates(candidates, 50)
         liquid = [item for item in ordered if is_liquid_enough(item.quote_volume_est, min_vol)]
-        entry = take_open_slots(liquid, self.config.ranking_limit)
+        entry = take_entry_slots(liquid, self.config.ranking_limit, self.config.ranking_skip)
         snapshot = RankingSnapshot(
             scanned_at=now,
             candle_open_at=candle_open,
@@ -235,7 +236,9 @@ class RankingScanService:
         ledger = await self._ledger(session)
         banned = await self._liquidated_inst_ids(session, ledger)
         hold_rows = take_open_slots(liquid_rows, hold_n, banned)
-        entry_rows = take_open_slots(liquid_rows, self.config.ranking_limit, banned)
+        entry_rows = take_entry_slots(
+            liquid_rows, self.config.ranking_limit, self.config.ranking_skip, banned
+        )
         raw_hold_ids = {row.inst_id for row in usable[:hold_n]}
 
         def _as_ranked(rows) -> list[RankingCandidate]:
@@ -266,7 +269,9 @@ class RankingScanService:
         hold = _as_ranked(hold_rows)
         if not ranked:
             ordered = rank_candidates(candidates, max(hold_n * 2, 20), min_quote_volume=min_vol)
-            ranked = take_open_slots(ordered, self.config.ranking_limit, banned)
+            ranked = take_entry_slots(
+                ordered, self.config.ranking_limit, self.config.ranking_skip, banned
+            )
             hold = take_open_slots(ordered, hold_n, banned)
             raw_hold_ids = {item.inst_id for item in rank_candidates(candidates, hold_n)}
         else:

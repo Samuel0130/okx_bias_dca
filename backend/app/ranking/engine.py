@@ -59,6 +59,32 @@ def take_open_slots(items: list, limit: int, banned: set[str] | None = None) -> 
     return out
 
 
+def take_entry_slots(
+    items: list,
+    limit: int,
+    skip: int = 0,
+    banned: set[str] | None = None,
+) -> list:
+    """只从液态榜前 limit 名开新仓，跳过最热的 skip 名。
+
+    被 ban 的币从 4～limit 里拿掉，不把 limit 之后的名次补进来。
+    持仓是否保留仍由 hold_limit 决定，进了前 skip 名不会只因为变热就被平掉。
+    """
+    blocked = banned or set()
+    window = items[: max(limit, 0)]
+    skipped = 0
+    out = []
+    for item in window:
+        inst_id = getattr(item, "inst_id", None)
+        if skipped < skip:
+            skipped += 1
+            continue
+        if inst_id in blocked:
+            continue
+        out.append(item)
+    return out
+
+
 def rank_candidates(
     candidates: list[RankingCandidate],
     limit: int,

@@ -193,7 +193,9 @@ class DemoExecutor:
             await self.ensure_leverage(cycle.inst_id)
         except Exception as exc:
             await _event(session, "leverage_failed", cycle.inst_id, cycle.id, str(exc), {})
-            cycle.status = CycleStatus.ERROR.value
+            # 该币最高杠杆低于配置（如 ZAMA 59102），再试永远失败。
+            # 必须 halt + 关掉空周期，否则 ERROR 占着开仓名额还不让同币再开。
+            await self._halt_unfillable(session, cycle, str(exc))
             return None
         order = existing or _new_order(cycle, level, cl_ord_id, contracts, action)
         if existing is None:

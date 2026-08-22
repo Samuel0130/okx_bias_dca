@@ -306,9 +306,13 @@ class StrategyEngine:
                 item.last, D(self.config.pullback_pct), spec, self.config.price_rounding
             )
             reason = (
-                "进入前三后先观察，回踩再开仓"
-                if defer_entry
-                else "币种首次进入涨幅榜且无活动周期，按待验证规则 immediate_on_rank 开仓"
+                "进入第4-10名后先观察，回踩再开仓"
+                if defer_entry and self.config.ranking_skip
+                else (
+                    "进入前三后先观察，回踩再开仓"
+                    if defer_entry
+                    else "币种首次进入涨幅榜且无活动周期，按待验证规则 immediate_on_rank 开仓"
+                )
             )
             intents.append(
                 Intent(

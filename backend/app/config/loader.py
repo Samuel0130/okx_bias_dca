@@ -67,6 +67,7 @@ class StrategyConfig(BaseModel):
     ranking_timeframe: str = "15m"
     ranking_metric: str = "change_24h"
     ranking_limit: int = 3
+    ranking_skip: int = 0
     ranking_hold_limit: int = 10
     ranking_refresh_on_candle_close: bool = True
     ranking_min_quote_volume_usdt: str = "1000000"
@@ -238,6 +239,13 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
     ranking_limit = int(
         overlay.get("ranking_limit", _nested(raw, "ranking", "limit", default=confirmed.ranking_limit))
     )
+    ranking_skip = int(
+        overlay.get("ranking_skip", _nested(raw, "ranking", "skip", default=0) or 0)
+    )
+    if ranking_skip < 0:
+        ranking_skip = 0
+    if ranking_skip >= ranking_limit:
+        raise ValueError("ranking.skip 必须小于 ranking.limit，否则没有可开仓的名次")
 
     return StrategyConfig(
         raw=raw,
@@ -256,6 +264,7 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         ranking_timeframe=_nested(raw, "ranking", "timeframe", default=confirmed.timeframe),
         ranking_metric=_nested(raw, "ranking", "metric", default="change_24h"),
         ranking_limit=ranking_limit,
+        ranking_skip=ranking_skip,
         ranking_hold_limit=int(_nested(raw, "ranking", "hold_limit", default=10)),
         ranking_refresh_on_candle_close=bool(
             _nested(raw, "ranking", "refresh_on_candle_close", default=True)

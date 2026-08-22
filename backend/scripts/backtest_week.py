@@ -32,6 +32,7 @@ from app.ranking.engine import (
     estimate_quote_volume,
     is_excluded_inst,
     is_liquid_enough,
+    take_entry_slots,
     take_open_slots,
 )
 from app.strategy.contract_size import InstrumentSpec, notional_of
@@ -130,19 +131,28 @@ def candle_path(bar: str, inst_id: str) -> Path:
 
 def fetch_history(inst_id: str, bar: str, start_ms: int, end_ms: int) -> list[list[str]]:
     path = candle_path(bar, inst_id)
+    bar_ms = BAR_1 if bar == "1m" else BAR_15
+    expected = max(1, (end_ms - start_ms) // bar_ms)
+    cached: list[list[str]] = []
     if path.exists():
         cached = json.loads(path.read_text(encoding="utf-8"))
-        if cached:
-            first, last = int(cached[0][0]), int(cached[-1][0])
-            if OFFLINE or (first <= start_ms + BAR_15 and last >= end_ms - BAR_15):
-                return [row for row in cached if start_ms <= int(row[0]) <= end_ms]
+    in_range = [row for row in cached if start_ms <= int(row[0]) <= end_ms]
+    if cached:
+        first, last = int(cached[0][0]), int(cached[-1][0])
+        # 只看首尾会把中间空洞当成齐全：BTC 缓存 7/16～8/21，但 7/24～7/31 只有 1 根。
+        covered = (
+            first <= start_ms + bar_ms
+            and last >= end_ms - bar_ms
+            and len(in_range) >= expected * 0.9
+        )
+        if OFFLINE or covered:
+            return in_range
     if OFFLINE:
         return []
     out: list[list[str]] = []
     after = str(end_ms + 1)
     guard = 0
-    bar_ms = BAR_1 if bar == "1m" else BAR_15
-    max_pages = 120 if bar == "1m" else 20
+    max_pages = expected // 100 + 5
     while guard < max_pages:
         guard += 1
         url = (
@@ -171,9 +181,8 @@ def fetch_history(inst_id: str, bar: str, start_ms: int, end_ms: int) -> list[li
         if oldest + bar_ms > end_ms and not out:
             break
     out.sort(key=lambda row: int(row[0]))
-    # merge with any previous cache
-    if path.exists():
-        prev = {int(r[0]): r for r in json.loads(path.read_text(encoding="utf-8"))}
+    if cached:
+        prev = {int(r[0]): r for r in cached}
         for row in out:
             prev[int(row[0])] = row
         merged = [prev[k] for k in sorted(prev)]
@@ -345,6 +354,45 @@ class MarketCache:
     rank_cache: dict[int, list[RankingCandidate]]
 
 
+def _assert_no_gaps(
+    bars_15: dict[str, Bars],
+    bars_1: dict[str, Bars],
+    names: list[str],
+    warmup_ms: int,
+    start_ms: int,
+    end_ms: int,
+    log,
+) -> None:
+    """抓取失败只打印 fetch fail 不中断，缺口会让回测静默给出错误结论，所以在这里拦住。"""
+    full_15 = 0
+    if bars_15:
+        want_15 = max(1, (end_ms - warmup_ms) // BAR_15)
+        full_15 = sum(1 for b in bars_15.values() if len(b.ts) >= want_15 * 0.9)
+    ratio_15 = full_15 / len(bars_15) if bars_15 else 0.0
+
+    want_1 = max(1, (end_ms - (start_ms - BAR_15)) // BAR_1)
+    full_1 = sum(1 for b in bars_1.values() if len(b.ts) >= want_1 * 0.9)
+    have_1 = len(bars_1) / len(names) if names else 1.0
+    ratio_1 = full_1 / len(names) if names else 1.0
+
+    log(
+        f"数据完整度：15m {full_15}/{len(bars_15)} 完整({ratio_15:.0%})，"
+        f"1m {len(bars_1)}/{len(names)} 有数据({have_1:.0%})、{full_1} 完整({ratio_1:.0%})"
+    )
+    if ratio_15 >= 0.9 and have_1 >= 0.9 and ratio_1 >= 0.8:
+        return
+    msg = (
+        f"K 线缺口过大：15m 完整 {ratio_15:.0%}（要求 90%），"
+        f"1m 有数据 {have_1:.0%}（要求 90%）、完整 {ratio_1:.0%}（要求 80%）。"
+        "抓取期间大概率断过网，此时回测仍会输出看似正常的数字。"
+        "补齐数据后重跑，或设 BACKTEST_ALLOW_GAPS=1 明确接受缺口。"
+    )
+    if os.environ.get("BACKTEST_ALLOW_GAPS") == "1":
+        log(f"警告（已允许缺口）：{msg}")
+        return
+    raise RuntimeError(msg)
+
+
 def load_market(start_ms: int, end_ms: int, quiet: bool = False) -> MarketCache:
     def log(msg: str) -> None:
         if not quiet:
@@ -403,6 +451,8 @@ def load_market(start_ms: int, end_ms: int, quiet: bool = False) -> MarketCache:
             if done % 25 == 0 or done == len(names):
                 log(f"  1m {done}/{len(names)}")
 
+    _assert_no_gaps(bars_15, bars_1, names, warmup_ms, start_ms, end_ms, log)
+
     return MarketCache(
         start_ms=start_ms,
         end_ms=end_ms,
@@ -420,9 +470,11 @@ class WeekBacktest:
         market: MarketCache,
         configs: dict[str, object] | None = None,
         quiet: bool = False,
+        invert_profiles: set[str] | None = None,
     ) -> None:
         self.market = market
         self.quiet = quiet
+        self.invert_profiles = set(invert_profiles or ())
         self.scan_ms = market.start_ms
         self.start_ms = market.start_ms
         self.end_ms = market.end_ms
@@ -442,6 +494,58 @@ class WeekBacktest:
                 engine=StrategyEngine(config),
                 equity0=D(config.ledger_initial_equity_usdt),
             )
+
+    def _active_cycle(self, ledger: LedgerSim, inst_id: str) -> CycleState | None:
+        return next(
+            (
+                row
+                for row in ledger.cycles
+                if row.inst_id == inst_id and row.status != CycleStatus.CLOSED
+            ),
+            None,
+        )
+
+    def _mirror_px(self, anchor: Decimal, px: Decimal) -> Decimal | None:
+        inv = anchor + anchor - px
+        return inv if inv > ZERO else None
+
+    def _mirror_ohlc(
+        self,
+        ledger: LedgerSim,
+        inst_id: str,
+        o: Decimal,
+        h: Decimal,
+        l: Decimal,
+        c: Decimal,
+    ) -> tuple[Decimal, Decimal, Decimal, Decimal] | None:
+        """绕入榜价翻转 1m 路径：真实上涨变成引擎看到的下跌，做多逻辑即做空镜像。"""
+        if ledger.profile not in self.invert_profiles:
+            return o, h, l, c
+        cycle = self._active_cycle(ledger, inst_id)
+        if cycle is None or cycle.anchor_price <= ZERO:
+            return o, h, l, c
+        a = cycle.anchor_price
+        io, ic = self._mirror_px(a, o), self._mirror_px(a, c)
+        # 真实低点对应翻转后的高点
+        ih, il = self._mirror_px(a, l), self._mirror_px(a, h)
+        if io is None or ic is None or ih is None or il is None:
+            return None
+        return io, ih, il, ic
+
+    def _ledger_last_px(self, ledger: LedgerSim, last_px: dict[str, Decimal]) -> dict[str, Decimal]:
+        if ledger.profile not in self.invert_profiles:
+            return last_px
+        out = dict(last_px)
+        for cycle in ledger.cycles:
+            if cycle.status == CycleStatus.CLOSED or cycle.anchor_price <= ZERO:
+                continue
+            px = out.get(cycle.inst_id)
+            if px is None:
+                continue
+            inv = self._mirror_px(cycle.anchor_price, px)
+            if inv is not None:
+                out[cycle.inst_id] = inv
+        return out
 
     def log(self, msg: str) -> None:
         if not self.quiet:
@@ -641,15 +745,16 @@ class WeekBacktest:
         inst = self.instruments.get(inst_id)
         if inst is None:
             return
+        mirrored = self._mirror_ohlc(ledger, inst_id, o, h, l, c)
+        if mirrored is None:
+            cycle = self._active_cycle(ledger, inst_id)
+            if cycle is not None and cycle.lots:
+                crush = cycle.anchor_price * D("0.01")
+                self._close(ledger, cycle, crush, ts, "exchange_forced_close")
+            return
+        o, h, l, c = mirrored
         self.execute_pending(ledger, inst_id, o, ts)
-        cycle = next(
-            (
-                row
-                for row in ledger.cycles
-                if row.inst_id == inst_id and row.status != CycleStatus.CLOSED
-            ),
-            None,
-        )
+        cycle = self._active_cycle(ledger, inst_id)
         if cycle is None:
             return
         now = datetime.fromtimestamp((ts + BAR_1) / 1000, tz=timezone.utc)
@@ -759,13 +864,18 @@ class WeekBacktest:
             scan_ms = ts_open + BAR_15
             self.scan_ms = scan_ms
             for ledger in self.ledgers.values():
-                entry = take_open_slots(liquid, ledger.config.ranking_limit, ledger.banned)
+                entry = take_entry_slots(
+                    liquid,
+                    ledger.config.ranking_limit,
+                    ledger.config.ranking_skip,
+                    ledger.banned,
+                )
                 hold = take_open_slots(
                     liquid,
                     max(ledger.config.ranking_hold_limit, ledger.config.ranking_limit),
                     ledger.banned,
                 )
-                self.apply_ranking(ledger, entry, hold, ranked, last_px)
+                self.apply_ranking(ledger, entry, hold, ranked, self._ledger_last_px(ledger, last_px))
             window_start = scan_ms
             window_end = scan_ms + BAR_15
             active_insts = {
@@ -795,7 +905,7 @@ class WeekBacktest:
                     last_px[inst_id] = bars.close[i]
                 t += BAR_1
             for ledger in self.ledgers.values():
-                eq = self.equity(ledger, last_px)
+                eq = self.equity(ledger, self._ledger_last_px(ledger, last_px))
                 ledger.curve.append({"t": iso(scan_ms), "equity": float(eq), "pct": float((eq / ledger.equity0 - 1) * 100)})
             if n % 100 == 0:
                 self.log(f"  回放 {n}/{len(stamps)} {iso(scan_ms)}")
@@ -809,6 +919,9 @@ class WeekBacktest:
                 px = last_px.get(cycle.inst_id)
                 if px is None:
                     continue
+                if ledger.profile in self.invert_profiles and cycle.anchor_price > ZERO:
+                    inv = self._mirror_px(cycle.anchor_price, px)
+                    px = inv if inv is not None else cycle.anchor_price * D("0.01")
                 self._close(ledger, cycle, px, self.end_ms, "backtest_end")
         return self.report(stamps, last_px, write_out=write_out)
 

@@ -133,6 +133,33 @@ def test_take_open_slots_skips_liquidated_and_fills_next():
     ]
 
 
+def test_take_entry_slots_skips_hottest_inside_top_n():
+    from app.ranking.engine import take_entry_slots
+
+    names = [f"C{i}-USDT-SWAP" for i in range(1, 12)]
+    items = [
+        RankingCandidate(
+            inst_id=name,
+            last=D("1"),
+            open_24h=D("1"),
+            change_24h=D(str(20 - i)),
+            vol_24h=D("1"),
+            vol_ccy_24h=D("1"),
+            quote_volume_est=D("2000000"),
+            ts_ms=1,
+            state="live",
+            settle_ccy="USDT",
+            inst_type="SWAP",
+        )
+        for i, name in enumerate(names)
+    ]
+    slots = take_entry_slots(items, limit=10, skip=3)
+    assert [x.inst_id for x in slots] == [f"C{i}-USDT-SWAP" for i in range(4, 11)]
+    banned = take_entry_slots(items, limit=10, skip=3, banned={"C4-USDT-SWAP"})
+    assert "C4-USDT-SWAP" not in [x.inst_id for x in banned]
+    assert "C11-USDT-SWAP" not in [x.inst_id for x in banned]
+
+
 def test_rank_skips_okx_test_instruments():
     items = [
         RankingCandidate(

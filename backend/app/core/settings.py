@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     okx_ws_business_url: str = Field(default="wss://wspap.okx.com:8443/ws/v5/business")
 
     strategy_config_path: str = Field(default="../config/strategy.demo.yaml")
-    backend_cors_origins: str = Field(default="http://localhost:3000")
+    backend_cors_origins: str = Field(default="http://localhost:3000,http://127.0.0.1:3000")
     log_level: str = Field(default="INFO")
 
     @field_validator("trading_env")
