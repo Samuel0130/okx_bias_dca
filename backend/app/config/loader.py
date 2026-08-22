@@ -77,6 +77,7 @@ class StrategyConfig(BaseModel):
 
     entry_mode: str = "immediate_on_rank"
     pullback_pct: str = "1.00"
+    pullback_timeout_minutes: int = 0
 
     leverage: str = "10"
     margin_mode: str = "isolated"
@@ -99,6 +100,7 @@ class StrategyConfig(BaseModel):
     take_profit_target_pct: str = "0.50"
     take_profit_target_net_pct: str = "0.50"
     taker_fee_pct: str = "0.05"
+    maker_fee_pct: str = "0.02"
     take_profit_trail_enabled: bool = True
     take_profit_trail_pct: str = "3.33"
     take_profit_trail_min_levels: int = 1
@@ -107,6 +109,7 @@ class StrategyConfig(BaseModel):
     stop_loss_after_last_level_pct: str = "3.33"
     stop_loss_max_avg_drawdown_pct: str = "7.00"
     time_stop_after_minutes: int = 0
+    max_hold_minutes: int = 0
 
     ranking_exit_no_position: str = "remove_from_watchlist"
     ranking_exit_has_position: str = "close_below_hold"
@@ -117,6 +120,7 @@ class StrategyConfig(BaseModel):
 
     execution_phase: str = "signal_only"
     order_type: str = "market"
+    entry_order_type: str = "market"
     max_slippage_pct: str = "0.50"
     max_quote_age_ms: int = 3000
     request_expiry_ms: int = 5000
@@ -205,6 +209,36 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
     )
     hypothesis = hypothesis.model_copy(update={"margin_pct_per_level": margin_pct})
 
+    # 三套账本的止盈、止损、移动止损、波差、榜位数必须能各自独立设置，
+    # 否则无法在同一份配置里跑差异化策略。overlay 缺省时回落到全局区块。
+    take_profit_pct = str(
+        overlay.get(
+            "take_profit_pct",
+            _nested(raw, "take_profit", "target_net_pct", default=hypothesis.take_profit_pct),
+        )
+    )
+    trail_pct = str(
+        overlay.get("trail_pct", _nested(raw, "take_profit", "trail", "pct", default="3.33"))
+    )
+    stop_loss_pct = str(
+        overlay.get(
+            "stop_loss_pct",
+            _nested(raw, "stop_loss", "max_avg_drawdown_pct", default="7.00"),
+        )
+    )
+    stop_after_last_level = str(
+        overlay.get(
+            "stop_loss_after_last_level_pct",
+            _nested(raw, "stop_loss", "after_last_level_pct", default="3.33"),
+        )
+    )
+    wave_gap = str(
+        overlay.get("wave_gap_pct", _nested(raw, "wave", "gap_pct", default=confirmed.wave_gap_pct))
+    )
+    ranking_limit = int(
+        overlay.get("ranking_limit", _nested(raw, "ranking", "limit", default=confirmed.ranking_limit))
+    )
+
     return StrategyConfig(
         raw=raw,
         confirmed=confirmed,
@@ -221,7 +255,7 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         settle_currency=_nested(raw, "market", "settle_currency", default="USDT"),
         ranking_timeframe=_nested(raw, "ranking", "timeframe", default=confirmed.timeframe),
         ranking_metric=_nested(raw, "ranking", "metric", default="change_24h"),
-        ranking_limit=int(_nested(raw, "ranking", "limit", default=confirmed.ranking_limit)),
+        ranking_limit=ranking_limit,
         ranking_hold_limit=int(_nested(raw, "ranking", "hold_limit", default=10)),
         ranking_refresh_on_candle_close=bool(
             _nested(raw, "ranking", "refresh_on_candle_close", default=True)
@@ -245,10 +279,16 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         pullback_pct=str(
             overlay.get("pullback_pct", _nested(raw, "entry", "pullback_pct", default="1.00"))
         ),
+        pullback_timeout_minutes=int(
+            overlay.get(
+                "pullback_timeout_minutes",
+                _nested(raw, "entry", "pullback_timeout_minutes", default=0) or 0,
+            )
+        ),
         leverage=str(_nested(raw, "account", "leverage", default=confirmed.leverage)),
         margin_mode=_nested(raw, "account", "margin_mode", default="isolated"),
         position_mode=_nested(raw, "account", "position_mode", default="long_short"),
-        wave_gap_pct=str(_nested(raw, "wave", "gap_pct", default=confirmed.wave_gap_pct)),
+        wave_gap_pct=wave_gap,
         max_levels=max_levels,
         wave_calculation_mode=_nested(
             raw, "wave", "calculation_mode", default=hypothesis.wave_calculation
@@ -266,15 +306,17 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         total_margin_pct=str(overlay.get("total_margin_pct", margin_pct)),
         split_by=_nested(raw, "position_sizing", "split_by", default="ranking_limit"),
         take_profit_mode=_nested(raw, "take_profit", "mode", default="net_profit_pct"),
-        take_profit_target_pct=str(
-            _nested(raw, "take_profit", "target_pct", default=hypothesis.take_profit_pct)
-        ),
-        take_profit_target_net_pct=str(
-            _nested(raw, "take_profit", "target_net_pct", default=hypothesis.take_profit_pct)
-        ),
+        take_profit_target_pct=take_profit_pct,
+        take_profit_target_net_pct=take_profit_pct,
         taker_fee_pct=str(_nested(raw, "take_profit", "taker_fee_pct", default="0.05")),
+        maker_fee_pct=str(
+            overlay.get(
+                "maker_fee_pct",
+                _nested(raw, "execution", "maker_fee_pct", default="0.02"),
+            )
+        ),
         take_profit_trail_enabled=bool(_nested(raw, "take_profit", "trail", "enabled", default=True)),
-        take_profit_trail_pct=str(_nested(raw, "take_profit", "trail", "pct", default="3.33")),
+        take_profit_trail_pct=trail_pct,
         take_profit_trail_min_levels=int(
             overlay.get(
                 "trail_min_filled_levels",
@@ -282,16 +324,18 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
             )
         ),
         stop_loss_enabled=bool(_nested(raw, "stop_loss", "enabled", default=True)),
-        stop_loss_after_last_level_pct=str(
-            _nested(raw, "stop_loss", "after_last_level_pct", default="3.33")
-        ),
-        stop_loss_max_avg_drawdown_pct=str(
-            _nested(raw, "stop_loss", "max_avg_drawdown_pct", default="7.00")
-        ),
+        stop_loss_after_last_level_pct=stop_after_last_level,
+        stop_loss_max_avg_drawdown_pct=stop_loss_pct,
         time_stop_after_minutes=int(
             overlay.get(
                 "time_stop_minutes",
                 _nested(raw, "time_stop", "after_minutes", default=0),
+            )
+        ),
+        max_hold_minutes=int(
+            overlay.get(
+                "max_hold_minutes",
+                _nested(raw, "time_stop", "max_hold_minutes", default=0) or 0,
             )
         ),
         ranking_exit_no_position=_nested(
@@ -316,6 +360,12 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         ),
         execution_phase=_nested(raw, "execution", "phase", default="signal_only"),
         order_type=_nested(raw, "execution", "order_type", default="market"),
+        entry_order_type=str(
+            overlay.get(
+                "entry_order_type",
+                _nested(raw, "execution", "entry_order_type", default="market"),
+            )
+        ),
         max_slippage_pct=str(_nested(raw, "execution", "max_slippage_pct", default="0.50")),
         max_quote_age_ms=int(_nested(raw, "execution", "max_quote_age_ms", default=3000)),
         request_expiry_ms=int(_nested(raw, "execution", "request_expiry_ms", default=5000)),

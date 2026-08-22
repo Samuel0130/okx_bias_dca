@@ -27,3 +27,5 @@ redis-data/
 data/*.sqlite
 data/*.sqlite-journal
 data/backtest_week/
+# 回测与回放产物，每次跑都会重写，用脚本复现而不是入库
+data/*.json

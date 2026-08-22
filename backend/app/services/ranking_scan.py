@@ -704,7 +704,9 @@ class RankingScanService:
                 CycleStatus.ENTRY_PENDING.value,
             } and D(str(cycle.position_contracts)) == ZERO:
                 cycle.status = CycleStatus.CLOSED.value
-                cycle.close_reason = "dropped_from_ranking_no_position"
+                cycle.close_reason = (
+                    intent.payload.get("reason_code") or "dropped_from_ranking_no_position"
+                )
                 cycle.closed_at = now
         return created
 
@@ -1050,6 +1052,7 @@ class RankingScanService:
             trail_high=D(str(row.trail_high)) if row.trail_high is not None else None,
             trail_stop_price=D(str(row.trail_stop_price)) if row.trail_stop_price is not None else None,
             opened_at=opened_at,
+            watch_started_at=row.started_at,
         )
 
     async def _load_active_cycles(self, session: AsyncSession) -> list[CycleState]:

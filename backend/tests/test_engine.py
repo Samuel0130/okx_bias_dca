@@ -10,7 +10,7 @@ from app.strategy.engine import CycleState, IntentKind, StrategyEngine
 from app.strategy.level_calculator import WaveLevelQuote, build_wave_levels
 from app.strategy.state_machine import CycleStatus, InvalidTransitionError, transition
 from app.strategy.take_profit import PositionLot, stop_price_from_last_fill, trailing_stop_price
-from tests.conftest import ROOT, demo_config
+from tests.conftest import ROOT, demo_config, engine_config
 
 
 def _cand(inst: str, change: str, last: str = "100", quote_volume: str = "2000000") -> RankingCandidate:
@@ -71,7 +71,7 @@ def test_engine_opens_on_rank_once():
 
 
 def test_pullback_watches_then_opens_on_dip():
-    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="pullback")
+    config = engine_config("pullback", pullback_pct="1.00")
     engine = StrategyEngine(config)
     ranked = [_cand("AAA-USDT-SWAP", "20")]
     instruments = {"AAA-USDT-SWAP": _inst("AAA-USDT-SWAP")}
@@ -248,7 +248,7 @@ def test_short_stops_after_last_level_drop():
 
 
 def test_short_does_not_stop_inside_gap():
-    engine = StrategyEngine(demo_config())
+    engine = StrategyEngine(engine_config("short"))
     cycle = _wave_cycle(
         levels=[WaveLevelQuote(1, D("100"))],
         filled_levels={1},
@@ -260,8 +260,7 @@ def test_short_does_not_stop_inside_gap():
 
 
 def test_wave_does_not_stop_before_last_level():
-    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave")
-    engine = StrategyEngine(config)
+    engine = StrategyEngine(engine_config("wave", max_levels=4, max_levels_per_instrument=4))
     levels = build_wave_levels(D("100"), D("3.33"), 4, "geometric", D("0.01"), "floor")
     lots = [
         _lot("100"),
@@ -279,8 +278,7 @@ def test_wave_does_not_stop_before_last_level():
 
 
 def test_wave_stops_after_level_four():
-    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave")
-    engine = StrategyEngine(config)
+    engine = StrategyEngine(engine_config("wave", max_levels=4, max_levels_per_instrument=4))
     levels = build_wave_levels(D("100"), D("3.33"), 4, "geometric", D("0.01"), "floor")
     cycle = _wave_cycle(
         levels=levels,
@@ -296,8 +294,7 @@ def test_wave_stops_after_level_four():
 
 
 def test_wave_stops_on_avg_drawdown_before_liquidation():
-    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave")
-    engine = StrategyEngine(config)
+    engine = StrategyEngine(engine_config("wave", max_levels=4, max_levels_per_instrument=4))
     levels = build_wave_levels(D("100"), D("3.33"), 4, "geometric", D("0.01"), "floor")
     cycle = _wave_cycle(
         levels=levels,
@@ -312,8 +309,7 @@ def test_wave_stops_on_avg_drawdown_before_liquidation():
 
 
 def test_wave_still_dcas_inside_avg_stop():
-    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave")
-    engine = StrategyEngine(config)
+    engine = StrategyEngine(engine_config("wave", max_levels=4, max_levels_per_instrument=4))
     levels = build_wave_levels(D("100"), D("3.33"), 4, "geometric", D("0.01"), "floor")
     cycle = _wave_cycle(
         levels=levels,
@@ -329,7 +325,7 @@ def test_wave_still_dcas_inside_avg_stop():
 
 
 def test_take_profit_arms_trail_instead_of_closing():
-    engine = StrategyEngine(demo_config())
+    engine = StrategyEngine(engine_config("short"))
     cycle = _wave_cycle(
         levels=[WaveLevelQuote(1, D("100"))],
         filled_levels={1},
@@ -345,7 +341,8 @@ def test_take_profit_arms_trail_instead_of_closing():
 
 
 def test_trail_moves_up_with_new_high_then_closes_on_pullback():
-    engine = StrategyEngine(demo_config())
+    config = engine_config("short")
+    engine = StrategyEngine(config)
     cycle = _wave_cycle(
         levels=[WaveLevelQuote(1, D("100"))],
         filled_levels={1},
@@ -358,7 +355,9 @@ def test_trail_moves_up_with_new_high_then_closes_on_pullback():
     up = engine.on_price(cycle, D("120"), D("120"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
     assert not any(i.kind == IntentKind.CLOSE_CYCLE for i in up)
     trail = next(i for i in up if i.kind == IntentKind.UPDATE_TRAIL)
-    assert D(trail.payload["trail_stop_price"]) == trailing_stop_price(D("120"), D("3.33"), D("100.6"))
+    assert D(trail.payload["trail_stop_price"]) == trailing_stop_price(
+        D("120"), D(config.take_profit_trail_pct), D("100.6")
+    )
     cycle.trail_high = D("120")
     cycle.trail_stop_price = D(trail.payload["trail_stop_price"])
     down = engine.on_price(
@@ -374,9 +373,7 @@ def test_trail_moves_up_with_new_high_then_closes_on_pullback():
 
 
 def test_immediate_take_profit_when_trail_disabled():
-    config = demo_config()
-    config.take_profit_trail_enabled = False
-    engine = StrategyEngine(config)
+    engine = StrategyEngine(engine_config("short", take_profit_trail_enabled=False))
     cycle = _wave_cycle(
         levels=[WaveLevelQuote(1, D("100"))],
         filled_levels={1},
@@ -389,9 +386,15 @@ def test_immediate_take_profit_when_trail_disabled():
     assert closes[0].payload["close_reason"] == "take_profit"
 
 
-def test_wave_does_not_arm_trail_before_min_levels():
-    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave")
-    engine = StrategyEngine(config)
+def test_take_profit_still_fires_before_trail_min_levels():
+    """档数没到 trail 门槛时不能锁 trail，但必须回落到普通止盈。
+
+    否则仓位既不会 arm trail 又不会止盈，只剩掉榜或止损两条出场路径，
+    盈利单会全部回吐。
+    """
+    engine = StrategyEngine(
+        engine_config("wave", max_levels=10, take_profit_trail_min_levels=4)
+    )
     cycle = _wave_cycle(
         levels=build_wave_levels(D("100"), D("3.33"), 10, "geometric", D("0.01"), "floor"),
         filled_levels={1, 2, 3},
@@ -400,11 +403,13 @@ def test_wave_does_not_arm_trail_before_min_levels():
     )
     intents = engine.on_price(cycle, D("110"), D("110"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
     assert not any(i.kind == IntentKind.UPDATE_TRAIL for i in intents)
-    assert not any(i.kind == IntentKind.CLOSE_CYCLE for i in intents)
+    closes = [i for i in intents if i.kind == IntentKind.CLOSE_CYCLE]
+    assert len(closes) == 1
+    assert closes[0].payload["close_reason"] == "take_profit"
 
 
 def test_wave_arms_trail_from_level_four():
-    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave")
+    config = engine_config("wave", max_levels=10, take_profit_trail_min_levels=4)
     engine = StrategyEngine(config)
     cycle = _wave_cycle(
         levels=build_wave_levels(D("100"), D("3.33"), 10, "geometric", D("0.01"), "floor"),
@@ -415,7 +420,9 @@ def test_wave_arms_trail_from_level_four():
     intents = engine.on_price(cycle, D("110"), D("110"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
     trails = [i for i in intents if i.kind == IntentKind.UPDATE_TRAIL]
     assert len(trails) == 1
-    assert D(trails[0].payload["trail_stop_price"]) == trailing_stop_price(D("110"), D("3.33"), D("100.6"))
+    assert D(trails[0].payload["trail_stop_price"]) == trailing_stop_price(
+        D("110"), D(config.take_profit_trail_pct), D("100.6")
+    )
 
 
 def test_skips_open_when_quote_volume_too_thin():
@@ -525,7 +532,7 @@ def test_drops_watch_after_forced_liquidation():
 
 
 def test_time_stop_closes_when_still_underwater():
-    engine = StrategyEngine(demo_config())
+    engine = StrategyEngine(engine_config("short", time_stop_after_minutes=30))
     opened = datetime(2026, 8, 22, 0, 0, tzinfo=timezone.utc)
     cycle = _wave_cycle(
         levels=[WaveLevelQuote(1, D("100"))],
@@ -547,7 +554,7 @@ def test_time_stop_closes_when_still_underwater():
 
 
 def test_time_stop_skips_when_above_average_or_trail_armed():
-    engine = StrategyEngine(demo_config())
+    engine = StrategyEngine(engine_config("short", time_stop_after_minutes=30))
     opened = datetime(2026, 8, 22, 0, 0, tzinfo=timezone.utc)
     now = opened + timedelta(minutes=30)
     above = _wave_cycle(
@@ -574,7 +581,7 @@ def test_time_stop_skips_when_above_average_or_trail_armed():
 
 
 def test_wave_does_not_use_time_stop():
-    engine = StrategyEngine(load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave"))
+    engine = StrategyEngine(engine_config("wave"))
     opened = datetime(2026, 8, 22, 0, 0, tzinfo=timezone.utc)
     cycle = _wave_cycle(
         lots=[_lot()],
@@ -590,3 +597,109 @@ def test_wave_does_not_use_time_stop():
         now=opened + timedelta(minutes=30),
     )
     assert not any(i.payload.get("close_reason") == "time_stop" for i in intents)
+
+
+def test_pullback_trigger_snaps_to_tick_size():
+    """触发价要拿去挂限价单，必须落在 tickSz 上，否则交易所会拒单。"""
+    config = engine_config("pullback", pullback_pct="1.50")
+    engine = StrategyEngine(config)
+    inst = _inst("AAA-USDT-SWAP")
+    inst["tickSz"] = "0.01"
+    ranked = [_cand("AAA-USDT-SWAP", "20", last="123.45")]
+    creates = [
+        i
+        for i in engine.on_ranking(ranked, [], {"AAA-USDT-SWAP": inst}, Decimal("1000"), False, True)
+        if i.kind == IntentKind.CREATE_CYCLE
+    ]
+    # 123.45 × (1 - 1.5%) = 121.59825，向下取整到 0.01
+    assert creates[0].payload["pullback_price"] == "121.59"
+
+    cycle = _wave_cycle(
+        status=CycleStatus.WATCHING,
+        anchor_price=D("123.45"),
+        levels=[WaveLevelQuote(1, D("123.45"))],
+        filled_levels=set(),
+        lots=[],
+    )
+    above = engine.on_price(cycle, D("121.60"), D("121.60"), inst, Decimal("1000"))
+    assert not any(i.kind == IntentKind.FILL_LEVEL for i in above)
+    hit = engine.on_price(cycle, D("121.59"), D("121.59"), inst, Decimal("1000"))
+    fills = [i for i in hit if i.kind == IntentKind.FILL_LEVEL]
+    assert len(fills) == 1
+    assert fills[0].payload["target_price"] == "121.59"
+
+
+def test_last_level_stop_can_be_disabled():
+    """after_last_level_pct=0 时唯一止损点是相对均价的那个。"""
+    engine = StrategyEngine(
+        engine_config(
+            "short",
+            stop_loss_after_last_level_pct="0",
+            stop_loss_max_avg_drawdown_pct="2.00",
+        )
+    )
+    cycle = _wave_cycle(
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels={1},
+        lots=[_lot()],
+        take_profit_price=D("100.6"),
+    )
+    inside = engine.on_price(cycle, D("98.5"), D("98.5"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
+    assert not any(i.kind == IntentKind.CLOSE_CYCLE for i in inside)
+    hit = engine.on_price(cycle, D("98"), D("98"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
+    closes = [i for i in hit if i.kind == IntentKind.CLOSE_CYCLE]
+    assert len(closes) == 1
+    assert closes[0].payload["close_reason"] == "stop_loss"
+
+
+def test_max_hold_closes_regardless_of_direction():
+    """到期平仓不看浮盈浮亏，和条件时间止损不同。"""
+    engine = StrategyEngine(engine_config("short", max_hold_minutes=30))
+    opened = datetime(2026, 8, 22, 0, 0, tzinfo=timezone.utc)
+    for price in (D("99.5"), D("100.4")):
+        cycle = _wave_cycle(
+            levels=[WaveLevelQuote(1, D("100"))],
+            filled_levels={1},
+            lots=[_lot()],
+            take_profit_price=D("100.6"),
+            opened_at=opened,
+        )
+        early = engine.on_price(
+            cycle, price, price, _inst("AAA-USDT-SWAP"), Decimal("1000"),
+            now=opened + timedelta(minutes=29),
+        )
+        assert not any(i.payload.get("close_reason") == "max_hold" for i in early)
+        hit = engine.on_price(
+            cycle, price, price, _inst("AAA-USDT-SWAP"), Decimal("1000"),
+            now=opened + timedelta(minutes=30),
+        )
+        closes = [i for i in hit if i.kind == IntentKind.CLOSE_CYCLE]
+        assert len(closes) == 1
+        assert closes[0].payload["close_reason"] == "max_hold"
+
+
+def test_pullback_watch_expires_after_timeout():
+    """基准价是入榜那根 15m 的收盘价，等太久就过期，应该放弃信号而不是继续挂着。"""
+    engine = StrategyEngine(
+        engine_config("pullback", pullback_pct="1.50", pullback_timeout_minutes=60)
+    )
+    started = datetime(2026, 8, 22, 0, 0, tzinfo=timezone.utc)
+    cycle = _wave_cycle(
+        status=CycleStatus.WATCHING,
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels=set(),
+        lots=[],
+        watch_started_at=started,
+    )
+    inst = _inst("AAA-USDT-SWAP")
+    early = engine.on_price(
+        cycle, D("99"), D("99"), inst, Decimal("1000"), now=started + timedelta(minutes=59)
+    )
+    assert not any(i.kind == IntentKind.DROP_WATCH for i in early)
+    expired = engine.on_price(
+        cycle, D("98"), D("98"), inst, Decimal("1000"), now=started + timedelta(minutes=60)
+    )
+    drops = [i for i in expired if i.kind == IntentKind.DROP_WATCH]
+    assert len(drops) == 1
+    assert drops[0].payload["reason_code"] == "pullback_timeout"
+    assert not any(i.kind == IntentKind.FILL_LEVEL for i in expired)

@@ -2,7 +2,12 @@ from app.core.decimal_utils import D
 from app.exchange.errors import OkxApiError
 from app.exchange.leverage import leverage_body
 from app.exchange.signing import compact_json, sign, ws_login_sign
-from app.execution.guards import QuoteGuard, can_submit_market, request_exp_time_ms
+from app.execution.guards import (
+    QuoteGuard,
+    can_submit_limit,
+    can_submit_market,
+    request_exp_time_ms,
+)
 from app.execution.order_state import after_place_timeout, decide_place, map_okx_state
 from app.execution.fill_sync import resolve_trim_price
 from app.reconciliation.match import unknown_exchange_positions
@@ -68,6 +73,33 @@ def test_quote_guard_blocks_stale_and_wide_spread():
     )
     assert ok2 is False
     assert "价差" in reason2
+
+
+def test_limit_gate_ignores_trigger_deviation_but_keeps_spread_and_age():
+    """挂单价即触发价，成交不会更差，所以深度回踩不该被当成滑点拦掉。"""
+    deep_pullback = QuoteGuard(
+        last=D("97"), bid=D("96.99"), ask=D("97.01"), ts_ms=10_000, trigger_price=D("100")
+    )
+    ok, why = can_submit_limit(
+        deep_pullback, max_quote_age_ms=20_000, max_slippage_pct=D("0.50"), now_ms=10_000
+    )
+    assert ok is True and why == "ok"
+    blocked, reason = can_submit_market(
+        deep_pullback, max_quote_age_ms=20_000, max_slippage_pct=D("0.50"), now_ms=10_000
+    )
+    assert blocked is False and "偏离" in reason
+
+    stale = QuoteGuard(last=D("100"), bid=None, ask=None, ts_ms=0, trigger_price=D("100"))
+    ok2, reason2 = can_submit_limit(
+        stale, max_quote_age_ms=3000, max_slippage_pct=D("0.50"), now_ms=10_000
+    )
+    assert ok2 is False and "有效期" in reason2
+
+    wide = QuoteGuard(last=D("100"), bid=D("90"), ask=D("110"), ts_ms=10_000, trigger_price=D("100"))
+    ok3, reason3 = can_submit_limit(
+        wide, max_quote_age_ms=3000, max_slippage_pct=D("0.50"), now_ms=10_000
+    )
+    assert ok3 is False and "价差" in reason3
 
 
 def test_idempotent_and_timeout_decisions():

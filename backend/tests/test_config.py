@@ -4,22 +4,34 @@ from app.config.loader import load_strategy_config
 from tests.conftest import ROOT, demo_config
 
 
+def _profile(name: str):
+    return load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile=name)
+
+
 def test_config_splits_confirmed_and_hypothesis():
     config = demo_config()
     view = config.public_view()
     assert view["hypothesis_label"] == "待验证规则"
     assert view["confirmed"]["ranking_limit"] == 3
-    assert view["hypothesis"]["entry_mode"] == "immediate_on_rank"
+    assert view["hypothesis"]["entry_mode"] == "pullback_on_rank"
 
 
-def test_wave_profile_uses_four_levels():
-    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave")
+def test_all_profiles_enter_on_pullback():
+    """立即追涨在回测里是负期望，三套账本都应走回踩入场。"""
+    for name in ("short", "wave", "pullback"):
+        config = _profile(name)
+        assert config.entry_mode == "pullback_on_rank"
+        assert config.pullback_timeout_minutes > 0
+
+
+def test_wave_profile_dcas_with_halved_size():
+    config = _profile("wave")
     assert config.profile_id == "wave"
-    assert config.max_levels == 4
-    assert config.margin_pct_per_level == "3.33"
-    assert config.max_levels_per_instrument == 4
-    assert config.stop_loss_max_avg_drawdown_pct == "7.00"
-    assert config.time_stop_after_minutes == 0
+    assert config.max_levels == 2
+    assert config.max_levels_per_instrument == 2
+    # 单档减半，两档打满后的名义敞口和单档策略持平。
+    assert config.margin_pct_per_level == "1.00"
+    assert config.total_margin_pct == "2.00"
 
 
 def test_short_profile_is_single_level():
@@ -27,19 +39,38 @@ def test_short_profile_is_single_level():
     assert config.profile_id == "short"
     assert config.max_levels == 1
     assert config.margin_pct_per_level == "2.00"
-    assert config.entry_mode == "immediate_on_rank"
-    assert config.time_stop_after_minutes == 30
     assert config.ranking_min_quote_volume_usdt == "1000000"
     assert config.skip_after_liquidation is True
 
 
-def test_pullback_profile_waits_for_dip():
-    config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="pullback")
-    assert config.profile_id == "pullback"
-    assert config.entry_mode == "pullback_on_rank"
-    assert config.pullback_pct == "1.00"
-    assert config.max_levels == 1
-    assert config.time_stop_after_minutes == 30
+def test_profiles_override_take_profit_and_stop_independently():
+    """三套账本必须能各自设置止盈、止损、移动止损、波差。"""
+    short, wave, pullback = _profile("short"), _profile("wave"), _profile("pullback")
+    assert (short.take_profit_target_net_pct, short.stop_loss_max_avg_drawdown_pct) == ("1.50", "2.00")
+    assert (wave.take_profit_target_net_pct, wave.stop_loss_max_avg_drawdown_pct) == ("2.00", "2.50")
+    assert (pullback.take_profit_target_net_pct, pullback.stop_loss_max_avg_drawdown_pct) == ("2.00", "2.00")
+    assert short.take_profit_trail_pct == "1.50"
+    assert wave.wave_gap_pct == "2.00"
+
+
+def test_profiles_disable_last_level_stop_in_favour_of_average_stop():
+    """满档止损关掉后，唯一止损点是相对均价的，止损距离才不随入场方式漂移。"""
+    for name in ("short", "wave", "pullback"):
+        config = _profile(name)
+        assert config.stop_loss_after_last_level_pct == "0"
+        assert config.stop_loss_enabled is True
+
+
+def test_profiles_use_unconditional_max_hold():
+    for name in ("short", "wave", "pullback"):
+        config = _profile(name)
+        assert config.time_stop_after_minutes == 0
+        assert config.max_hold_minutes == 30
+
+
+def test_wave_trail_min_levels_allows_profit_before_full_dca():
+    """trail_min_filled_levels 必须为 1，否则没打满档的仓位没有获利出场路径。"""
+    assert _profile("wave").take_profit_trail_min_levels == 1
 
 
 def test_live_trading_rejected_in_yaml(tmp_path):

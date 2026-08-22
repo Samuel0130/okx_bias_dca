@@ -12,7 +12,12 @@ from app.exchange.base import ExchangeClient
 from app.exchange.errors import OkxApiError
 from app.exchange.leverage import leverage_body
 from app.execution.client_order_id import make_cl_ord_id
-from app.execution.guards import QuoteGuard, can_submit_market, request_exp_time_ms
+from app.execution.guards import (
+    QuoteGuard,
+    can_submit_limit,
+    can_submit_market,
+    request_exp_time_ms,
+)
 from app.execution.order_state import DO_NOT_REPLACE, decide_place, map_okx_state
 from app.market.service import utcnow
 from app.models.tables import ControlState, InstrumentGuard, Order, StrategyCycle, WaveLevel
@@ -111,7 +116,15 @@ class DemoExecutor:
         if guard and guard.halted:
             await _event(session, "order_blocked", cycle.inst_id, cycle.id, guard.reason, {})
             return None
-        ok, why = can_submit_market(
+        # 回踩价和 DCA 档位价都是预设价位，可以挂单吃 maker 费率。
+        # 立即入场的第一档语义就是「马上成交」，仍然走市价。
+        as_limit = (
+            self.config.entry_order_type == "limit"
+            and quote.trigger_price is not None
+            and (level_number > 1 or self.config.entry_mode == "pullback_on_rank")
+        )
+        gate = can_submit_limit if as_limit else can_submit_market
+        ok, why = gate(
             quote,
             max_quote_age_ms=self.config.max_quote_age_ms,
             max_slippage_pct=D(self.config.max_slippage_pct),
@@ -196,6 +209,10 @@ class DemoExecutor:
             "clOrdId": cl_ord_id,
             "expTime": request_exp_time_ms(self.config.request_expiry_ms),
         }
+        if as_limit:
+            # 挂在策略触发价上吃 maker 费率。触发价已按 tickSz 取整。
+            body["ordType"] = "limit"
+            body["px"] = str(quote.trigger_price)
         try:
             data = await with_backoff(
                 lambda: self.client.place_order(body),

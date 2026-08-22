@@ -6,7 +6,10 @@ K 线内部做多路径：先低后高，避免同一根里先用到未来的高
 """
 from __future__ import annotations
 
+import argparse
+import http.client
 import json
+import os
 import sys
 import threading
 import time
@@ -52,6 +55,8 @@ BAR_15 = 15 * 60 * 1000
 BAR_1 = 60 * 1000
 LIQ_PCT = D("10")  # 10x 逐仓大约 10% 穿仓
 HOLD_RANK_N = 50
+# OFFLINE=1 时只读 data/backtest_week 缓存，任何缺口直接跳过，保证同一窗口可重复复跑。
+OFFLINE = os.environ.get("BACKTEST_OFFLINE") == "1"
 _RATE = threading.Lock()
 _LAST_REQ = 0.0
 
@@ -82,7 +87,12 @@ def fetch_json(url: str, retries: int = 6) -> dict:
             req = urllib.request.Request(url, headers=UA)
             with urllib.request.urlopen(req, timeout=30) as resp:
                 return json.loads(resp.read())
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,  # 含 IncompleteRead，长时间批量拉取时会出现
+            OSError,
+            json.JSONDecodeError,
+        ) as exc:
             last = exc
             time.sleep(0.4 * (attempt + 1))
     raise RuntimeError(f"fetch failed {url}: {last}")
@@ -91,7 +101,8 @@ def fetch_json(url: str, retries: int = 6) -> dict:
 def load_instruments() -> dict[str, dict]:
     CACHE.mkdir(parents=True, exist_ok=True)
     path = CACHE / "instruments.json"
-    if path.exists() and now_utc().timestamp() - path.stat().st_mtime < 6 * 3600:
+    fresh = path.exists() and now_utc().timestamp() - path.stat().st_mtime < 6 * 3600
+    if path.exists() and (fresh or OFFLINE):
         rows = json.loads(path.read_text(encoding="utf-8"))
     else:
         data = fetch_json("https://www.okx.com/api/v5/public/instruments?instType=SWAP")
@@ -123,8 +134,10 @@ def fetch_history(inst_id: str, bar: str, start_ms: int, end_ms: int) -> list[li
         cached = json.loads(path.read_text(encoding="utf-8"))
         if cached:
             first, last = int(cached[0][0]), int(cached[-1][0])
-            if first <= start_ms + BAR_15 and last >= end_ms - BAR_15:
+            if OFFLINE or (first <= start_ms + BAR_15 and last >= end_ms - BAR_15):
                 return [row for row in cached if start_ms <= int(row[0]) <= end_ms]
+    if OFFLINE:
+        return []
     out: list[list[str]] = []
     after = str(end_ms + 1)
     guard = 0
@@ -296,6 +309,21 @@ def fill_px_for_buy(opened: Decimal, low: Decimal, target: Decimal) -> Decimal |
     return None
 
 
+def limit_buy_fill(
+    opened: Decimal, low: Decimal, target: Decimal
+) -> tuple[Decimal, bool] | None:
+    """限价买单成交判定，返回（成交价, 是否吃到 maker 费率）。
+
+    开盘价已在挂单价下方时挂单会立刻吃掉对手盘，只能算 taker。
+    盘中要严格跌破挂单价才算被动成交；仅触及不算，避免高估排队成交的概率。
+    """
+    if opened <= target:
+        return opened, False
+    if low < target:
+        return target, True
+    return None
+
+
 def fill_px_for_sell(opened: Decimal, low: Decimal, stop: Decimal) -> Decimal | None:
     if opened <= stop:
         return opened
@@ -304,17 +332,109 @@ def fill_px_for_sell(opened: Decimal, low: Decimal, stop: Decimal) -> Decimal | 
     return None
 
 
+@dataclass
+class MarketCache:
+    """一个回测窗口的全部行情与涨幅榜快照，可被多次模拟复用。"""
+
+    start_ms: int
+    end_ms: int
+    instruments: dict[str, dict]
+    bars_15: dict[str, Bars]
+    bars_1: dict[str, Bars]
+    stamps: list[int]
+    rank_cache: dict[int, list[RankingCandidate]]
+
+
+def load_market(start_ms: int, end_ms: int, quiet: bool = False) -> MarketCache:
+    def log(msg: str) -> None:
+        if not quiet:
+            print(msg, flush=True)
+
+    warmup_ms = start_ms - 24 * 60 * 60 * 1000
+    instruments = load_instruments()
+    bars_15: dict[str, Bars] = {}
+    inst_ids = list(instruments)
+    log(f"拉取 15m：{len(inst_ids)} 个 USDT 永续，{iso(warmup_ms)} → {iso(end_ms)}")
+    done = 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {
+            pool.submit(fetch_history, inst_id, "15m", warmup_ms, end_ms): inst_id
+            for inst_id in inst_ids
+        }
+        for fut in as_completed(futures):
+            inst_id = futures[fut]
+            rows = fut.result()
+            if rows:
+                bars_15[inst_id] = to_bars(rows)
+            done += 1
+            if done % 40 == 0 or done == len(inst_ids):
+                log(f"  15m {done}/{len(inst_ids)}")
+
+    ref = bars_15.get("BTC-USDT-SWAP") or next(iter(bars_15.values()))
+    stamps = [ts for ts in ref.ts if start_ms <= ts <= end_ms - BAR_15]
+
+    log(f"重建涨幅榜 {len(stamps)} 根 15m ...")
+    rank_cache: dict[int, list[RankingCandidate]] = {}
+    needed: set[str] = set()
+    for n, ts_open in enumerate(stamps, start=1):
+        ranked = ranking_at(ts_open, bars_15, instruments)
+        rank_cache[ts_open] = ranked
+        liquid = [item for item in ranked if is_liquid_enough(item.quote_volume_est, MIN_QUOTE)]
+        for item in liquid[:10]:
+            needed.add(item.inst_id)
+        if n % 50 == 0:
+            log(f"  榜 {n}/{len(stamps)} 观察池 {len(needed)}")
+
+    bars_1: dict[str, Bars] = {}
+    names = sorted(needed)
+    log(f"拉取 1m：{len(names)} 个曾进前十的币")
+    done = 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {
+            pool.submit(fetch_history, inst_id, "1m", start_ms - BAR_15, end_ms): inst_id
+            for inst_id in names
+        }
+        for fut in as_completed(futures):
+            inst_id = futures[fut]
+            rows = fut.result()
+            if rows:
+                bars_1[inst_id] = to_bars(rows)
+            done += 1
+            if done % 25 == 0 or done == len(names):
+                log(f"  1m {done}/{len(names)}")
+
+    return MarketCache(
+        start_ms=start_ms,
+        end_ms=end_ms,
+        instruments=instruments,
+        bars_15=bars_15,
+        bars_1=bars_1,
+        stamps=stamps,
+        rank_cache=rank_cache,
+    )
+
+
 class WeekBacktest:
-    def __init__(self, start_ms: int, end_ms: int) -> None:
-        self.start_ms = start_ms
-        self.end_ms = end_ms
-        self.warmup_ms = start_ms - 24 * 60 * 60 * 1000
-        self.instruments = load_instruments()
-        self.bars_15: dict[str, Bars] = {}
-        self.bars_1: dict[str, Bars] = {}
+    def __init__(
+        self,
+        market: MarketCache,
+        configs: dict[str, object] | None = None,
+        quiet: bool = False,
+    ) -> None:
+        self.market = market
+        self.quiet = quiet
+        self.scan_ms = market.start_ms
+        self.start_ms = market.start_ms
+        self.end_ms = market.end_ms
+        self.instruments = market.instruments
+        self.bars_15 = market.bars_15
+        self.bars_1 = market.bars_1
         self.ledgers: dict[str, LedgerSim] = {}
-        for profile in STRATEGY_PROFILES:
-            config = load_strategy_config(CONFIG, profile)
+        if configs is None:
+            configs = {}
+            for profile in STRATEGY_PROFILES:
+                configs[profile] = load_strategy_config(CONFIG, profile)
+        for profile, config in configs.items():
             config.execution_phase = "signal_only"
             self.ledgers[profile] = LedgerSim(
                 profile=profile,
@@ -323,45 +443,9 @@ class WeekBacktest:
                 equity0=D(config.ledger_initial_equity_usdt),
             )
 
-    def download_15m(self) -> None:
-        inst_ids = list(self.instruments)
-        print(f"拉取 15m：{len(inst_ids)} 个 USDT 永续，{iso(self.warmup_ms)} → {iso(self.end_ms)}", flush=True)
-        done = 0
-
-        def one(inst_id: str) -> tuple[str, list]:
-            return inst_id, fetch_history(inst_id, "15m", self.warmup_ms, self.end_ms)
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(one, inst_id) for inst_id in inst_ids]
-            for fut in as_completed(futures):
-                inst_id, rows = fut.result()
-                if rows:
-                    self.bars_15[inst_id] = to_bars(rows)
-                done += 1
-                if done % 40 == 0 or done == len(inst_ids):
-                    print(f"  15m {done}/{len(inst_ids)}", flush=True)
-
-    def download_1m(self, inst_ids: set[str]) -> None:
-        names = sorted(inst_ids)
-        print(f"拉取 1m：{len(names)} 个曾进前十的币", flush=True)
-        done = 0
-
-        def one(inst_id: str) -> tuple[str, list]:
-            return inst_id, fetch_history(inst_id, "1m", self.start_ms - BAR_15, self.end_ms)
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(one, inst_id) for inst_id in names]
-            for fut in as_completed(futures):
-                inst_id, rows = fut.result()
-                if rows:
-                    self.bars_1[inst_id] = to_bars(rows)
-                done += 1
-                if done % 5 == 0 or done == len(names):
-                    print(f"  1m {done}/{len(names)} {inst_id}", flush=True)
-
-    def universe_ts(self) -> list[int]:
-        ref = self.bars_15.get("BTC-USDT-SWAP") or next(iter(self.bars_15.values()))
-        return [ts for ts in ref.ts if self.start_ms <= ts <= self.end_ms - BAR_15]
+    def log(self, msg: str) -> None:
+        if not self.quiet:
+            print(msg, flush=True)
 
     def equity(self, ledger: LedgerSim, last_px: dict[str, Decimal]) -> Decimal:
         eq = ledger.equity0 + ledger.realized
@@ -416,6 +500,7 @@ class WeekBacktest:
                 entry_change_24h=D(payload["entry_change_24h"]),
                 in_ranking=True,
                 opened_at=None,
+                watch_started_at=datetime.fromtimestamp(self.scan_ms / 1000, tz=timezone.utc),
             )
             ledger.cycles.append(cycle)
             if not payload.get("defer_entry"):
@@ -479,10 +564,33 @@ class WeekBacktest:
             self._fill(ledger, cycle, level, contracts, px, ts)
             ledger.pending_entry.pop(cycle_id, None)
 
-    def _fill(self, ledger: LedgerSim, cycle: CycleState, level: int, contracts: Decimal, px: Decimal, ts: int) -> None:
+    def _entry_fill(
+        self,
+        ledger: LedgerSim,
+        opened: Decimal,
+        low: Decimal,
+        target: Decimal,
+    ) -> tuple[Decimal, bool] | None:
+        """按配置的入场订单类型判定成交价与费率档。"""
+        if ledger.config.entry_order_type == "limit":
+            return limit_buy_fill(opened, low, target)
+        px = fill_px_for_buy(opened, low, target)
+        return None if px is None else (px, False)
+
+    def _fill(
+        self,
+        ledger: LedgerSim,
+        cycle: CycleState,
+        level: int,
+        contracts: Decimal,
+        px: Decimal,
+        ts: int,
+        maker: bool = False,
+    ) -> None:
         inst = self.instruments[cycle.inst_id]
         notional = notional_of(contracts, px, _spec(inst))
-        fee_ratio = D(ledger.config.taker_fee_pct) / D("100")
+        rate = ledger.config.maker_fee_pct if maker else ledger.config.taker_fee_pct
+        fee_ratio = D(rate) / D("100")
         fee = notional * fee_ratio
         apply_fill_to_cycle(cycle, level, px, contracts, fee, notional)
         if cycle.opened_at is None:
@@ -582,16 +690,23 @@ class WeekBacktest:
                     )
                     closed = True
                     break
+                if intent.kind == IntentKind.DROP_WATCH:
+                    self._queue_or_apply(ledger, intent)
+                    closed = True
+                    break
                 if intent.kind == IntentKind.UPDATE_TRAIL:
                     self._queue_or_apply(ledger, intent)
                 if intent.kind == IntentKind.FILL_LEVEL:
                     target = D(intent.payload.get("target_price") or str(px))
-                    buy = fill_px_for_buy(o, l, target)
-                    if buy is None:
+                    hit = self._entry_fill(ledger, o, l, target)
+                    if hit is None:
                         continue
+                    buy, maker = hit
                     contracts = D(intent.payload.get("contracts") or "0")
                     if contracts > ZERO and not intent.payload.get("rejected"):
-                        self._fill(ledger, cycle, int(intent.payload["level"]), contracts, buy, ts)
+                        self._fill(
+                            ledger, cycle, int(intent.payload["level"]), contracts, buy, ts, maker
+                        )
             if closed:
                 return
         if cycle.status == CycleStatus.CLOSED or not cycle.lots:
@@ -599,14 +714,18 @@ class WeekBacktest:
                 equity = ledger.equity0 + ledger.realized
                 intents = ledger.engine.on_price(cycle, l, l, inst, equity, now=now)
                 for intent in intents:
+                    if intent.kind == IntentKind.DROP_WATCH:
+                        self._queue_or_apply(ledger, intent)
+                        return
                     if intent.kind == IntentKind.FILL_LEVEL:
                         target = D(intent.payload.get("target_price") or str(l))
-                        buy = fill_px_for_buy(o, l, target)
-                        if buy is None:
+                        hit = self._entry_fill(ledger, o, l, target)
+                        if hit is None:
                             continue
+                        buy, maker = hit
                         contracts = D(intent.payload.get("contracts") or "0")
                         if contracts > ZERO and not intent.payload.get("rejected"):
-                            self._fill(ledger, cycle, 1, contracts, buy, ts)
+                            self._fill(ledger, cycle, 1, contracts, buy, ts, maker)
             return
         equity = ledger.equity0 + ledger.realized
         trail_intents = ledger.engine.on_price(cycle, h, h, inst, equity, now=now)
@@ -628,21 +747,9 @@ class WeekBacktest:
                 if intent.kind == IntentKind.UPDATE_TRAIL:
                     self._queue_or_apply(ledger, intent)
 
-    def run(self) -> dict:
-        stamps = self.universe_ts()
-        needed: set[str] = set()
-        print(f"重建涨幅榜 {len(stamps)} 根 15m ...", flush=True)
-        rank_cache: dict[int, list[RankingCandidate]] = {}
-        for n, ts_open in enumerate(stamps, start=1):
-            ranked = ranking_at(ts_open, self.bars_15, self.instruments)
-            rank_cache[ts_open] = ranked
-            liquid = [item for item in ranked if is_liquid_enough(item.quote_volume_est, MIN_QUOTE)]
-            for item in liquid[:10]:
-                needed.add(item.inst_id)
-            if n % 50 == 0:
-                print(f"  榜 {n}/{len(stamps)} 观察池 {len(needed)}", flush=True)
-        self.download_1m(needed)
-
+    def run(self, write_out: bool = True) -> dict:
+        stamps = self.market.stamps
+        rank_cache = self.market.rank_cache
         last_px: dict[str, Decimal] = {}
         for n, ts_open in enumerate(stamps, start=1):
             ranked = rank_cache[ts_open]
@@ -650,6 +757,7 @@ class WeekBacktest:
             for item in ranked:
                 last_px[item.inst_id] = item.last
             scan_ms = ts_open + BAR_15
+            self.scan_ms = scan_ms
             for ledger in self.ledgers.values():
                 entry = take_open_slots(liquid, ledger.config.ranking_limit, ledger.banned)
                 hold = take_open_slots(
@@ -689,8 +797,8 @@ class WeekBacktest:
             for ledger in self.ledgers.values():
                 eq = self.equity(ledger, last_px)
                 ledger.curve.append({"t": iso(scan_ms), "equity": float(eq), "pct": float((eq / ledger.equity0 - 1) * 100)})
-            if n % 20 == 0:
-                print(f"  回放 {n}/{len(stamps)} {iso(scan_ms)}", flush=True)
+            if n % 100 == 0:
+                self.log(f"  回放 {n}/{len(stamps)} {iso(scan_ms)}")
 
         for ledger in self.ledgers.values():
             for cycle in list(ledger.cycles):
@@ -702,18 +810,27 @@ class WeekBacktest:
                 if px is None:
                     continue
                 self._close(ledger, cycle, px, self.end_ms, "backtest_end")
-        return self.report(stamps, last_px)
+        return self.report(stamps, last_px, write_out=write_out)
 
-    def report(self, stamps: list[int], last_px: dict[str, Decimal]) -> dict:
+    def report(self, stamps: list[int], last_px: dict[str, Decimal], write_out: bool = True) -> dict:
         profiles = []
-        for profile in STRATEGY_PROFILES:
-            ledger = self.ledgers[profile]
+        for profile, ledger in self.ledgers.items():
             wins = [t for t in ledger.trades if t.pnl > 0]
+            losses = [t for t in ledger.trades if t.pnl <= 0]
             closed = [t for t in ledger.trades if t.reason != "backtest_end"]
             reasons: dict[str, int] = {}
             for trade in ledger.trades:
                 reasons[trade.reason] = reasons.get(trade.reason, 0) + 1
             eq = ledger.equity0 + ledger.realized
+            peak = ledger.equity0
+            max_dd = ZERO
+            for point in ledger.curve:
+                value = D(str(point["equity"]))
+                peak = max(peak, value)
+                if peak > ZERO:
+                    max_dd = max(max_dd, (peak - value) / peak * D("100"))
+            gross_win = sum((t.pnl for t in wins), ZERO)
+            gross_loss = sum((-t.pnl for t in losses), ZERO)
             profiles.append(
                 {
                     "id": profile,
@@ -726,6 +843,9 @@ class WeekBacktest:
                     "closed": len(closed),
                     "wins": len(wins),
                     "winRate": str((D(len(wins)) / D(len(ledger.trades)) * 100) if ledger.trades else ZERO),
+                    "maxDrawdownPct": str(max_dd),
+                    "profitFactor": str(gross_win / gross_loss) if gross_loss > ZERO else "inf",
+                    "avgPnl": str(ledger.realized / D(len(ledger.trades))) if ledger.trades else "0",
                     "banned": sorted(ledger.banned),
                     "reasons": reasons,
                     "curve": ledger.curve[:: max(1, len(ledger.curve) // 80)] if ledger.curve else [],
@@ -768,8 +888,9 @@ class WeekBacktest:
             ],
             "profiles": profiles,
         }
-        OUT.parent.mkdir(parents=True, exist_ok=True)
-        OUT.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        if write_out:
+            OUT.parent.mkdir(parents=True, exist_ok=True)
+            OUT.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         return payload
 
 
@@ -791,11 +912,27 @@ def align_15m(ms: int) -> int:
     return ms - (ms % BAR_15)
 
 
+def parse_ts(text: str) -> int:
+    dt = datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    return align_15m(int(dt.timestamp() * 1000))
+
+
+def resolve_window(end_text: str | None, days: float) -> tuple[int, int]:
+    if end_text:
+        end = parse_ts(end_text)
+    else:
+        end = align_15m(int(now_utc().timestamp() * 1000) - BAR_15)
+    return end - int(days * 24 * 60 * 60 * 1000), end
+
+
 def main() -> None:
-    end = align_15m(int(now_utc().timestamp() * 1000) - BAR_15)
-    start = end - 7 * 24 * 60 * 60 * 1000
-    bt = WeekBacktest(start, end)
-    bt.download_15m()
+    parser = argparse.ArgumentParser(description="三策略一周回测")
+    parser.add_argument("--end", help="窗口结束时间 UTC，格式 '2026-08-21 18:15'")
+    parser.add_argument("--days", type=float, default=7.0)
+    args = parser.parse_args()
+    start, end = resolve_window(args.end, args.days)
+    market = load_market(start, end)
+    bt = WeekBacktest(market)
     result = bt.run()
     print("\n=== 一周回测 ===", flush=True)
     print(f"{result['start']} → {result['end']}  UTC  15m根数={result['bars15']}", flush=True)

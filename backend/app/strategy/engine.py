@@ -10,6 +10,7 @@ from app.config.loader import StrategyConfig
 from app.core.decimal_utils import D, ONE, ZERO, pct_to_ratio
 from app.ranking.engine import RankingCandidate, is_excluded_inst
 from app.strategy.contract_size import InstrumentSpec, contracts_from_notional
+from app.core.decimal_utils import quantize_to_step
 from app.strategy.level_calculator import (
     WaveLevelQuote,
     build_wave_levels,
@@ -66,6 +67,7 @@ class CycleState:
     trail_high: Decimal | None = None
     trail_stop_price: Decimal | None = None
     opened_at: datetime | None = None
+    watch_started_at: datetime | None = None
 
     def current_filled(self) -> int:
         return len(self.filled_levels)
@@ -75,6 +77,14 @@ def _aware_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc)
+
+
+def _pullback_trigger(
+    anchor: Decimal, pullback_pct: Decimal, spec: InstrumentSpec, rounding: str
+) -> Decimal:
+    """回踩触发价必须落在 tickSz 上，否则拿它去挂限价单会被交易所拒单。"""
+    raw = anchor * (ONE - pct_to_ratio(pullback_pct))
+    return quantize_to_step(raw, spec.tick_sz, rounding)
 
 
 def _spec_from_instrument(inst: dict) -> InstrumentSpec:
@@ -292,7 +302,9 @@ class StrategyEngine:
             contracts = contracts_from_notional(
                 size.notional, item.last, spec, D(self.config.leverage)
             )
-            pullback_px = item.last * (ONE - pct_to_ratio(D(self.config.pullback_pct)))
+            pullback_px = _pullback_trigger(
+                item.last, D(self.config.pullback_pct), spec, self.config.price_rounding
+            )
             reason = (
                 "进入前三后先观察，回踩再开仓"
                 if defer_entry
@@ -342,9 +354,15 @@ class StrategyEngine:
         if cycle.status in {CycleStatus.CLOSED, CycleStatus.PAUSED, CycleStatus.ERROR}:
             return intents
         if cycle.status == CycleStatus.WATCHING:
-            return self._pullback_entry_intents(cycle, market_price, mark_price, instrument, equity)
+            return self._pullback_entry_intents(
+                cycle, market_price, mark_price, instrument, equity, now
+            )
 
         filled = set(cycle.filled_levels) | set(getattr(cycle, "blocked_levels", set()) or set())
+        if cycle.status == CycleStatus.OPEN and cycle.lots:
+            expired = self._max_hold_intent(cycle, market_price, mark_price, now)
+            if expired is not None:
+                return [expired]
         if cycle.status == CycleStatus.OPEN and cycle.lots and not cycle.trail_armed:
             stop_px = self._effective_stop_price(cycle)
             if stop_px is not None and min(market_price, mark_price) <= stop_px:
@@ -369,7 +387,14 @@ class StrategyEngine:
                 return intents
 
         if cycle.status == CycleStatus.OPEN and cycle.lots and cycle.take_profit_price is not None:
-            if self.config.take_profit_trail_enabled:
+            # trail 只有在档数够时才接管止盈。档数不够时必须回落到普通止盈，
+            # 否则仓位永远没有获利出场路径，只能靠掉榜或止损离场。
+            filled_n = max(cycle.filled_levels) if cycle.filled_levels else 0
+            trail_ready = (
+                self.config.take_profit_trail_enabled
+                and filled_n >= self.config.take_profit_trail_min_levels
+            )
+            if trail_ready or cycle.trail_armed:
                 trail = self._trail_intents(cycle, market_price, mark_price)
                 intents.extend(trail)
                 if any(i.kind == IntentKind.CLOSE_CYCLE for i in trail):
@@ -484,6 +509,32 @@ class StrategyEngine:
             },
         )
 
+    def _max_hold_intent(
+        self,
+        cycle: CycleState,
+        market_price: Decimal,
+        mark_price: Decimal,
+        now: datetime | None,
+    ) -> Intent | None:
+        """无条件最长持仓时间。研究显示持仓越久均值回归的边际越薄。"""
+        minutes = int(self.config.max_hold_minutes or 0)
+        if minutes <= 0 or cycle.opened_at is None:
+            return None
+        clock = now or datetime.now(timezone.utc)
+        if _aware_utc(clock) - _aware_utc(cycle.opened_at) < timedelta(minutes=minutes):
+            return None
+        return Intent(
+            IntentKind.CLOSE_CYCLE,
+            cycle.inst_id,
+            f"持仓已满 {minutes} 分钟，到期市价平仓",
+            {
+                "cycle_id": cycle.cycle_id,
+                "market_price": str(market_price),
+                "mark_price": str(mark_price),
+                "close_reason": "max_hold",
+            },
+        )
+
     def _pullback_entry_intents(
         self,
         cycle: CycleState,
@@ -491,15 +542,30 @@ class StrategyEngine:
         mark_price: Decimal,
         instrument: dict,
         equity: Decimal,
+        now: datetime | None = None,
     ) -> list[Intent]:
         if self.config.entry_mode != "pullback_on_rank":
             return []
         if not cycle.in_ranking:
             return []
-        trigger = cycle.anchor_price * (ONE - pct_to_ratio(D(self.config.pullback_pct)))
+        timeout = int(self.config.pullback_timeout_minutes or 0)
+        if timeout > 0 and cycle.watch_started_at is not None:
+            clock = now or datetime.now(timezone.utc)
+            if _aware_utc(clock) - _aware_utc(cycle.watch_started_at) >= timedelta(minutes=timeout):
+                return [
+                    Intent(
+                        IntentKind.DROP_WATCH,
+                        cycle.inst_id,
+                        f"入榜 {timeout} 分钟内没等到回踩，基准价已过期，放弃本次信号",
+                        {"cycle_id": cycle.cycle_id, "reason_code": "pullback_timeout"},
+                    )
+                ]
+        spec = _spec_from_instrument(instrument)
+        trigger = _pullback_trigger(
+            cycle.anchor_price, D(self.config.pullback_pct), spec, self.config.price_rounding
+        )
         if min(market_price, mark_price) > trigger:
             return []
-        spec = _spec_from_instrument(instrument)
         size = quote_position_size(
             mode=self.config.sizing_mode,
             equity=equity,
@@ -515,7 +581,7 @@ class StrategyEngine:
             Intent(
                 IntentKind.FILL_LEVEL,
                 cycle.inst_id,
-                "入榜后回踩到位，市价开第一档",
+                "入榜后回踩到位，开第一档",
                 {
                     "cycle_id": cycle.cycle_id,
                     "level": 1,
@@ -539,10 +605,13 @@ class StrategyEngine:
             return None
         stops: list[Decimal] = []
         last_px = _last_filled_level_price(cycle)
-        if last_px is not None and max(cycle.filled_levels) >= self.config.max_levels:
-            stops.append(
-                stop_price_from_last_fill(last_px, D(self.config.stop_loss_after_last_level_pct))
-            )
+        last_level_pct = D(self.config.stop_loss_after_last_level_pct or "0")
+        if (
+            last_px is not None
+            and last_level_pct > ZERO
+            and max(cycle.filled_levels) >= self.config.max_levels
+        ):
+            stops.append(stop_price_from_last_fill(last_px, last_level_pct))
         avg_pct = D(self.config.stop_loss_max_avg_drawdown_pct or "0")
         if avg_pct > ZERO and cycle.lots:
             avg = weighted_average_price(cycle.lots)

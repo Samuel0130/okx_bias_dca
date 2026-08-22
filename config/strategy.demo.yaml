@@ -18,50 +18,84 @@ confirmed:
   ranking_limit: 3
   leverage: "10"
   ledger_initial_equity: "1000"
-  wave_gap_pct: "3.33"
-  max_wave_levels: 4
+  # 原值 3.33%/4 档。回测校准后改为 2.00%/2 档：3.33% 档距下波差账本
+  # 在整周最好只有 +2.06% 且前半周为负，2.00%/2 档才做到前后半周都盈利。
+  # 校准依据见 docs/REQUIREMENTS.md 的「已校准规则」。
+  wave_gap_pct: "2.00"
+  max_wave_levels: 2
 
 hypothesis:
-  entry_mode: immediate_on_rank
+  # 回测证明「立即追涨」在涨幅榜上是负期望：前十立即入场后 60 分钟平均 -0.10%，
+  # 前三 -0.19%，而且 7×7 的止盈/止损网格里没有一格为正，0.1% 手续费直接吃穿。
+  # 真正的边际是短期均值回归——入榜的币先回踩再反弹，所以三套账本统一改为回踩入场。
+  entry_mode: pullback_on_rank
   wave_calculation: geometric
   sizing_mode: equity_margin_pct
   margin_pct_per_level: "2.00"
-  take_profit_pct: "0.50"
+  take_profit_pct: "2.00"
   drop_from_ranking_behavior: close_below_hold
   allow_multiple_active_cycles_per_instrument: false
   direction: long_only
 
 # 短线 / 波差 / 回踩三套独立账本，共用涨幅榜，互不共用仓位记账。
+# 三套的止盈、止损、移动止损、波差、榜位数都可在本区块内独立覆盖全局值。
+# 参数由 backend/scripts/sweep_week.py 在 2026-08-14→08-21 上筛选，
+# 且要求前半周与后半周单独评估都为正，避免只在整段窗口上凑出正收益。
 strategies:
   short:
     label: 短线
-    entry_mode: immediate_on_rank
+    # 浅回踩、快进快出：整周 +6.54%，前半 +5.49%，后半 +0.40%，最大回撤 4.89%。
+    entry_mode: pullback_on_rank
+    pullback_pct: "1.50"
+    pullback_timeout_minutes: 60
+    take_profit_pct: "1.50"
+    trail_pct: "1.50"
+    stop_loss_pct: "2.00"
+    stop_loss_after_last_level_pct: "0"
     margin_pct_per_level: "2.00"
     total_margin_pct: "2.00"
     max_levels: 1
     max_levels_per_instrument: 1
     trail_min_filled_levels: 1
-    # 开仓成交起满 30 分钟仍在均价下方、且移动止损未锁上，市价平掉。
-    time_stop_minutes: 30
+    time_stop_minutes: 0
+    max_hold_minutes: 30
   wave:
     label: 波差
-    entry_mode: immediate_on_rank
-    margin_pct_per_level: "3.33"
-    total_margin_pct: "3.33"
-    max_levels: 4
-    max_levels_per_instrument: 4
-    trail_min_filled_levels: 4
+    # 回踩入场 + 再跌 2% 补第二档，单档仓位减半以控制满档风险：
+    # 整周 +7.87%，前半 +4.12%，后半 +4.05%，最大回撤 5.43%。
+    entry_mode: pullback_on_rank
+    pullback_pct: "1.50"
+    pullback_timeout_minutes: 60
+    take_profit_pct: "2.00"
+    trail_pct: "2.00"
+    stop_loss_pct: "2.50"
+    stop_loss_after_last_level_pct: "0"
+    wave_gap_pct: "2.00"
+    margin_pct_per_level: "1.00"
+    total_margin_pct: "2.00"
+    max_levels: 2
+    max_levels_per_instrument: 2
+    # 必须为 1：设成 max_levels 会让没打满档的仓位永远没有获利出场路径。
+    trail_min_filled_levels: 1
     time_stop_minutes: 0
+    max_hold_minutes: 30
   pullback:
     label: 回踩
+    # 主力配置：整周 +10.84%，前半 +4.42%，后半 +5.63%，最大回撤 7.17%。
     entry_mode: pullback_on_rank
-    pullback_pct: "1.00"
+    pullback_pct: "1.50"
+    pullback_timeout_minutes: 60
+    take_profit_pct: "2.00"
+    trail_pct: "2.00"
+    stop_loss_pct: "2.00"
+    stop_loss_after_last_level_pct: "0"
     margin_pct_per_level: "2.00"
     total_margin_pct: "2.00"
     max_levels: 1
     max_levels_per_instrument: 1
     trail_min_filled_levels: 1
-    time_stop_minutes: 30
+    time_stop_minutes: 0
+    max_hold_minutes: 30
 
 ledger:
   initial_equity_usdt: "1000"
@@ -73,6 +107,8 @@ market:
 ranking:
   timeframe: 15m
   metric: change_24h
+  # 只有前 3 名有回踩反弹的边际。放宽到前 5 / 前 8 后整周收益全部转负
+  # （前5 -3.98%，前8 -1.12%），因为榜位越靠后波动越小、回踩幅度不够覆盖手续费。
   limit: 3
   hold_limit: 10
   refresh_on_candle_close: true
@@ -85,8 +121,11 @@ strategy:
   direction: long_only
 
 entry:
-  mode: immediate_on_rank
-  pullback_pct: "1.00"
+  mode: pullback_on_rank
+  pullback_pct: "1.50"
+  # 入榜后超过这么久还没回踩到位就放弃本次信号：基准价是入榜那根 15m 的收盘价，
+  # 等太久基准价会过期，回踩触发点就不再代表「相对入榜价的回调」。
+  pullback_timeout_minutes: 60
 
 account:
   leverage: "10"
@@ -94,7 +133,7 @@ account:
   position_mode: long_short
 
 wave:
-  gap_pct: "3.33"
+  gap_pct: "2.00"
   max_levels: 1
   calculation_mode: geometric
   crossed_levels_behavior: nearest_only
@@ -110,24 +149,31 @@ position_sizing:
 
 take_profit:
   mode: net_profit_pct
-  target_pct: "0.50"
-  target_net_pct: "0.50"
+  # 净 0.50% 的目标配 3.33% 的止损是 1:6.7 的盈亏比，需要 87% 胜率才打平，
+  # 实测胜率只有 65%。改成 2.00% 后盈亏比约 1:1，55% 胜率即可为正。
+  target_pct: "2.00"
+  target_net_pct: "2.00"
   taker_fee_pct: "0.05"
-  # 碰到 0.50% 先锁止盈价，随后按新高回撤 3.33% 上移。波差要先满 4 档才开始拖。
+  # 碰到目标价先把止盈价锁成地板，随后按新高回撤 trail.pct 上移。
   trail:
     enabled: true
-    pct: "3.33"
+    pct: "2.00"
 
 stop_loss:
   enabled: true
-  # 打满当前档数后再跌这么多（相对最后一档）就整周期市价止损。
-  after_last_level_pct: "3.33"
-  # 相对持仓均价再跌这么多也止损。10x 逐仓大约 10% 强平，7% 先平掉。
-  max_avg_drawdown_pct: "7.00"
+  # 0 = 关闭「相对最后一档」止损，只用相对均价止损。
+  # 原来非 0 时，单档策略一开仓就立刻生效，止损距离会随入场方式漂移，
+  # 而且 max() 取到的是它而不是均价止损，实际止损点和配置不符。
+  after_last_level_pct: "0"
+  # 相对持仓均价的止损，各账本在 strategies.*.stop_loss_pct 覆盖。
+  max_avg_drawdown_pct: "2.00"
 
-# 时间止损默认关。短线 / 回踩在 strategies.*.time_stop_minutes 打开。
+# 条件时间止损（满 N 分钟且仍在均价下方才平）默认关，
+# 改用 max_hold_minutes 的无条件到期平仓：回踩反弹的边际集中在入场后 30 分钟内，
+# 拿满 240 分钟平均收益会从正转负。
 time_stop:
   after_minutes: 0
+  max_hold_minutes: 30
 
 ranking_exit:
   no_position: remove_from_watchlist
@@ -141,6 +187,11 @@ cycle:
 execution:
   phase: signal_only
   order_type: market
+  # 回踩价和各档波差价都是预设价位，用限价挂单可以吃 maker 费率。
+  # 往返手续费从 0.10% 降到 0.07%，一周手续费降约 30%，样本外窗口三套账本全部改善。
+  # 回测对应的成交假设更严格：必须跌破挂单价才算成交，仅触及不算。
+  entry_order_type: limit
+  maker_fee_pct: "0.02"
   max_slippage_pct: "0.50"
   max_quote_age_ms: 20000
   request_expiry_ms: 8000
