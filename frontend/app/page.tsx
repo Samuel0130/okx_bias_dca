@@ -708,7 +708,12 @@ function CycleTable({
                     ? row.trailArmed
                       ? `移动止损 ${row.trailStopPrice ? fmt(row.trailStopPrice, 6) : ""}`.trim()
                       : statusLabel(row.status)
-                    : `${clock(row.closedAt)}${row.closeReason ? ` · ${closeReasonLabel(row.closeReason)}` : ""}`}
+                    : `${clock(row.closedAt)}${row.closeReason ? ` · ` : ""}`}
+                  {!open && row.closeReason ? (
+                    <span className={row.closeReason === "exchange_forced_close" ? "text-down" : ""}>
+                      {closeReasonLabel(row.closeReason)}
+                    </span>
+                  ) : null}
                 </td>
                 <td className={`px-3 py-2 text-right font-mono ${pnlClass(pnl)}`}>
                   {open ? (avg && last ? fmtPct(pnl) : "--") : `${fmt(row.realizedPnl)} U`}

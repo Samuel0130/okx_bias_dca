@@ -151,11 +151,19 @@ class ReconciliationService:
                 okx_qty[inst_id] = D(str(okx_qty.get(inst_id) or "0")) + q
                 marks[inst_id] = D(pos.get("markPx") or pos.get("avgPx") or "0")
             for inst_id in {c.inst_id for c in active_cycles}:
+                mark = D(str(marks.get(inst_id) or "0"))
+                if mark <= ZERO:
+                    for cycle in active_cycles:
+                        if cycle.inst_id != inst_id:
+                            continue
+                        if cycle.average_price is not None and D(str(cycle.average_price)) > ZERO:
+                            mark = D(str(cycle.average_price))
+                            break
                 await trim_to_exchange_qty(
                     session,
                     inst_id,
                     D(str(okx_qty.get(inst_id) or "0")),
-                    D(str(marks.get(inst_id) or "0")),
+                    mark,
                 )
 
             control.strategy_ready = True

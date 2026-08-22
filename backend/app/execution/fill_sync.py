@@ -124,6 +124,30 @@ async def reduce_open_longs(
     return remaining
 
 
+def resolve_trim_price(mark_price: Decimal, fallbacks: list[Decimal | None]) -> Decimal:
+    """对账平仓禁止用 0 价，否则会把整笔名义金额记成亏损。"""
+    mark = D(str(mark_price or "0"))
+    if mark > ZERO:
+        return mark
+    for raw in fallbacks:
+        if raw is None:
+            continue
+        px = D(str(raw))
+        if px > ZERO:
+            return px
+    return ZERO
+
+
+async def _last_fill_price(session: AsyncSession, inst_id: str) -> Decimal | None:
+    row = await session.scalar(
+        select(Fill.price).where(Fill.inst_id == inst_id).order_by(Fill.fill_time.desc())
+    )
+    if row is None:
+        return None
+    px = D(str(row))
+    return px if px > ZERO else None
+
+
 async def trim_to_exchange_qty(
     session: AsyncSession,
     inst_id: str,
@@ -140,8 +164,17 @@ async def trim_to_exchange_qty(
     ).all()
     local = sum((D(str(c.position_contracts or "0")) for c in cycles), ZERO)
     extra = local - D(str(exchange_qty or "0"))
-    if extra > ZERO:
-        await reduce_open_longs(session, inst_id, extra, mark_price, reason="reconcile_qty")
+    if extra <= ZERO:
+        return
+    price = resolve_trim_price(
+        D(str(mark_price or "0")),
+        [await _last_fill_price(session, inst_id)]
+        + [D(str(c.average_price)) if c.average_price is not None else None for c in cycles]
+        + [D(str(c.anchor_price)) if c.anchor_price is not None else None for c in cycles],
+    )
+    if price <= ZERO:
+        return
+    await reduce_open_longs(session, inst_id, extra, price, reason="reconcile_qty")
 
 
 async def _reduce_cycle(

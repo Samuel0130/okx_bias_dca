@@ -4,6 +4,7 @@ from app.exchange.leverage import leverage_body
 from app.exchange.signing import compact_json, sign, ws_login_sign
 from app.execution.guards import QuoteGuard, can_submit_market, request_exp_time_ms
 from app.execution.order_state import after_place_timeout, decide_place, map_okx_state
+from app.execution.fill_sync import resolve_trim_price
 from app.reconciliation.match import unknown_exchange_positions
 
 
@@ -81,6 +82,12 @@ def test_idempotent_and_timeout_decisions():
 def test_map_okx_state_does_not_treat_live_as_filled():
     assert map_okx_state("live") == "SUBMITTED"
     assert map_okx_state("filled") == "FILLED"
+
+
+def test_trim_price_never_uses_zero_mark():
+    assert resolve_trim_price(D("0"), [None, D("2.218"), D("1")]) == D("2.218")
+    assert resolve_trim_price(D("2.039"), [D("2.218")]) == D("2.039")
+    assert resolve_trim_price(D("0"), [None, D("0")]) == D("0")
 
 
 def test_unknown_positions_are_halted_not_taken_over():
