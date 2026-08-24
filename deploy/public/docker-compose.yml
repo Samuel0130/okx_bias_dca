@@ -1,0 +1,97 @@
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    env_file: .env.public
+    environment:
+      POSTGRES_USER: okx_dca
+      POSTGRES_DB: okx_dca
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U okx_dca"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    image: okx-dca-backend:${RELEASE_SHA:-dev}
+    build:
+      context: ../..
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    env_file: .env.public
+    environment:
+      DATABASE_URL: sqlite+aiosqlite:////app/backend/data/okx_dca.sqlite
+    volumes:
+      - github_sqlite_data:/app/backend/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    expose:
+      - "8000"
+
+  worker:
+    image: okx-dca-backend:${RELEASE_SHA:-dev}
+    build:
+      context: ../..
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    env_file: .env.public
+    environment:
+      DATABASE_URL: sqlite+aiosqlite:////app/backend/data/okx_dca.sqlite
+    volumes:
+      - github_sqlite_data:/app/backend/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    image: okx-dca-frontend:${RELEASE_SHA:-dev}
+    build:
+      context: ../..
+      dockerfile: deploy/public/Frontend.Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE: "https://okx-bot.matseoi.com"
+        BACKEND_API_BASE: http://backend:8000
+    restart: unless-stopped
+    depends_on:
+      - backend
+    expose:
+      - "3000"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    env_file: .env.public
+    depends_on:
+      - frontend
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  postgres_data:
+    name: public_postgres_github_8ce77d4
+  caddy_data:
+  caddy_config:
+  github_sqlite_data:
+    name: public_github_sqlite_8ce77d4

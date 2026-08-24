@@ -29,3 +29,8 @@ data/*.sqlite-journal
 data/backtest_week/
 # 回测与回放产物，每次跑都会重写，用脚本复现而不是入库
 data/*.json
+
+# Production-only deployment material. These files stay on the server and are
+# symlinked into each immutable release by deploy/remote/deploy.sh.
+deploy/public/.env.public
+deploy/public/Caddyfile
