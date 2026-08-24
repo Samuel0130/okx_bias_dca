@@ -21,7 +21,6 @@ from app.execution.guards import (
 from app.execution.order_state import DO_NOT_REPLACE, decide_place, map_okx_state
 from app.market.service import utcnow
 from app.models.tables import ControlState, InstrumentGuard, Order, StrategyCycle, WaveLevel
-from app.ranking.engine import is_excluded_inst
 from app.strategy.liquidation import keep_forced_close
 from app.strategy.state_machine import CycleStatus
 
@@ -54,6 +53,95 @@ class DemoExecutor:
         cycle.close_reason = "exchange_rejected"
         cycle.closed_at = utcnow()
         await _event(session, "cycle_abandoned", cycle.inst_id, cycle.id, "交易所拒单，关闭空周期并暂停该交易对", {})
+
+    async def cancel_entry_orders(self, session: AsyncSession, cycle: StrategyCycle) -> bool:
+        """撤销该周期未成交的开仓/加仓挂单。
+
+        返回 True 表示交易所上已无该周期敞口，可以安全关掉本地周期。
+        若撤单时发现已经成交/部分成交，返回 False，禁止本地假装没仓。
+        """
+        working = (
+            await session.scalars(
+                select(Order).where(
+                    Order.cycle_id == cycle.id,
+                    Order.action.in_(["OPEN", "DCA", "TP"]),
+                    Order.status.in_(
+                        [
+                            "CREATED",
+                            "SUBMITTING",
+                            "SUBMITTED",
+                            "PARTIALLY_FILLED",
+                            "UNKNOWN",
+                            "LIVE",
+                            "CANCEL_PENDING",
+                        ]
+                    ),
+                )
+            )
+        ).all()
+        if not working:
+            return True
+        safe = True
+        for order in working:
+            if D(str(order.filled_sz or "0")) > ZERO:
+                safe = False
+            order.status = "CANCEL_PENDING"
+            cancel_ok = False
+            try:
+                if order.exchange_order_id or order.client_order_id:
+                    await self.client.cancel_order(
+                        cycle.inst_id,
+                        ord_id=order.exchange_order_id,
+                        cl_ord_id=order.client_order_id,
+                    )
+                    cancel_ok = True
+                else:
+                    # 本地草稿从未送到交易所
+                    order.status = "CANCELED"
+                    continue
+            except OkxApiError as exc:
+                await _event(
+                    session,
+                    "entry_cancel_failed",
+                    cycle.inst_id,
+                    cycle.id,
+                    str(exc),
+                    {"clOrdId": order.client_order_id, "ordId": order.exchange_order_id},
+                )
+            remote = None
+            try:
+                remote = await self.client.get_order(
+                    cycle.inst_id,
+                    ord_id=order.exchange_order_id,
+                    cl_ord_id=order.client_order_id,
+                )
+            except OkxApiError:
+                remote = None
+            if remote:
+                _apply_remote(order, remote)
+            elif cancel_ok:
+                # 撤单受理后查不到单，按已撤销处理
+                order.status = "CANCELED"
+            else:
+                # 撤单失败且查不到状态：不能假装没单
+                safe = False
+            if order.status in {"FILLED", "PARTIALLY_FILLED"} or D(str(order.filled_sz or "0")) > ZERO:
+                safe = False
+            await _event(
+                session,
+                "entry_order_canceled",
+                cycle.inst_id,
+                cycle.id,
+                "本地放弃观察，同步撤销交易所挂单",
+                {
+                    "clOrdId": order.client_order_id,
+                    "ordId": order.exchange_order_id,
+                    "status": order.status,
+                    "safe": safe,
+                },
+            )
+        return safe
+
 
     async def ensure_ready(self, session: AsyncSession) -> tuple[bool, str]:
         control = await session.get(ControlState, "global")
@@ -299,6 +387,21 @@ class DemoExecutor:
         if not ok:
             await _event(session, "order_blocked", cycle.inst_id, cycle.id, why, {"action": "CLOSE"})
             return None
+        # 平仓前先撤掉未成交的开仓/加仓挂单，否则 DCA 继续成交会留下无主仓位。
+        await self.cancel_entry_orders(session, cycle)
+        live_qty = D(str(cycle.position_contracts or "0"))
+        if live_qty > ZERO:
+            contracts = live_qty
+        if contracts <= ZERO:
+            await _event(
+                session,
+                "order_blocked",
+                cycle.inst_id,
+                cycle.id,
+                "本地仓位为 0，跳过平仓，等待成交同步",
+                {"action": "CLOSE", "close_reason": close_reason},
+            )
+            return None
         order = existing or Order(
             cycle_id=cycle.id,
             inst_id=cycle.inst_id,
@@ -312,6 +415,8 @@ class DemoExecutor:
         )
         if existing is None:
             session.add(order)
+        else:
+            order.target_sz = contracts
         cycle.close_reason = keep_forced_close(cycle.close_reason, close_reason)
         body = {
             "instId": cycle.inst_id,
@@ -344,12 +449,7 @@ class DemoExecutor:
                 str(exc),
                 {"action": "CLOSE", "clOrdId": cl_ord_id, "close_reason": close_reason},
             )
-            qty = D(str(cycle.position_contracts or 0))
-            if is_excluded_inst(cycle.inst_id) or qty <= ZERO:
-                cycle.status = CycleStatus.CLOSED.value
-                cycle.close_reason = keep_forced_close(cycle.close_reason, close_reason)
-                cycle.closed_at = utcnow()
-                cycle.position_contracts = ZERO
+            # 平仓失败绝不能本地空关：交易所可能仍有仓。
             return order
         row = data[0] if data else {}
         if str(row.get("sCode", "0")) not in {"0", ""}:

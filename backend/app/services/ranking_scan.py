@@ -169,7 +169,11 @@ class RankingScanService:
         return snapshot
 
     async def close_unsubmitted_cycles(self, session: AsyncSession) -> int:
-        """切到模拟盘下单前，关闭没有交易所订单号的理论周期，避免挡住真实开仓。"""
+        """切到模拟盘下单前，关闭纯理论空周期。
+
+        有在途订单（含 UNKNOWN / 无 exchange_order_id）时先尝试撤单；
+        撤不干净或本地仍有仓位的，绝不能空关，否则交易所成交后变成无主仓。
+        """
         ledger = await self._ledger(session)
         rows = (
             await session.scalars(
@@ -181,27 +185,66 @@ class RankingScanService:
         ).all()
         closed = 0
         now = utcnow()
+        working_status = {
+            "CREATED",
+            "SUBMITTING",
+            "SUBMITTED",
+            "PARTIALLY_FILLED",
+            "UNKNOWN",
+            "LIVE",
+            "CANCEL_PENDING",
+        }
         for cycle in rows:
+            if D(str(cycle.position_contracts or "0")) > ZERO:
+                continue
+            working = (
+                await session.scalars(
+                    select(Order).where(
+                        Order.cycle_id == cycle.id,
+                        Order.action.in_(["OPEN", "DCA", "CLOSE", "TP"]),
+                        Order.status.in_(list(working_status)),
+                    )
+                )
+            ).all()
+            if working:
+                if self.executor is None:
+                    continue
+                safe = await self.executor.cancel_entry_orders(session, cycle)
+                if not safe:
+                    continue
+                still = (
+                    await session.scalars(
+                        select(Order).where(
+                            Order.cycle_id == cycle.id,
+                            Order.action.in_(["OPEN", "DCA", "CLOSE", "TP"]),
+                            Order.status.in_(list(working_status)),
+                        )
+                    )
+                ).all()
+                if still:
+                    continue
             real = await session.scalar(
                 select(Order).where(
                     Order.cycle_id == cycle.id,
                     Order.exchange_order_id.is_not(None),
+                    Order.status.in_(["FILLED", "PARTIALLY_FILLED", "SUBMITTED", "UNKNOWN"]),
                 )
             )
-            if real is None:
-                cycle.status = CycleStatus.CLOSED.value
-                cycle.close_reason = "switch_to_demo_order"
-                cycle.closed_at = now
-                cycle.position_contracts = ZERO
-                closed += 1
-                await self._event(
-                    session,
-                    "cycle_closed_unsubmitted",
-                    inst_id=cycle.inst_id,
-                    cycle_id=cycle.id,
-                    reason="理论周期无交易所订单，关闭后允许模拟盘重新开仓",
-                    payload={"phase": self.config.execution_phase},
-                )
+            if real is not None:
+                continue
+            cycle.status = CycleStatus.CLOSED.value
+            cycle.close_reason = "switch_to_demo_order"
+            cycle.closed_at = now
+            cycle.position_contracts = ZERO
+            closed += 1
+            await self._event(
+                session,
+                "cycle_closed_unsubmitted",
+                inst_id=cycle.inst_id,
+                cycle_id=cycle.id,
+                reason="理论周期无交易所敞口，关闭后允许模拟盘重新开仓",
+                payload={"phase": self.config.execution_phase},
+            )
         return closed
 
     async def process_latest_ranking(self, session: AsyncSession) -> int:
@@ -708,6 +751,18 @@ class RankingScanService:
                 CycleStatus.IDLE.value,
                 CycleStatus.ENTRY_PENDING.value,
             } and D(str(cycle.position_contracts)) == ZERO:
+                if self.executor is not None:
+                    safe = await self.executor.cancel_entry_orders(session, cycle)
+                    if not safe:
+                        await self._event(
+                            session,
+                            "entry_cancel_already_filled",
+                            inst_id=cycle.inst_id,
+                            cycle_id=cycle.id,
+                            reason="撤销挂单时发现已成交，保留周期，禁止本地空关",
+                            payload={"reason_code": intent.payload.get("reason_code")},
+                        )
+                        return created
                 cycle.status = CycleStatus.CLOSED.value
                 cycle.close_reason = (
                     intent.payload.get("reason_code") or "dropped_from_ranking_no_position"

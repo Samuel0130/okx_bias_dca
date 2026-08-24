@@ -361,6 +361,9 @@ class StrategyEngine:
             return self._pullback_entry_intents(
                 cycle, market_price, mark_price, instrument, equity, now
             )
+        if cycle.status == CycleStatus.ENTRY_PENDING and not cycle.lots:
+            expired = self._pullback_timeout_intent(cycle, now)
+            return [expired] if expired is not None else []
 
         filled = set(cycle.filled_levels) | set(getattr(cycle, "blocked_levels", set()) or set())
         if cycle.status == CycleStatus.OPEN and cycle.lots:
@@ -539,6 +542,22 @@ class StrategyEngine:
             },
         )
 
+    def _pullback_timeout_intent(
+        self, cycle: CycleState, now: datetime | None = None
+    ) -> Intent | None:
+        timeout = int(self.config.pullback_timeout_minutes or 0)
+        if timeout <= 0 or cycle.watch_started_at is None:
+            return None
+        clock = now or datetime.now(timezone.utc)
+        if _aware_utc(clock) - _aware_utc(cycle.watch_started_at) < timedelta(minutes=timeout):
+            return None
+        return Intent(
+            IntentKind.DROP_WATCH,
+            cycle.inst_id,
+            f"入榜 {timeout} 分钟内没等到回踩，基准价已过期，放弃本次信号并撤销挂单",
+            {"cycle_id": cycle.cycle_id, "reason_code": "pullback_timeout"},
+        )
+
     def _pullback_entry_intents(
         self,
         cycle: CycleState,
@@ -552,18 +571,9 @@ class StrategyEngine:
             return []
         if not cycle.in_ranking:
             return []
-        timeout = int(self.config.pullback_timeout_minutes or 0)
-        if timeout > 0 and cycle.watch_started_at is not None:
-            clock = now or datetime.now(timezone.utc)
-            if _aware_utc(clock) - _aware_utc(cycle.watch_started_at) >= timedelta(minutes=timeout):
-                return [
-                    Intent(
-                        IntentKind.DROP_WATCH,
-                        cycle.inst_id,
-                        f"入榜 {timeout} 分钟内没等到回踩，基准价已过期，放弃本次信号",
-                        {"cycle_id": cycle.cycle_id, "reason_code": "pullback_timeout"},
-                    )
-                ]
+        expired = self._pullback_timeout_intent(cycle, now)
+        if expired is not None:
+            return [expired]
         spec = _spec_from_instrument(instrument)
         trigger = _pullback_trigger(
             cycle.anchor_price, D(self.config.pullback_pct), spec, self.config.price_rounding

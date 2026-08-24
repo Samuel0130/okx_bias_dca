@@ -284,21 +284,30 @@ async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
             if order.status == "FILLED":
                 level.status = "FILLED"
                 level.filled_at = fill.fill_time
-    if order.action in {"CLOSE", "TP"} and order.status == "FILLED":
-        cycle.position_contracts = ZERO
-        cycle.status = CycleStatus.CLOSED.value
-        if cycle.close_reason not in {
-            "stop_loss",
-            "trail_stop",
-            "dropped_from_ranking",
-            "time_stop",
-            FORCED_CLOSE,
-        }:
-            cycle.close_reason = "take_profit"
-        cycle.closed_at = fill.fill_time
+    if order.action in {"CLOSE", "TP"}:
+        prev = D(str(cycle.position_contracts or "0"))
+        take = min(prev, D(str(fill.size or "0")))
+        cycle.position_contracts = prev - take
         cycle.realized_pnl = D(str(cycle.realized_pnl)) + fill.realized_pnl
         cycle.total_fee = D(str(cycle.total_fee)) + fill.fee
         ledger = await session.get(StrategyLedger, cycle.ledger_id)
         if ledger is not None:
             ledger.realized_pnl = D(str(ledger.realized_pnl)) + fill.realized_pnl
             ledger.total_fee = D(str(ledger.total_fee)) + fill.fee
+        # 订单完全成交后，若本地仍剩仓位，说明平仓量不足（例如 DCA 期间加仓），保持 OPEN 继续盯。
+        if order.status == "FILLED" and D(str(cycle.position_contracts)) <= ZERO:
+            cycle.position_contracts = ZERO
+            cycle.status = CycleStatus.CLOSED.value
+            if cycle.close_reason not in {
+                "stop_loss",
+                "trail_stop",
+                "dropped_from_ranking",
+                "time_stop",
+                "max_hold",
+                FORCED_CLOSE,
+            }:
+                cycle.close_reason = "take_profit"
+            cycle.closed_at = fill.fill_time
+        elif D(str(cycle.position_contracts)) > ZERO:
+            cycle.status = CycleStatus.OPEN.value
+            cycle.closed_at = None

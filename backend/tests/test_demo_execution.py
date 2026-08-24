@@ -1,3 +1,8 @@
+from datetime import datetime, timezone
+
+import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from app.core.decimal_utils import D
 from app.exchange.errors import OkxApiError
 from app.exchange.leverage import leverage_body
@@ -133,6 +138,67 @@ def test_unknown_positions_are_halted_not_taken_over():
     assert [x["instId"] for x in unknown] == ["BBB-USDT-SWAP"]
 
 
+@pytest.mark.asyncio
+async def test_reconcile_flattens_unknown_position_and_cancels_unknown_order():
+    from app.models.tables import Base, InstrumentGuard
+    from app.reconciliation.service import ReconciliationService
+    from tests.conftest import demo_config
+
+    class FakeReconClient:
+        def __init__(self) -> None:
+            self.canceled: list[str] = []
+            self.closed: list[tuple[str, str, str]] = []
+
+        async def get_account_config(self):
+            return {"posMode": "long_short_mode"}
+
+        async def get_pending_orders(self, inst_type="SWAP"):
+            return [{"instId": "CRO-USDT-SWAP", "ordId": "u1", "clOrdId": "ghost", "state": "live"}]
+
+        async def get_positions(self, inst_type="SWAP"):
+            return [
+                {
+                    "instId": "CRO-USDT-SWAP",
+                    "pos": "10",
+                    "posSide": "long",
+                    "mgnMode": "isolated",
+                    "avgPx": "0.06",
+                    "markPx": "0.06",
+                }
+            ]
+
+        async def get_fills(self, inst_type="SWAP"):
+            return []
+
+        async def get_bills(self, **kwargs):
+            return []
+
+        async def cancel_order(self, inst_id, *, ord_id=None, cl_ord_id=None):
+            self.canceled.append(ord_id or cl_ord_id)
+            return [{}]
+
+        async def close_position(self, inst_id, mgn_mode, pos_side=None):
+            self.closed.append((inst_id, mgn_mode, pos_side or ""))
+            return [{}]
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        client = FakeReconClient()
+        config = demo_config().model_copy(update={"execution_phase": "demo_order"})
+        run = await ReconciliationService(client, config).run(session)
+        assert "u1" in client.canceled
+        assert client.closed == [("CRO-USDT-SWAP", "isolated", "long")]
+        assert run.payload_json["flattenedPositions"] == ["CRO-USDT-SWAP"]
+        assert run.payload_json["unknownPositions"] == []
+        assert run.status == "OK"
+        guard = await session.get(InstrumentGuard, "CRO-USDT-SWAP")
+        assert guard is None or guard.halted is False
+    await engine.dispose()
+
+
 def test_insufficient_balance_is_not_retryable():
     err = OkxApiError(code="51008", msg="Insufficient margin")
     assert err.retryable is False
@@ -141,3 +207,220 @@ def test_insufficient_balance_is_not_retryable():
 def test_exp_time_is_in_the_future():
     value = int(request_exp_time_ms(5000, now_ms=1_000_000))
     assert value == 1_005_000
+
+
+class _FakeCancelClient:
+    def __init__(self, remote_state: str = "canceled", filled_sz: str = "0") -> None:
+        self.canceled: list[tuple[str | None, str | None]] = []
+        self.remote_state = remote_state
+        self.filled_sz = filled_sz
+
+    async def cancel_order(self, inst_id, *, ord_id=None, cl_ord_id=None):
+        self.canceled.append((ord_id, cl_ord_id))
+        return [{}]
+
+    async def get_order(self, inst_id, *, ord_id=None, cl_ord_id=None):
+        return {
+            "ordId": ord_id or "1",
+            "state": self.remote_state,
+            "accFillSz": self.filled_sz,
+            "avgPx": "0.058",
+        }
+
+
+@pytest.mark.asyncio
+async def test_drop_watch_cancels_live_entry_order():
+    from sqlalchemy import select
+
+    from app.execution.demo_executor import DemoExecutor
+    from app.models.tables import Base, Order, StrategyCycle, StrategyLedger
+    from app.strategy.state_machine import CycleStatus
+    from tests.conftest import demo_config
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        ledger = StrategyLedger(
+            name="short",
+            initial_equity=D("1000"),
+            current_equity=D("1000"),
+            available_equity=D("1000"),
+            peak_equity=D("1000"),
+            started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        )
+        session.add(ledger)
+        await session.flush()
+        cycle = StrategyCycle(
+            short_id="TEST01",
+            ledger_id=ledger.id,
+            inst_id="CRO-USDT-SWAP",
+            status=CycleStatus.ENTRY_PENDING.value,
+            position_contracts=D("0"),
+            anchor_price=D("0.06"),
+            wave_gap_pct=D("2"),
+            max_levels=1,
+            calculation_mode="geometric",
+            sizing_mode="equity_margin_pct",
+            take_profit_mode="net_profit",
+            config_snapshot_json={},
+            started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        )
+        session.add(cycle)
+        await session.flush()
+        session.add(
+            Order(
+                cycle_id=cycle.id,
+                inst_id=cycle.inst_id,
+                client_order_id="cl-open-1",
+                exchange_order_id="ex-1",
+                side="buy",
+                action="OPEN",
+                status="SUBMITTED",
+                target_sz=D("331"),
+            )
+        )
+        await session.flush()
+        client = _FakeCancelClient("canceled")
+        executor = DemoExecutor(client, demo_config())
+        safe = await executor.cancel_entry_orders(session, cycle)
+        assert safe is True
+        assert client.canceled == [("ex-1", "cl-open-1")]
+        row = (await session.scalars(select(Order))).one()
+        assert row.status == "CANCELED"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cancel_entry_orders_refuses_to_drop_if_already_filled():
+    from sqlalchemy import select
+
+    from app.execution.demo_executor import DemoExecutor
+    from app.models.tables import Base, Order, StrategyCycle, StrategyLedger
+    from app.strategy.state_machine import CycleStatus
+    from tests.conftest import demo_config
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        ledger = StrategyLedger(
+            name="short",
+            initial_equity=D("1000"),
+            current_equity=D("1000"),
+            available_equity=D("1000"),
+            peak_equity=D("1000"),
+            started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        )
+        session.add(ledger)
+        await session.flush()
+        cycle = StrategyCycle(
+            short_id="TEST02",
+            ledger_id=ledger.id,
+            inst_id="CRO-USDT-SWAP",
+            status=CycleStatus.ENTRY_PENDING.value,
+            position_contracts=D("0"),
+            anchor_price=D("0.06"),
+            wave_gap_pct=D("2"),
+            max_levels=1,
+            calculation_mode="geometric",
+            sizing_mode="equity_margin_pct",
+            take_profit_mode="net_profit",
+            config_snapshot_json={},
+            started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        )
+        session.add(cycle)
+        await session.flush()
+        session.add(
+            Order(
+                cycle_id=cycle.id,
+                inst_id=cycle.inst_id,
+                client_order_id="cl-open-2",
+                exchange_order_id="ex-2",
+                side="buy",
+                action="OPEN",
+                status="SUBMITTED",
+                target_sz=D("331"),
+            )
+        )
+        await session.flush()
+        client = _FakeCancelClient("filled", filled_sz="331")
+        executor = DemoExecutor(client, demo_config())
+        safe = await executor.cancel_entry_orders(session, cycle)
+        assert safe is False
+        row = (await session.scalars(select(Order))).one()
+        assert row.status == "FILLED"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cancel_entry_orders_refuses_when_status_unknown():
+    """撤单失败且查不到状态时，不能乐观标 CANCELED。"""
+    from sqlalchemy import select
+
+    from app.execution.demo_executor import DemoExecutor
+    from app.exchange.errors import OkxApiError
+    from app.models.tables import Base, Order, StrategyCycle, StrategyLedger
+    from app.strategy.state_machine import CycleStatus
+    from tests.conftest import demo_config
+
+    class BoomClient:
+        async def cancel_order(self, *args, **kwargs):
+            raise OkxApiError(code="50011", msg="rate limit")
+
+        async def get_order(self, *args, **kwargs):
+            raise OkxApiError(code="50011", msg="rate limit")
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        ledger = StrategyLedger(
+            name="short",
+            initial_equity=D("1000"),
+            current_equity=D("1000"),
+            available_equity=D("1000"),
+            peak_equity=D("1000"),
+            started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        )
+        session.add(ledger)
+        await session.flush()
+        cycle = StrategyCycle(
+            short_id="TEST03",
+            ledger_id=ledger.id,
+            inst_id="CRO-USDT-SWAP",
+            status=CycleStatus.ENTRY_PENDING.value,
+            position_contracts=D("0"),
+            anchor_price=D("0.06"),
+            wave_gap_pct=D("2"),
+            max_levels=1,
+            calculation_mode="geometric",
+            sizing_mode="equity_margin_pct",
+            take_profit_mode="net_profit",
+            config_snapshot_json={},
+            started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        )
+        session.add(cycle)
+        await session.flush()
+        session.add(
+            Order(
+                cycle_id=cycle.id,
+                inst_id=cycle.inst_id,
+                client_order_id="cl-open-3",
+                exchange_order_id="ex-3",
+                side="buy",
+                action="OPEN",
+                status="SUBMITTED",
+                target_sz=D("331"),
+            )
+        )
+        await session.flush()
+        executor = DemoExecutor(BoomClient(), demo_config())
+        safe = await executor.cancel_entry_orders(session, cycle)
+        assert safe is False
+        row = (await session.scalars(select(Order))).one()
+        assert row.status == "CANCEL_PENDING"
+    await engine.dispose()

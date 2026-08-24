@@ -703,3 +703,29 @@ def test_pullback_watch_expires_after_timeout():
     assert len(drops) == 1
     assert drops[0].payload["reason_code"] == "pullback_timeout"
     assert not any(i.kind == IntentKind.FILL_LEVEL for i in expired)
+
+
+def test_pending_limit_also_expires_after_pullback_timeout():
+    """挂出去之后超时同样放弃，后续由执行层去交易所撤单。"""
+    engine = StrategyEngine(
+        engine_config("pullback", pullback_pct="1.50", pullback_timeout_minutes=60)
+    )
+    started = datetime(2026, 8, 22, 0, 0, tzinfo=timezone.utc)
+    cycle = _wave_cycle(
+        status=CycleStatus.ENTRY_PENDING,
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels=set(),
+        lots=[],
+        watch_started_at=started,
+    )
+    inst = _inst("AAA-USDT-SWAP")
+    early = engine.on_price(
+        cycle, D("99"), D("99"), inst, Decimal("1000"), now=started + timedelta(minutes=59)
+    )
+    assert early == []
+    expired = engine.on_price(
+        cycle, D("99"), D("99"), inst, Decimal("1000"), now=started + timedelta(minutes=60)
+    )
+    drops = [i for i in expired if i.kind == IntentKind.DROP_WATCH]
+    assert len(drops) == 1
+    assert drops[0].payload["reason_code"] == "pullback_timeout"

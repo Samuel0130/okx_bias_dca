@@ -149,6 +149,22 @@ class OkxDemoClient(ExchangeClient):
             body["clOrdId"] = cl_ord_id
         return await self._request("POST", "/api/v5/trade/cancel-order", json_body=body, private=True)
 
+    async def close_position(
+        self,
+        inst_id: str,
+        mgn_mode: str,
+        pos_side: str | None = None,
+    ) -> list[dict[str, Any]]:
+        body: dict[str, Any] = {"instId": inst_id, "mgnMode": mgn_mode}
+        if pos_side:
+            body["posSide"] = pos_side
+        return await self._request(
+            "POST",
+            "/api/v5/trade/close-position",
+            json_body=body,
+            private=True,
+        )
+
     async def get_order(
         self,
         inst_id: str,

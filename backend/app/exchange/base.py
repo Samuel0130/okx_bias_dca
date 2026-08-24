@@ -61,7 +61,13 @@ class ExchangeClient(ABC):
     ) -> dict[str, Any] | None:
         raise NotImplementedError
 
-    async def get_pending_orders(self, inst_type: str = "SWAP") -> list[dict[str, Any]]:
+    async def close_position(
+        self,
+        inst_id: str,
+        mgn_mode: str,
+        pos_side: str | None = None,
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError
         raise NotImplementedError
 
     async def get_positions(self, inst_type: str = "SWAP") -> list[dict[str, Any]]:
