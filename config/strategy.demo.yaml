@@ -189,10 +189,10 @@ cycle:
 execution:
   phase: signal_only
   order_type: market
-  # 回踩价和各档波差价都是预设价位，用限价挂单可以吃 maker 费率。
-  # 往返手续费从 0.10% 降到 0.07%，一周手续费降约 30%，样本外窗口三套账本全部改善。
-  # 回测对应的成交假设更严格：必须跌破挂单价才算成交，仅触及不算。
-  entry_order_type: limit
+  # 实盘用限价时，标记价先碰到回踩线会提前挂单，挂单价常低于当时可成交价，
+  # 订单长期 live 不成交。改回市价：触发后立刻吃进，避免「进不去」。
+  # 代价是开仓吃 taker 费；五周回测市价仍全为正，合计约比限价少 5～7 个百分点。
+  entry_order_type: market
   maker_fee_pct: "0.02"
   max_slippage_pct: "0.50"
   max_quote_age_ms: 20000
