@@ -66,6 +66,9 @@ type Dashboard = {
     pnlAmount: string;
     pnlPct: string;
     openPositions: number;
+    winRate?: string | null;
+    winCount?: number;
+    closedCount?: number;
   }>;
 };
 
@@ -421,6 +424,11 @@ export default function Page() {
                     {Number(card.pnlAmount) >= 0 ? "+" : ""}
                     {fmt(card.pnlAmount)} {fmtPct(card.pnlPct)}
                   </div>
+                  <div className="mt-0.5 text-[11px] text-muted">
+                    {card.closedCount
+                      ? `胜率 ${fmt(Number(card.winRate) * 100, 1)}% · ${card.winCount}/${card.closedCount}`
+                      : "胜率 --"}
+                  </div>
                 </div>
               </button>
             );
@@ -447,7 +455,11 @@ export default function Page() {
                   ? `${fmt(Number(ledger.winRate) * 100, 1)}%`
                   : "--"
               }
-              hint={ledger.closedCount ? `${ledger.winCount}/${ledger.closedCount}` : "暂无平仓"}
+              hint={
+                ledger.closedCount
+                  ? `成功开仓 ${ledger.winCount}/${ledger.closedCount}`
+                  : "暂无成功开仓"
+              }
             />
             <Kpi
               label="保证金"
@@ -590,7 +602,11 @@ export default function Page() {
                 [
                   ["open", `持仓 ${openCycles.length}`],
                   ["closed", `历史 ${closedCycles.length}`],
-                  ["filled", `成功成交 ${successfulClosed.length}`],
+                  ["filled", `成功成交 ${successfulClosed.length}${
+                    ledger?.closedCount
+                      ? ` · 胜率 ${fmt(Number(ledger.winRate) * 100, 1)}%`
+                      : ""
+                  }`],
                   ["fills", `成交明细 ${fills.length}`],
                 ] as const
               ).map(([id, label]) => (

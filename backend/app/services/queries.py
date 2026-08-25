@@ -26,6 +26,30 @@ from app.strategy.contract_size import InstrumentSpec, notional_of
 from app.strategy.liquidation import load_banned_inst_ids
 from app.strategy.state_machine import CycleStatus
 
+# 没真正开过仓就关掉的周期，不算进胜率分母。
+_ABANDONED_CLOSE_REASONS = {
+    "pullback_timeout",
+    "dropped_from_ranking_no_position",
+    "switch_to_demo_order",
+    "exchange_rejected",
+}
+
+
+def is_successful_closed_trade(cycle: StrategyCycle) -> bool:
+    if (cycle.close_reason or "") in _ABANDONED_CLOSE_REASONS:
+        return False
+    if cycle.average_price is not None:
+        return True
+    if D(str(cycle.total_fee or "0")) != ZERO:
+        return True
+    if D(str(cycle.realized_pnl or "0")) != ZERO:
+        return True
+    return False
+
+
+def _cycle_net_pnl(cycle: StrategyCycle) -> Decimal:
+    return D(str(cycle.realized_pnl or "0")) - D(str(cycle.total_fee or "0"))
+
 
 async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> dict:
     ledger = await session.scalar(
@@ -121,17 +145,13 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
                 )
             )
         ).all()
-    profitable = [c for c in closed if D(str(c.realized_pnl)) - D(str(c.total_fee)) > ZERO]
-    gross_profit = sum(
-        (max(D(str(c.realized_pnl)) - D(str(c.total_fee)), ZERO) for c in closed),
-        ZERO,
-    )
-    gross_loss = sum(
-        (abs(min(D(str(c.realized_pnl)) - D(str(c.total_fee)), ZERO)) for c in closed),
-        ZERO,
-    )
+    # 胜率只看真正开过仓的成功成交，排除回踩超时/掉榜空关等观察单。
+    traded = [c for c in closed if is_successful_closed_trade(c)]
+    profitable = [c for c in traded if _cycle_net_pnl(c) > ZERO]
+    gross_profit = sum((max(_cycle_net_pnl(c), ZERO) for c in traded), ZERO)
+    gross_loss = sum((abs(min(_cycle_net_pnl(c), ZERO)) for c in traded), ZERO)
     pf = profit_factor(gross_profit, gross_loss)
-    wr = win_rate(len(profitable), len(closed))
+    wr = win_rate(len(profitable), len(traded))
 
     initial = D(str(ledger.initial_equity)) if ledger else D(config.ledger_initial_equity_usdt)
     current = D(str(ledger.current_equity)) if ledger else initial
@@ -190,7 +210,8 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
             "liquidationFee": str(ledger.total_liquidation_fee or 0),
             "winRate": None if wr is None else str(wr),
             "winCount": len(profitable),
-            "closedCount": len(closed),
+            "closedCount": len(traded),
+            "abandonedCount": len(closed) - len(traded),
             "profitFactor": None if pf is None and gross_loss == ZERO and gross_profit > ZERO else (None if pf is None else str(pf)),
             "profitFactorInfinite": pf is None and gross_profit > ZERO and gross_loss == ZERO,
             "maxDrawdown": str(ledger.max_drawdown),
@@ -225,6 +246,38 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
         initial = D(config.ledger_initial_equity_usdt)
         current = D(str(led.current_equity)) if led else initial
         pnl = current - initial
+        win_count = 0
+        traded_count = 0
+        open_positions = 0
+        if led is not None:
+            closed_rows = (
+                await session.scalars(
+                    select(StrategyCycle).where(
+                        StrategyCycle.status == CycleStatus.CLOSED.value,
+                        StrategyCycle.ledger_id == led.id,
+                    )
+                )
+            ).all()
+            traded_rows = [c for c in closed_rows if is_successful_closed_trade(c)]
+            traded_count = len(traded_rows)
+            win_count = sum(1 for c in traded_rows if _cycle_net_pnl(c) > ZERO)
+            open_positions = len(
+                (
+                    await session.scalars(
+                        select(StrategyCycle).where(
+                            StrategyCycle.status.in_(
+                                [
+                                    CycleStatus.OPEN.value,
+                                    CycleStatus.WATCHING.value,
+                                    CycleStatus.ENTRY_PENDING.value,
+                                ]
+                            ),
+                            StrategyCycle.ledger_id == led.id,
+                        )
+                    )
+                ).all()
+            )
+        wr = win_rate(win_count, traded_count)
         cards.append(
             {
                 "id": profile_id,
@@ -234,24 +287,10 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
                 "currentEquity": str(current),
                 "pnlAmount": str(pnl),
                 "pnlPct": str((pnl / initial) * D("100") if initial else ZERO),
-                "openPositions": 0
-                if led is None
-                else len(
-                    (
-                        await session.scalars(
-                            select(StrategyCycle).where(
-                                StrategyCycle.status.in_(
-                                    [
-                                        CycleStatus.OPEN.value,
-                                        CycleStatus.WATCHING.value,
-                                        CycleStatus.ENTRY_PENDING.value,
-                                    ]
-                                ),
-                                StrategyCycle.ledger_id == led.id,
-                            )
-                        )
-                    ).all()
-                ),
+                "winRate": None if wr is None else str(wr),
+                "winCount": win_count,
+                "closedCount": traded_count,
+                "openPositions": open_positions,
             }
         )
     return cards
