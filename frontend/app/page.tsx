@@ -233,9 +233,9 @@ const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
 };
 
 const FALLBACK_PROFILES = [
-  { id: "short", label: "短线", title: "OKX · 短线", subtitle: PROFILE_META.short.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0 },
-  { id: "wave", label: "波差", title: "OKX · 波差", subtitle: PROFILE_META.wave.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0 },
-  { id: "pullback", label: "回踩", title: "OKX · 回踩", subtitle: PROFILE_META.pullback.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0 },
+  { id: "short", label: "短线", title: "OKX · 短线", subtitle: PROFILE_META.short.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
+  { id: "wave", label: "波差", title: "OKX · 波差", subtitle: PROFILE_META.wave.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
+  { id: "pullback", label: "回踩", title: "OKX · 回踩", subtitle: PROFILE_META.pullback.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
 ];
 
 export default function Page() {
