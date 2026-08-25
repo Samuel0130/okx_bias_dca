@@ -11,6 +11,7 @@ from app.core.decimal_utils import D, ONE, ZERO, pct_to_ratio
 from app.ranking.engine import RankingCandidate, is_excluded_inst
 from app.strategy.contract_size import InstrumentSpec, contracts_from_notional
 from app.core.decimal_utils import quantize_to_step
+from app.strategy.direction import is_short
 from app.strategy.level_calculator import (
     WaveLevelQuote,
     build_wave_levels,
@@ -80,11 +81,21 @@ def _aware_utc(value: datetime) -> datetime:
 
 
 def _pullback_trigger(
-    anchor: Decimal, pullback_pct: Decimal, spec: InstrumentSpec, rounding: str
+    anchor: Decimal,
+    pullback_pct: Decimal,
+    spec: InstrumentSpec,
+    rounding: str,
+    *,
+    short: bool = False,
 ) -> Decimal:
-    """回踩触发价必须落在 tickSz 上，否则拿它去挂限价单会被交易所拒单。"""
-    raw = anchor * (ONE - pct_to_ratio(pullback_pct))
-    return quantize_to_step(raw, spec.tick_sz, rounding)
+    """做多等回踩 / 做空等反弹。触发价必须落在 tickSz 上。"""
+    if short:
+        raw = anchor * (ONE + pct_to_ratio(pullback_pct))
+        mode = "ceil" if rounding == "floor" else rounding
+    else:
+        raw = anchor * (ONE - pct_to_ratio(pullback_pct))
+        mode = rounding
+    return quantize_to_step(raw, spec.tick_sz, mode)
 
 
 def _spec_from_instrument(inst: dict) -> InstrumentSpec:
@@ -106,6 +117,9 @@ class StrategyEngine:
 
     def __init__(self, config: StrategyConfig) -> None:
         self.config = config
+
+    def _short(self) -> bool:
+        return is_short(self.config.direction)
 
     def on_ranking(
         self,
@@ -303,17 +317,30 @@ class StrategyEngine:
                 size.notional, item.last, spec, D(self.config.leverage)
             )
             pullback_px = _pullback_trigger(
-                item.last, D(self.config.pullback_pct), spec, self.config.price_rounding
+                item.last,
+                D(self.config.pullback_pct),
+                spec,
+                self.config.price_rounding,
+                short=self._short(),
             )
-            reason = (
-                "进入第4-10名后先观察，回踩再开仓"
-                if defer_entry and self.config.ranking_skip
-                else (
-                    "进入前三后先观察，回踩再开仓"
-                    if defer_entry
+            if defer_entry and self._short():
+                reason = (
+                    "进入第4-10名后先观察，反弹再开空"
+                    if self.config.ranking_skip
+                    else "进入前三后先观察，反弹再开空"
+                )
+            elif defer_entry:
+                reason = (
+                    "进入第4-10名后先观察，回踩再开仓"
+                    if self.config.ranking_skip
+                    else "进入前三后先观察，回踩再开仓"
+                )
+            else:
+                reason = (
+                    "币种首次进入涨幅榜，按 immediate_on_rank 开空"
+                    if self._short()
                     else "币种首次进入涨幅榜且无活动周期，按待验证规则 immediate_on_rank 开仓"
                 )
-            )
             intents.append(
                 Intent(
                     IntentKind.CREATE_CYCLE,
@@ -372,12 +399,16 @@ class StrategyEngine:
                 return [expired]
         if cycle.status == CycleStatus.OPEN and cycle.lots and not cycle.trail_armed:
             stop_px = self._effective_stop_price(cycle)
-            if stop_px is not None and min(market_price, mark_price) <= stop_px:
+            if stop_px is not None and self._stop_loss_hit(cycle, market_price, mark_price):
                 intents.append(
                     Intent(
                         IntentKind.CLOSE_CYCLE,
                         cycle.inst_id,
-                        "触及止损（满档后再跌，或均价回撤碰到 10x 强平前）",
+                        (
+                            "触及止损（空头均价上方回撤）"
+                            if self._short()
+                            else "触及止损（满档后再跌，或均价回撤碰到 10x 强平前）"
+                        ),
                         {
                             "cycle_id": cycle.cycle_id,
                             "market_price": str(market_price),
@@ -408,7 +439,7 @@ class StrategyEngine:
                     return intents
                 if cycle.trail_armed or any(i.kind == IntentKind.UPDATE_TRAIL for i in trail):
                     return intents
-            elif market_price >= cycle.take_profit_price:
+            elif self._take_profit_hit(cycle, market_price):
                 intents.append(
                     Intent(
                         IntentKind.CLOSE_CYCLE,
@@ -426,6 +457,9 @@ class StrategyEngine:
                 return intents
 
         if cycle.status != CycleStatus.OPEN:
+            return intents
+        # 空头账本当前只做单档剥头皮，不加仓。
+        if self._short():
             return intents
         allow_dca = True
         if not cycle.in_ranking and not self.config.ranking_exit_allow_new_dca:
@@ -501,12 +535,24 @@ class StrategyEngine:
         if _aware_utc(clock) - _aware_utc(cycle.opened_at) < timedelta(minutes=minutes):
             return None
         avg = weighted_average_price(cycle.lots)
-        if avg <= ZERO or min(market_price, mark_price) >= avg:
+        if avg <= ZERO:
+            return None
+        # 做多：仍在均价下方；做空：仍在均价上方（都在亏）
+        underwater = (
+            max(market_price, mark_price) > avg
+            if self._short()
+            else min(market_price, mark_price) < avg
+        )
+        if not underwater:
             return None
         return Intent(
             IntentKind.CLOSE_CYCLE,
             cycle.inst_id,
-            f"开仓已满 {minutes} 分钟仍在均价下方，时间止损",
+            (
+                f"开仓已满 {minutes} 分钟仍在均价上方，时间止损"
+                if self._short()
+                else f"开仓已满 {minutes} 分钟仍在均价下方，时间止损"
+            ),
             {
                 "cycle_id": cycle.cycle_id,
                 "market_price": str(market_price),
@@ -554,7 +600,11 @@ class StrategyEngine:
         return Intent(
             IntentKind.DROP_WATCH,
             cycle.inst_id,
-            f"入榜 {timeout} 分钟内没等到回踩，基准价已过期，放弃本次信号并撤销挂单",
+            (
+                f"入榜 {timeout} 分钟内没等到反弹，基准价已过期，放弃本次信号并撤销挂单"
+                if self._short()
+                else f"入榜 {timeout} 分钟内没等到回踩，基准价已过期，放弃本次信号并撤销挂单"
+            ),
             {"cycle_id": cycle.cycle_id, "reason_code": "pullback_timeout"},
         )
 
@@ -576,10 +626,20 @@ class StrategyEngine:
             return [expired]
         spec = _spec_from_instrument(instrument)
         trigger = _pullback_trigger(
-            cycle.anchor_price, D(self.config.pullback_pct), spec, self.config.price_rounding
+            cycle.anchor_price,
+            D(self.config.pullback_pct),
+            spec,
+            self.config.price_rounding,
+            short=self._short(),
         )
-        if min(market_price, mark_price) > trigger:
-            return []
+        if self._short():
+            if max(market_price, mark_price) < trigger:
+                return []
+            open_reason = "入榜后反弹到位，开空第一档"
+        else:
+            if min(market_price, mark_price) > trigger:
+                return []
+            open_reason = "入榜后回踩到位，开第一档"
         size = quote_position_size(
             mode=self.config.sizing_mode,
             equity=equity,
@@ -595,7 +655,7 @@ class StrategyEngine:
             Intent(
                 IntentKind.FILL_LEVEL,
                 cycle.inst_id,
-                "入榜后回踩到位，开第一档",
+                open_reason,
                 {
                     "cycle_id": cycle.cycle_id,
                     "level": 1,
@@ -620,19 +680,20 @@ class StrategyEngine:
         stops: list[Decimal] = []
         last_px = _last_filled_level_price(cycle)
         last_level_pct = D(self.config.stop_loss_after_last_level_pct or "0")
+        short = self._short()
         if (
             last_px is not None
             and last_level_pct > ZERO
             and max(cycle.filled_levels) >= self.config.max_levels
         ):
-            stops.append(stop_price_from_last_fill(last_px, last_level_pct))
+            stops.append(stop_price_from_last_fill(last_px, last_level_pct, short=short))
         avg_pct = D(self.config.stop_loss_max_avg_drawdown_pct or "0")
         if avg_pct > ZERO and cycle.lots:
             avg = weighted_average_price(cycle.lots)
-            stops.append(stop_price_from_average(avg, avg_pct))
+            stops.append(stop_price_from_average(avg, avg_pct, short=short))
         if not stops:
             return None
-        return max(stops)
+        return min(stops) if short else max(stops)
 
     def _stop_loss_hit(
         self,
@@ -643,7 +704,17 @@ class StrategyEngine:
         stop_px = self._effective_stop_price(cycle)
         if stop_px is None:
             return False
+        if self._short():
+            return max(market_price, mark_price) >= stop_px
         return min(market_price, mark_price) <= stop_px
+
+    def _take_profit_hit(self, cycle: CycleState, market_price: Decimal) -> bool:
+        tp = cycle.take_profit_price
+        if tp is None:
+            return False
+        if self._short():
+            return market_price <= tp
+        return market_price >= tp
 
     def _trail_intents(
         self,
@@ -658,6 +729,59 @@ class StrategyEngine:
         low_now = market_price if market_price <= mark_price else mark_price
         filled_n = max(cycle.filled_levels) if cycle.filled_levels else 0
         can_arm = filled_n >= self.config.take_profit_trail_min_levels
+        short = self._short()
+        if short:
+            armed = cycle.trail_armed or (can_arm and low_now <= tp)
+            if not armed:
+                return []
+            just_armed = not cycle.trail_armed
+            low = cycle.trail_high if cycle.trail_armed and cycle.trail_high is not None else low_now
+            if low_now < low:
+                low = low_now
+            stop = trailing_stop_price(
+                low, D(self.config.take_profit_trail_pct), tp, short=True
+            )
+            intents: list[Intent] = []
+            changed = (
+                just_armed
+                or cycle.trail_high is None
+                or cycle.trail_stop_price is None
+                or low != cycle.trail_high
+                or stop != cycle.trail_stop_price
+            )
+            if changed:
+                intents.append(
+                    Intent(
+                        IntentKind.UPDATE_TRAIL,
+                        cycle.inst_id,
+                        "止盈触发，锁定并下移移动止损（空）",
+                        {
+                            "cycle_id": cycle.cycle_id,
+                            "trail_armed": True,
+                            "trail_high": str(low),
+                            "trail_stop_price": str(stop),
+                            "take_profit_price": str(tp),
+                        },
+                    )
+                )
+            if (not just_armed) and high_now >= stop:
+                intents.append(
+                    Intent(
+                        IntentKind.CLOSE_CYCLE,
+                        cycle.inst_id,
+                        "价格反弹到移动止损",
+                        {
+                            "cycle_id": cycle.cycle_id,
+                            "market_price": str(market_price),
+                            "mark_price": str(mark_price),
+                            "take_profit_price": str(tp),
+                            "trail_stop_price": str(stop),
+                            "close_reason": "trail_stop",
+                        },
+                    )
+                )
+            return intents
+
         armed = cycle.trail_armed or (can_arm and high_now >= tp)
         if not armed:
             return []
@@ -666,7 +790,7 @@ class StrategyEngine:
         if high_now > high:
             high = high_now
         stop = trailing_stop_price(high, D(self.config.take_profit_trail_pct), tp)
-        intents: list[Intent] = []
+        intents = []
         changed = (
             just_armed
             or cycle.trail_high is None
@@ -721,6 +845,7 @@ class StrategyEngine:
             taker_fee_pct=D(self.config.taker_fee_pct),
             level_prices=level_prices,
             current_filled_level=filled_level,
+            short=self._short(),
         )
         return Intent(
             IntentKind.UPDATE_TAKE_PROFIT,

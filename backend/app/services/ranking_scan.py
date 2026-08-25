@@ -40,6 +40,7 @@ from app.ranking.engine import (
     take_open_slots,
 )
 from app.strategy.contract_size import contracts_from_notional
+from app.strategy.direction import is_short, trade_side
 from app.strategy.engine import CycleState, Intent, IntentKind, StrategyEngine, _spec_from_instrument
 from app.strategy.level_calculator import WaveLevelQuote
 from app.strategy.liquidation import FORCED_CLOSE, keep_forced_close, load_banned_inst_ids, remember_forced_close
@@ -591,7 +592,7 @@ class RankingScanService:
                 short_id=payload["short_id"],
                 ledger_id=ledger.id,
                 inst_id=intent.inst_id,
-                direction="long",
+                direction=trade_side(self.config.direction),
                 status=(
                     CycleStatus.WATCHING.value
                     if payload.get("defer_entry")
@@ -801,12 +802,14 @@ class RankingScanService:
         level.triggered_at = utcnow()
         level.filled_at = utcnow()
         fill_id = f"{'TH' if theoretical else 'PAPER'}-{cycle.short_id}-L{level_number:02d}-{uuid4().hex[:8]}"
+        pos_side = trade_side(cycle.direction)
+        open_side = "sell" if pos_side == "short" else "buy"
         session.add(
             Fill(
                 fill_id=fill_id,
                 inst_id=cycle.inst_id,
-                side="buy",
-                position_side="long",
+                side=open_side,
+                position_side=pos_side,
                 price=price,
                 size=contracts,
                 fee=fee,
@@ -841,6 +844,7 @@ class RankingScanService:
                     select(WaveLevel).where(WaveLevel.cycle_id == cycle.id).order_by(WaveLevel.level_number)
                 )).all()],
                 current_filled_level=level_number,
+                short=is_short(cycle.direction),
             )
             cycle.take_profit_price = tp.price
         ledger.total_fee = D(str(ledger.total_fee)) + fee
@@ -865,13 +869,16 @@ class RankingScanService:
         open_n = total_open_notional(lots)
         close_n = open_n / avg * price
         close_fee = close_n * (D(self.config.taker_fee_pct) / D("100"))
-        gross = close_n - open_n
+        # 多：close - open；空：open - close
+        gross = open_n - close_n if is_short(cycle.direction) else close_n - open_n
+        pos_side = trade_side(cycle.direction)
+        close_side = "buy" if pos_side == "short" else "sell"
         session.add(
             Fill(
                 fill_id=f"TP-{cycle.short_id}-{uuid4().hex[:8]}",
                 inst_id=cycle.inst_id,
-                side="sell",
-                position_side="long",
+                side=close_side,
+                position_side=pos_side,
                 price=price,
                 size=D(str(cycle.position_contracts)),
                 fee=close_fee,
@@ -907,7 +914,10 @@ class RankingScanService:
             await session.scalars(
                 select(Fill)
                 .join(Order, Fill.order_id == Order.id)
-                .where(Order.cycle_id == cycle.id, Fill.side == "buy")
+                .where(
+                    Order.cycle_id == cycle.id,
+                    Fill.side == ("sell" if is_short(cycle.direction) else "buy"),
+                )
             )
         ).all()
         inst = await session.get(InstrumentMetadata, cycle.inst_id)
@@ -937,7 +947,8 @@ class RankingScanService:
             lots.append(PositionLot(price=px, contracts=sz, fee=ZERO, notional=n))
         fee_sum = ZERO
         for fill in fills:
-            if fill.fill_time >= cycle.started_at and fill.side == "buy":
+            open_side = "sell" if is_short(cycle.direction) else "buy"
+            if fill.fill_time >= cycle.started_at and fill.side == open_side:
                 if cycle.closed_at and fill.fill_time > cycle.closed_at:
                     continue
                 fee_sum += D(str(fill.fee))
@@ -992,7 +1003,10 @@ class RankingScanService:
                 pos_notional = avg * qty
                 mark_notional = mark * qty
             notional += mark_notional
-            unreal += mark_notional - pos_notional
+            if is_short(cycle.direction):
+                unreal += pos_notional - mark_notional
+            else:
+                unreal += mark_notional - pos_notional
             margin += pos_notional / D(self.config.leverage)
         ledger.unrealized_pnl = unreal
         ledger.position_notional = notional

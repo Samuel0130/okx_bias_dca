@@ -190,7 +190,9 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
     profile_label = str(
         overlay.get(
             "label",
-            {"short": "短线", "wave": "波差", "pullback": "回踩"}.get(profile_id, profile_id),
+            {"short": "空A·5m", "wave": "空B·10m", "pullback": "空C·15m"}.get(
+                profile_id, profile_id
+            ),
         )
     )
     margin_pct = str(
@@ -281,7 +283,12 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
             )
         ),
         strategy_name=profile_id,
-        direction=_nested(raw, "strategy", "direction", default=hypothesis.direction),
+        direction=str(
+            overlay.get(
+                "direction",
+                _nested(raw, "strategy", "direction", default=hypothesis.direction),
+            )
+        ),
         entry_mode=str(
             overlay.get("entry_mode", _nested(raw, "entry", "mode", default=hypothesis.entry_mode))
         ),

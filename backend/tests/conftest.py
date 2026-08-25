@@ -17,6 +17,7 @@ def engine_config(profile: str = "short", **overrides):
     """
     config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile)
     fixed = {
+        "direction": "long_only",
         "take_profit_target_pct": "0.50",
         "take_profit_target_net_pct": "0.50",
         "take_profit_trail_enabled": True,

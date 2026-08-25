@@ -14,6 +14,7 @@ def test_config_splits_confirmed_and_hypothesis():
     assert view["hypothesis_label"] == "待验证规则"
     assert view["confirmed"]["ranking_limit"] == 3
     assert view["hypothesis"]["entry_mode"] == "pullback_on_rank"
+    assert view["hypothesis"]["direction"] == "short_only"
 
 
 def test_ranking_uses_top_three_without_skip():
@@ -22,45 +23,46 @@ def test_ranking_uses_top_three_without_skip():
     assert config.ranking_skip == 0
 
 
-def test_all_profiles_enter_on_pullback():
-    """立即追涨在回测里是负期望，三套账本都应走回踩入场。"""
+def test_all_profiles_are_scalp_short_on_pullback():
+    """三套账本：涨幅榜前三，等反弹后开空。"""
     for name in ("short", "wave", "pullback"):
         config = _profile(name)
         assert config.entry_mode == "pullback_on_rank"
+        assert config.direction in {"short", "short_only"}
         assert config.pullback_timeout_minutes > 0
+        assert config.max_levels == 1
+        assert config.ledger_initial_equity_usdt == "1000"
 
 
-def test_wave_profile_dcas_with_halved_size():
-    config = _profile("wave")
-    assert config.profile_id == "wave"
-    assert config.max_levels == 2
-    assert config.max_levels_per_instrument == 2
-    # 单档减半，两档打满后的名义敞口和单档策略持平。
-    assert config.margin_pct_per_level == "1.00"
-    assert config.total_margin_pct == "2.00"
-
-
-def test_short_profile_is_single_level():
-    config = demo_config()
-    assert config.profile_id == "short"
-    assert config.max_levels == 1
+def test_profile_a_tight_5m():
+    config = _profile("short")
+    assert config.profile_label == "空A·5m"
+    assert config.pullback_pct == "1.50"
+    assert config.take_profit_target_net_pct == "0.80"
+    assert config.stop_loss_max_avg_drawdown_pct == "1.50"
+    assert config.max_hold_minutes == 5
     assert config.margin_pct_per_level == "2.00"
-    assert config.ranking_min_quote_volume_usdt == "1000000"
-    assert config.skip_after_liquidation is True
 
 
-def test_profiles_override_take_profit_and_stop_independently():
-    """三套账本必须能各自设置止盈、止损、移动止损、波差。"""
-    short, wave, pullback = _profile("short"), _profile("wave"), _profile("pullback")
-    assert (short.take_profit_target_net_pct, short.stop_loss_max_avg_drawdown_pct) == ("1.50", "3.00")
-    assert (wave.take_profit_target_net_pct, wave.stop_loss_max_avg_drawdown_pct) == ("1.50", "3.00")
-    assert (pullback.take_profit_target_net_pct, pullback.stop_loss_max_avg_drawdown_pct) == ("2.00", "3.00")
-    assert short.take_profit_trail_pct == "1.50"
-    assert wave.wave_gap_pct == "4.00"
+def test_profile_b_mid_10m():
+    config = _profile("wave")
+    assert config.profile_label == "空B·10m"
+    assert config.pullback_pct == "2.00"
+    assert config.take_profit_target_net_pct == "1.00"
+    assert config.stop_loss_max_avg_drawdown_pct == "2.00"
+    assert config.max_hold_minutes == 10
+
+
+def test_profile_c_mirror_15m():
+    config = _profile("pullback")
+    assert config.profile_label == "空C·15m"
+    assert config.pullback_pct == "2.50"
+    assert config.take_profit_target_net_pct == "1.50"
+    assert config.stop_loss_max_avg_drawdown_pct == "3.00"
+    assert config.max_hold_minutes == 15
 
 
 def test_profiles_disable_last_level_stop_in_favour_of_average_stop():
-    """满档止损关掉后，唯一止损点是相对均价的，止损距离才不随入场方式漂移。"""
     for name in ("short", "wave", "pullback"):
         config = _profile(name)
         assert config.stop_loss_after_last_level_pct == "0"
@@ -68,14 +70,13 @@ def test_profiles_disable_last_level_stop_in_favour_of_average_stop():
 
 
 def test_profiles_use_unconditional_max_hold():
+    holds = {_profile("short").max_hold_minutes, _profile("wave").max_hold_minutes, _profile("pullback").max_hold_minutes}
+    assert holds == {5, 10, 15}
     for name in ("short", "wave", "pullback"):
-        config = _profile(name)
-        assert config.time_stop_after_minutes == 0
-        assert config.max_hold_minutes == 15
+        assert _profile(name).time_stop_after_minutes == 0
 
 
 def test_profiles_disable_trail_so_fixed_take_profit_fires():
-    """档数门槛 99 = 关闭移动止损，只用固定止盈，避免 trail 把 15 分钟内的反弹吃掉。"""
     for name in ("short", "wave", "pullback"):
         assert _profile(name).take_profit_trail_min_levels == 99
 

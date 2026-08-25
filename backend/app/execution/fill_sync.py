@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.decimal_utils import D, ZERO
 from app.execution.order_state import map_okx_state
 from app.models.tables import Fill, InstrumentMetadata, Order, StrategyCycle, StrategyLedger, WaveLevel
+from app.strategy.direction import is_short, trade_side
 from app.strategy.liquidation import FORCED_CLOSE, keep_forced_close, remember_forced_close
 from app.strategy.state_machine import CycleStatus
 
@@ -68,9 +69,14 @@ async def ingest_fill(session: AsyncSession, payload: dict) -> Fill | None:
     session.add(fill)
 
     if order is None:
-        if fill.side.lower() == "sell" and fill.size > ZERO:
-            await reduce_open_longs(
-                session, fill.inst_id, fill.size, fill.price, reason=FORCED_CLOSE
+        side = fill.side.lower()
+        if side == "sell" and fill.size > ZERO:
+            await reduce_open_positions(
+                session, fill.inst_id, fill.size, fill.price, reason=FORCED_CLOSE, sides={"long"}
+            )
+        elif side == "buy" and fill.size > ZERO:
+            await reduce_open_positions(
+                session, fill.inst_id, fill.size, fill.price, reason=FORCED_CLOSE, sides={"short"}
             )
         return fill
 
@@ -100,10 +106,25 @@ async def reduce_open_longs(
     price: Decimal,
     reason: str = FORCED_CLOSE,
 ) -> Decimal:
-    """交易所强平/无订单号卖出：按开仓时间从旧到新扣减本地多仓。"""
+    """兼容旧调用：只扣减本地多仓。"""
+    return await reduce_open_positions(
+        session, inst_id, qty, price, reason=reason, sides={"long"}
+    )
+
+
+async def reduce_open_positions(
+    session: AsyncSession,
+    inst_id: str,
+    qty: Decimal,
+    price: Decimal,
+    reason: str = FORCED_CLOSE,
+    sides: set[str] | None = None,
+) -> Decimal:
+    """交易所强平/无订单号成交：按开仓时间从旧到新扣减本地仓位。"""
     remaining = D(str(qty))
     if remaining <= ZERO:
         return remaining
+    allowed = sides or {"long", "short"}
     cycles = (
         await session.scalars(
             select(StrategyCycle)
@@ -120,6 +141,8 @@ async def reduce_open_longs(
     for cycle in cycles:
         if remaining <= ZERO:
             break
+        if trade_side(cycle.direction) not in allowed:
+            continue
         remaining = await _reduce_cycle(session, cycle, remaining, price, ct_val * ct_mult, reason)
     return remaining
 
@@ -174,7 +197,7 @@ async def trim_to_exchange_qty(
     )
     if price <= ZERO:
         return
-    await reduce_open_longs(session, inst_id, extra, price, reason="reconcile_qty")
+    await reduce_open_positions(session, inst_id, extra, price, reason="reconcile_qty")
 
 
 async def _reduce_cycle(
@@ -194,6 +217,7 @@ async def _reduce_cycle(
         )
     ).all()
     closed_pnl = ZERO
+    short = is_short(cycle.direction)
     for level in levels:
         if leftover <= ZERO:
             break
@@ -202,7 +226,10 @@ async def _reduce_cycle(
             continue
         take = min(have, leftover)
         avg = D(str(level.fill_avg_price or level.target_price or cycle.average_price or price))
-        closed_pnl += (price - avg) * take * unit
+        if short:
+            closed_pnl += (avg - price) * take * unit
+        else:
+            closed_pnl += (price - avg) * take * unit
         level.filled_contracts = have - take
         leftover -= take
         if D(str(level.filled_contracts)) <= ZERO:

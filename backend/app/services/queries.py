@@ -171,7 +171,7 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
 
     return {
         "banner": {
-            "title": "涨幅榜策略·收益跟踪",
+            "title": "涨幅榜剥头皮做空·收益跟踪",
             "timeframe": config.confirmed.timeframe,
             "rankingLimit": config.confirmed.ranking_limit,
             "rankingHoldLimit": config.ranking_hold_limit,
@@ -235,13 +235,23 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
 async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[dict]:
     ledgers = {row.name: row for row in (await session.scalars(select(StrategyLedger))).all()}
     cards = []
-    meta = {
-        "short": ("短线", "入榜立刻开，每单权益 2%，单档"),
-        "wave": ("波差", "每档权益 3.33%，最多 4 档"),
-        "pullback": ("回踩", "入榜后回踩 1% 再开，每单 2%"),
+    overlays = ((config.raw or {}).get("strategies") or {}) if isinstance(config.raw, dict) else {}
+    defaults = {
+        "short": ("空A·5m", "反弹 1.5% 开空 · 止盈 0.8% · 持有 5m"),
+        "wave": ("空B·10m", "反弹 2% 开空 · 止盈 1% · 持有 10m"),
+        "pullback": ("空C·15m", "反弹 2.5% 开空 · 止盈 1.5% · 持有 15m"),
     }
     for profile_id in STRATEGY_PROFILES:
-        label, subtitle = meta[profile_id]
+        ov = overlays.get(profile_id) or {}
+        default_label, default_sub = defaults[profile_id]
+        label = str(ov.get("label") or default_label)
+        pb = str(ov.get("pullback_pct") or "")
+        tp = str(ov.get("take_profit_pct") or "")
+        hold = ov.get("max_hold_minutes")
+        if pb and tp and hold is not None:
+            subtitle = f"反弹 {pb}% 开空 · 止盈 {tp}% · 持有 {hold}m"
+        else:
+            subtitle = default_sub
         led = ledgers.get(profile_id)
         initial = D(config.ledger_initial_equity_usdt)
         current = D(str(led.current_equity)) if led else initial

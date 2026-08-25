@@ -152,7 +152,7 @@ function closeReasonLabel(reason: string | null | undefined): string {
   const map: Record<string, string> = {
     dropped_from_ranking: "掉出前十",
     dropped_from_ranking_no_position: "掉榜无仓",
-    pullback_timeout: "回踩超时",
+    pullback_timeout: "反弹/回踩超时",
     switch_to_demo_order: "切换阶段",
     trail_stop: "移动止损",
     stop_loss: "止损",
@@ -227,15 +227,15 @@ function clock(iso: string | null | undefined): string {
 }
 
 const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
-  short: { name: "短线", hint: "入榜立刻开 · 每单 2% · 单档" },
-  wave: { name: "波差", hint: "立刻开 · 每档 3.33% · 最多 4 档" },
-  pullback: { name: "回踩", hint: "回踩 1% 再开 · 每单 2%" },
+  short: { name: "空A·5m", hint: "反弹 1.5% 开空 · 止盈 0.8% · 止损 1.5% · 持有 5m" },
+  wave: { name: "空B·10m", hint: "反弹 2% 开空 · 止盈 1% · 止损 2% · 持有 10m" },
+  pullback: { name: "空C·15m", hint: "反弹 2.5% 开空 · 止盈 1.5% · 止损 3% · 持有 15m" },
 };
 
 const FALLBACK_PROFILES = [
-  { id: "short", label: "短线", title: "OKX · 短线", subtitle: PROFILE_META.short.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
-  { id: "wave", label: "波差", title: "OKX · 波差", subtitle: PROFILE_META.wave.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
-  { id: "pullback", label: "回踩", title: "OKX · 回踩", subtitle: PROFILE_META.pullback.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
+  { id: "short", label: "空A·5m", title: "OKX · 空A·5m", subtitle: PROFILE_META.short.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
+  { id: "wave", label: "空B·10m", title: "OKX · 空B·10m", subtitle: PROFILE_META.wave.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
+  { id: "pullback", label: "空C·15m", title: "OKX · 空C·15m", subtitle: PROFILE_META.pullback.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
 ];
 
 export default function Page() {
@@ -339,6 +339,9 @@ export default function Page() {
   const profiles = data?.profiles || FALLBACK_PROFILES;
   const limit = data?.banner.rankingLimit || 3;
   const holdLimit = data?.banner.rankingHoldLimit || 10;
+  const activeMeta = profiles.find((p) => p.id === profile);
+  const profileName = activeMeta?.label || PROFILE_META[profile].name;
+  const profileHint = activeMeta?.subtitle || PROFILE_META[profile].hint;
 
   return (
     <main className="min-h-screen bg-ink">
@@ -351,7 +354,7 @@ export default function Page() {
             <div className="min-w-0">
               <div className="flex items-baseline gap-2">
                 <span className="text-[15px] font-semibold tracking-wide">OKX</span>
-                <span className="text-[13px] text-muted">涨幅榜 DCA</span>
+                <span className="text-[13px] text-muted">涨幅榜剥头皮做空</span>
               </div>
             </div>
             <span className="hidden rounded-sm border border-warn/40 bg-warn/10 px-1.5 py-0.5 text-[11px] font-medium text-warn sm:inline">
@@ -472,21 +475,17 @@ export default function Page() {
         )}
 
         <p className="text-[11px] leading-5 text-muted">
-          {PROFILE_META[profile].hint}。只对前 {limit} 名开新仓，掉出前 {holdLimit} 市价收手；TEST 币不交易。
-          打满档后再跌 {data?.banner.stopLossPct || "3.33"}%，或相对均价回撤 {data?.banner.avgDrawdownPct || "7.00"}% 止损。
-          {data?.banner.trailEnabled === false
-            ? " 止盈即平。"
-            : ` 净利 0.50% 后移动止损 ${data?.banner.trailPct || "3.33"}%${
-                data?.banner.trailMinLevels && data.banner.trailMinLevels > 1
-                  ? `（满 ${data.banner.trailMinLevels} 档才拖）`
-                  : ""
-              }。`}
+          {profileHint}。只对前 {limit} 名开新空，掉出前 {holdLimit} 市价收手；TEST 币不交易。
+          相对均价回撤 {data?.banner.avgDrawdownPct || "2.00"}% 止损。
+          {data?.banner.trailEnabled === false || (data?.banner.trailMinLevels && data.banner.trailMinLevels > 10)
+            ? " 止盈即平，不做移动止损。"
+            : ` 净利达标后移动止损 ${data?.banner.trailPct || "1.00"}%。`}
         </p>
 
         <section className="grid grid-cols-1 gap-3 xl:grid-cols-12">
           <Panel
             className="xl:col-span-7"
-            title={`${PROFILE_META[profile].name} · 收益曲线`}
+            title={`${profileName} · 收益曲线`}
             extra={<span className={`font-mono text-[15px] font-medium ${pnlClass(lastPct)}`}>{fmtPct(lastPct)}</span>}
           >
             <div className="h-[280px]">

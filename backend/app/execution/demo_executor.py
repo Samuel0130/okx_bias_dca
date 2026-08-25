@@ -21,8 +21,21 @@ from app.execution.guards import (
 from app.execution.order_state import DO_NOT_REPLACE, decide_place, map_okx_state
 from app.market.service import utcnow
 from app.models.tables import ControlState, InstrumentGuard, Order, StrategyCycle, WaveLevel
+from app.strategy.direction import trade_side
 from app.strategy.liquidation import keep_forced_close
 from app.strategy.state_machine import CycleStatus
+
+
+def _cycle_pos_side(cycle: StrategyCycle) -> str:
+    return trade_side(getattr(cycle, "direction", None) or "long")
+
+
+def _open_side(pos_side: str) -> str:
+    return "sell" if pos_side == "short" else "buy"
+
+
+def _close_side(pos_side: str) -> str:
+    return "buy" if pos_side == "short" else "sell"
 
 
 class DemoExecutor:
@@ -153,10 +166,10 @@ class DemoExecutor:
             return False, "策略已暂停"
         return True, "ok"
 
-    async def ensure_leverage(self, inst_id: str) -> None:
-        if inst_id in self._leverage_ok:
+    async def ensure_leverage(self, inst_id: str, pos_side: str = "long") -> None:
+        key = f"{inst_id}:{pos_side}"
+        if key in self._leverage_ok:
             return
-        pos_side = "long"
         body = leverage_body(
             inst_id,
             self.config.leverage,
@@ -184,8 +197,8 @@ class DemoExecutor:
                     matched = True
                     break
         if not matched:
-            raise RuntimeError(f"杠杆设置失败或未生效: {inst_id}")
-        self._leverage_ok.add(inst_id)
+            raise RuntimeError(f"杠杆设置失败或未生效: {inst_id} posSide={pos_side}")
+        self._leverage_ok.add(key)
 
     async def place_level(
         self,
@@ -277,8 +290,9 @@ class DemoExecutor:
             if remote:
                 _apply_remote(order, remote)
             return order
+        pos_side = _cycle_pos_side(cycle)
         try:
-            await self.ensure_leverage(cycle.inst_id)
+            await self.ensure_leverage(cycle.inst_id, pos_side)
         except Exception as exc:
             await _event(session, "leverage_failed", cycle.inst_id, cycle.id, str(exc), {})
             # 该币最高杠杆低于配置（如 ZAMA 59102），再试永远失败。
@@ -292,8 +306,8 @@ class DemoExecutor:
         body = {
             "instId": cycle.inst_id,
             "tdMode": self.config.margin_mode,
-            "side": "buy",
-            "posSide": "long",
+            "side": _open_side(pos_side),
+            "posSide": pos_side,
             "ordType": self.config.order_type,
             "sz": _sz(contracts),
             "clOrdId": cl_ord_id,
@@ -402,12 +416,14 @@ class DemoExecutor:
                 {"action": "CLOSE", "close_reason": close_reason},
             )
             return None
+        pos_side = _cycle_pos_side(cycle)
+        close_side = _close_side(pos_side)
         order = existing or Order(
             cycle_id=cycle.id,
             inst_id=cycle.inst_id,
             client_order_id=cl_ord_id,
-            side="sell",
-            position_side="long",
+            side=close_side,
+            position_side=pos_side,
             action="CLOSE",
             ord_type="market",
             target_sz=contracts,
@@ -421,8 +437,8 @@ class DemoExecutor:
         body = {
             "instId": cycle.inst_id,
             "tdMode": self.config.margin_mode,
-            "side": "sell",
-            "posSide": "long",
+            "side": close_side,
+            "posSide": pos_side,
             "ordType": "market",
             "sz": _sz(contracts),
             "reduceOnly": True,
@@ -516,11 +532,13 @@ class DemoExecutor:
             existing = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
             if existing and existing.status in DO_NOT_REPLACE:
                 return
+            pos_side = _cycle_pos_side(cycle)
+            close_side = _close_side(pos_side)
             body = {
                 "instId": cycle.inst_id,
                 "tdMode": self.config.margin_mode,
-                "side": "sell",
-                "posSide": "long",
+                "side": close_side,
+                "posSide": pos_side,
                 "ordType": "limit",
                 "px": str(tp_price),
                 "sz": _sz(contracts),
@@ -531,8 +549,8 @@ class DemoExecutor:
                 cycle_id=cycle.id,
                 inst_id=cycle.inst_id,
                 client_order_id=cl_ord_id,
-                side="sell",
-                position_side="long",
+                side=close_side,
+                position_side=pos_side,
                 action="TP",
                 ord_type="limit",
                 target_sz=contracts,
@@ -563,13 +581,14 @@ def _sz(contracts: Decimal) -> str:
 
 
 def _new_order(cycle: StrategyCycle, level: WaveLevel | None, cl_ord_id: str, contracts: Decimal, action: str) -> Order:
+    pos_side = _cycle_pos_side(cycle)
     return Order(
         cycle_id=cycle.id,
         level_id=None if level is None else level.id,
         inst_id=cycle.inst_id,
         client_order_id=cl_ord_id,
-        side="buy",
-        position_side="long",
+        side=_open_side(pos_side),
+        position_side=pos_side,
         action=action,
         ord_type="market",
         target_sz=contracts,

@@ -36,6 +36,7 @@ from app.ranking.engine import (
     take_open_slots,
 )
 from app.strategy.contract_size import InstrumentSpec, notional_of
+from app.strategy.direction import is_short
 from app.strategy.engine import (
     CycleState,
     Intent,
@@ -488,6 +489,10 @@ class WeekBacktest:
                 configs[profile] = load_strategy_config(CONFIG, profile)
         for profile, config in configs.items():
             config.execution_phase = "signal_only"
+            # 回测用价格镜像做空：引擎仍跑多头逻辑，真实上涨翻成引擎看到的下跌。
+            if is_short(config.direction):
+                self.invert_profiles.add(profile)
+                config = config.model_copy(update={"direction": "long_only"})
             self.ledgers[profile] = LedgerSim(
                 profile=profile,
                 config=config,

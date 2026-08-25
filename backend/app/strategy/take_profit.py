@@ -39,30 +39,48 @@ def total_open_notional(lots: list[PositionLot]) -> Decimal:
     return sum((lot.notional for lot in lots), ZERO)
 
 
-def stop_price_from_last_fill(last_price: Decimal, stop_pct: Decimal) -> Decimal:
+def stop_price_from_last_fill(
+    last_price: Decimal, stop_pct: Decimal, *, short: bool = False
+) -> Decimal:
     if last_price <= ZERO:
         raise ValueError("最后一档价格必须为正")
     if stop_pct <= ZERO:
         raise ValueError("止损比例必须为正")
+    if short:
+        return last_price * (ONE + pct_to_ratio(stop_pct))
     return last_price * (ONE - pct_to_ratio(stop_pct))
 
 
-def stop_price_from_average(average_price: Decimal, drawdown_pct: Decimal) -> Decimal:
+def stop_price_from_average(
+    average_price: Decimal, drawdown_pct: Decimal, *, short: bool = False
+) -> Decimal:
     if average_price <= ZERO:
         raise ValueError("均价必须为正")
     if drawdown_pct <= ZERO:
         raise ValueError("均价回撤止损必须为正")
+    if short:
+        return average_price * (ONE + pct_to_ratio(drawdown_pct))
     return average_price * (ONE - pct_to_ratio(drawdown_pct))
 
 
-def trailing_stop_price(high_watermark: Decimal, trail_pct: Decimal, floor_price: Decimal) -> Decimal:
-    """新高回撤 trail_pct，但止损不低于已锁定的止盈价。"""
+def trailing_stop_price(
+    high_watermark: Decimal,
+    trail_pct: Decimal,
+    floor_price: Decimal,
+    *,
+    short: bool = False,
+) -> Decimal:
+    """做多：新高回撤 trail_pct，止损不低于已锁定的止盈价。
+    做空：新低反弹 trail_pct，止损不高于已锁定的止盈价。"""
     if high_watermark <= ZERO:
-        raise ValueError("最高价必须为正")
+        raise ValueError("水位价必须为正")
     if trail_pct <= ZERO:
         raise ValueError("移动止损比例必须为正")
     if floor_price <= ZERO:
         raise ValueError("止盈锁定价必须为正")
+    if short:
+        candidate = high_watermark * (ONE + pct_to_ratio(trail_pct))
+        return candidate if candidate < floor_price else floor_price
     candidate = high_watermark * (ONE - pct_to_ratio(trail_pct))
     return candidate if candidate > floor_price else floor_price
 
@@ -83,14 +101,12 @@ def calculate_take_profit(
     taker_fee_pct: Decimal,
     level_prices: list[Decimal] | None = None,
     current_filled_level: int = 1,
+    short: bool = False,
 ) -> TakeProfitQuote:
     avg = weighted_average_price(lots)
     if mode == "average_price_pct":
-        return TakeProfitQuote(
-            mode=mode,
-            price=avg * (ONE + pct_to_ratio(target_pct)),
-            average_price=avg,
-        )
+        mult = ONE - pct_to_ratio(target_pct) if short else ONE + pct_to_ratio(target_pct)
+        return TakeProfitQuote(mode=mode, price=avg * mult, average_price=avg)
     if mode == "net_profit_pct":
         open_fee = total_open_fee(lots)
         contracts = total_contracts(lots)
@@ -101,9 +117,16 @@ def calculate_take_profit(
         unit = open_notional / avg
         fee_ratio = pct_to_ratio(taker_fee_pct)
         net_ratio = pct_to_ratio(target_net_pct)
-        # tp = [avg*(1+r) + open_fee/unit] / (1-f)
-        numerator = avg * (ONE + net_ratio) + (open_fee / unit)
-        denominator = ONE - fee_ratio
+        if short:
+            # tp = [avg*(1-r) - open_fee/unit] / (1+f)
+            numerator = avg * (ONE - net_ratio) - (open_fee / unit)
+            denominator = ONE + fee_ratio
+            if numerator <= ZERO:
+                raise ValueError("做空止盈价无效")
+        else:
+            # tp = [avg*(1+r) + open_fee/unit] / (1-f)
+            numerator = avg * (ONE + net_ratio) + (open_fee / unit)
+            denominator = ONE - fee_ratio
         if denominator <= ZERO:
             raise ValueError("手续费率无效")
         return TakeProfitQuote(mode=mode, price=numerator / denominator, average_price=avg)

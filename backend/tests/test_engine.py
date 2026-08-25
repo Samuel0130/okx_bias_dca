@@ -141,7 +141,9 @@ def test_open_at_anchor_does_not_refill_level_one():
 
 
 def test_open_drop_triggers_level_two_only():
-    engine = StrategyEngine(load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile="wave"))
+    engine = StrategyEngine(
+        engine_config("wave", max_levels=2, max_levels_per_instrument=2, wave_gap_pct="3.33")
+    )
     cycle = _wave_cycle()
     intents = engine.on_price(cycle, D("96.67"), D("96.67"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
     fills = [i for i in intents if i.kind == IntentKind.FILL_LEVEL]
@@ -234,7 +236,14 @@ def _lot(price: str = "100") -> PositionLot:
 
 
 def test_short_stops_after_last_level_drop():
-    engine = StrategyEngine(demo_config())
+    engine = StrategyEngine(
+        engine_config(
+            "short",
+            stop_loss_after_last_level_pct="3.33",
+            stop_loss_max_avg_drawdown_pct="7.00",
+            take_profit_trail_min_levels=99,
+        )
+    )
     cycle = _wave_cycle(
         levels=[WaveLevelQuote(1, D("100"))],
         filled_levels={1},
@@ -729,3 +738,58 @@ def test_pending_limit_also_expires_after_pullback_timeout():
     drops = [i for i in expired if i.kind == IntentKind.DROP_WATCH]
     assert len(drops) == 1
     assert drops[0].payload["reason_code"] == "pullback_timeout"
+
+
+def test_short_pullback_enters_on_rally():
+    """做空：入榜价上方反弹到位才开空。"""
+    engine = StrategyEngine(
+        engine_config(
+            "short",
+            direction="short",
+            pullback_pct="1.50",
+            entry_mode="pullback_on_rank",
+        )
+    )
+    cycle = _wave_cycle(
+        status=CycleStatus.WATCHING,
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels=set(),
+        lots=[],
+        anchor_price=D("100"),
+    )
+    inst = _inst("AAA-USDT-SWAP")
+    # 还没反弹够：101 < 101.5
+    wait = engine.on_price(cycle, D("101"), D("101"), inst, Decimal("1000"))
+    assert not any(i.kind == IntentKind.FILL_LEVEL for i in wait)
+    # 反弹到位
+    hit = engine.on_price(cycle, D("101.5"), D("101.5"), inst, Decimal("1000"))
+    fills = [i for i in hit if i.kind == IntentKind.FILL_LEVEL]
+    assert len(fills) == 1
+    assert fills[0].payload["level"] == 1
+
+
+def test_short_take_profit_below_entry():
+    engine = StrategyEngine(
+        engine_config(
+            "short",
+            direction="short",
+            take_profit_trail_min_levels=99,
+            stop_loss_max_avg_drawdown_pct="3.00",
+        )
+    )
+    cycle = _wave_cycle(
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels={1},
+        lots=[_lot()],
+        take_profit_price=D("99"),
+    )
+    # 价格跌到止盈价以下 → 空头止盈
+    hit = engine.on_price(cycle, D("98.5"), D("98.5"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
+    closes = [i for i in hit if i.kind == IntentKind.CLOSE_CYCLE]
+    assert len(closes) == 1
+    assert closes[0].payload["close_reason"] == "take_profit"
+    # 价格上涨触及止损
+    miss = engine.on_price(cycle, D("103.5"), D("103.5"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
+    stops = [i for i in miss if i.kind == IntentKind.CLOSE_CYCLE]
+    assert len(stops) == 1
+    assert stops[0].payload["close_reason"] == "stop_loss"
