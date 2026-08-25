@@ -136,18 +136,38 @@ function symbolOf(instId: string): string {
   return instId.replace("-USDT-SWAP", "");
 }
 
+/** 没真正开过仓就关掉的原因：观察超时、掉榜空关、切换阶段清理论单等。 */
+const ABANDONED_CLOSE_REASONS = new Set([
+  "pullback_timeout",
+  "dropped_from_ranking_no_position",
+  "switch_to_demo_order",
+  "exchange_rejected",
+]);
+
 function closeReasonLabel(reason: string | null | undefined): string {
   if (!reason) return "";
   const map: Record<string, string> = {
     dropped_from_ranking: "掉出前十",
+    dropped_from_ranking_no_position: "掉榜无仓",
+    pullback_timeout: "回踩超时",
+    switch_to_demo_order: "切换阶段",
     trail_stop: "移动止损",
     stop_loss: "止损",
     time_stop: "时间止损",
+    max_hold: "持仓到期",
+    take_profit: "止盈",
     exchange_forced_close: "强平",
     exchange_rejected: "拒单",
     reconcile_qty: "对账平仓",
   };
   return map[reason] || reason;
+}
+
+function isSuccessfulClosedTrade(row: Cycle): boolean {
+  if (row.status !== "CLOSED") return false;
+  if (ABANDONED_CLOSE_REASONS.has(row.closeReason || "")) return false;
+  // 真正进过场：有均价，或产生过手续费/盈亏
+  return Boolean(row.averagePrice) || num(row.totalFee) !== 0 || num(row.realizedPnl) !== 0;
 }
 
 function statusLabel(status: string): string {
@@ -222,7 +242,7 @@ export default function Page() {
   const [cycles, setCycles] = useState<Cycle[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [profile, setProfile] = useState<ProfileId>("short");
-  const [bookTab, setBookTab] = useState<"open" | "closed" | "fills">("open");
+  const [bookTab, setBookTab] = useState<"open" | "closed" | "filled" | "fills">("open");
 
   async function reload() {
     try {
@@ -302,6 +322,10 @@ export default function Page() {
 
   const openCycles = useMemo(() => cycles.filter((row) => row.status !== "CLOSED"), [cycles]);
   const closedCycles = useMemo(() => cycles.filter((row) => row.status === "CLOSED").slice(0, 30), [cycles]);
+  const successfulClosed = useMemo(
+    () => cycles.filter(isSuccessfulClosedTrade).slice(0, 50),
+    [cycles],
+  );
 
   async function postControl(path: string) {
     await fetch(`${API}${path}`, { method: "POST" });
@@ -566,7 +590,8 @@ export default function Page() {
                 [
                   ["open", `持仓 ${openCycles.length}`],
                   ["closed", `历史 ${closedCycles.length}`],
-                  ["fills", `成交 ${fills.length}`],
+                  ["filled", `成功成交 ${successfulClosed.length}`],
+                  ["fills", `成交明细 ${fills.length}`],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -587,9 +612,22 @@ export default function Page() {
             <FillTable rows={fills.slice(0, 50)} />
           ) : (
             <CycleTable
-              rows={bookTab === "open" ? openCycles : closedCycles}
+              rows={
+                bookTab === "open"
+                  ? openCycles
+                  : bookTab === "filled"
+                    ? successfulClosed
+                    : closedCycles
+              }
               lastByInst={lastByInst}
               holding={bookTab === "open"}
+              emptyHint={
+                bookTab === "open"
+                  ? "暂无持仓"
+                  : bookTab === "filled"
+                    ? "暂无成功成交（已过滤回踩超时/掉榜空关等）"
+                    : "暂无平仓记录"
+              }
             />
           )}
         </Panel>
@@ -664,13 +702,19 @@ function CycleTable({
   rows,
   lastByInst,
   holding,
+  emptyHint,
 }: {
   rows: Cycle[];
   lastByInst: Map<string, number>;
   holding: boolean;
+  emptyHint?: string;
 }) {
   if (rows.length === 0) {
-    return <div className="px-3 py-10 text-center text-[13px] text-muted">{holding ? "暂无持仓" : "暂无平仓记录"}</div>;
+    return (
+      <div className="px-3 py-10 text-center text-[13px] text-muted">
+        {emptyHint || (holding ? "暂无持仓" : "暂无平仓记录")}
+      </div>
+    );
   }
   return (
     <div className="overflow-x-auto">
