@@ -25,25 +25,90 @@ confirmed:
   max_wave_levels: 2
 
 hypothesis:
-  # 三套账本改为涨幅榜剥头皮做空：等反弹再开空，短持有。
-  # 立刻空回测五周合计约 -359%，反弹后再空约 +126%～+282%。
+  # 回测证明「立即追涨」在涨幅榜上是负期望：前十立即入场后 60 分钟平均 -0.10%，
+  # 前三 -0.19%，而且 7×7 的止盈/止损网格里没有一格为正，0.1% 手续费直接吃穿。
+  # 真正的边际是短期均值回归——入榜的币先回踩再反弹，所以三套账本统一改为回踩入场。
   entry_mode: pullback_on_rank
   wave_calculation: geometric
   sizing_mode: equity_margin_pct
   margin_pct_per_level: "2.00"
-  take_profit_pct: "1.00"
+  take_profit_pct: "2.00"
   drop_from_ranking_behavior: close_below_hold
   allow_multiple_active_cycles_per_instrument: false
-  direction: short_only
+  direction: long_only
 
-# A / B / C 三套独立空头账本，共用涨幅榜，互不共用仓位记账。
-# 每账本初始权益 1000 USDT（见 ledger / confirmed.ledger_initial_equity）。
+# 短线 / 波差 / 回踩三套独立做多账本，共用涨幅榜，互不共用仓位记账。
+# 2026-08-22 重调：约束 07-31、08-07、08-14 三周做多都为正，
+# 再用 07-17、07-24 两周验证。关闭 trail（档数门槛 99），固定止盈。
+#
+# 另加空A / 空B / 空C 三套剥头皮做空账本（各 1000 USDT），与做多并行。
 strategies:
   short:
+    label: 短线
+    direction: long
+    # 调参三周 +38.6 / +57.7 / +32.3；验证 +11.9 / +17.9。回撤约 2%。
+    ranking_limit: 3
+    ranking_skip: 0
+    entry_mode: pullback_on_rank
+    pullback_pct: "2.50"
+    pullback_timeout_minutes: 60
+    take_profit_pct: "1.50"
+    trail_pct: "1.50"
+    stop_loss_pct: "3.00"
+    stop_loss_after_last_level_pct: "0"
+    margin_pct_per_level: "2.00"
+    total_margin_pct: "2.00"
+    max_levels: 1
+    max_levels_per_instrument: 1
+    trail_min_filled_levels: 99
+    time_stop_minutes: 0
+    max_hold_minutes: 15
+  wave:
+    label: 波差
+    direction: long
+    # 档距拉开到 4%，第二档更少在单边里被打满。
+    # 调参三周 +16.7 / +28.6 / +12.8；验证 +5.7 / +8.6。
+    ranking_limit: 3
+    ranking_skip: 0
+    entry_mode: pullback_on_rank
+    pullback_pct: "2.50"
+    pullback_timeout_minutes: 60
+    take_profit_pct: "1.50"
+    trail_pct: "1.50"
+    stop_loss_pct: "3.00"
+    stop_loss_after_last_level_pct: "0"
+    wave_gap_pct: "4.00"
+    margin_pct_per_level: "1.00"
+    total_margin_pct: "2.00"
+    max_levels: 2
+    max_levels_per_instrument: 2
+    trail_min_filled_levels: 99
+    time_stop_minutes: 0
+    max_hold_minutes: 15
+  pullback:
+    label: 回踩
+    direction: long
+    # 更深回踩、止盈 2%。调参 +26.2 / +47.7 / +21.6；验证 +5.3 / +17.9。
+    ranking_limit: 3
+    ranking_skip: 0
+    entry_mode: pullback_on_rank
+    pullback_pct: "3.00"
+    pullback_timeout_minutes: 60
+    take_profit_pct: "2.00"
+    trail_pct: "2.00"
+    stop_loss_pct: "3.00"
+    stop_loss_after_last_level_pct: "0"
+    margin_pct_per_level: "2.00"
+    total_margin_pct: "2.00"
+    max_levels: 1
+    max_levels_per_instrument: 1
+    trail_min_filled_levels: 99
+    time_stop_minutes: 0
+    max_hold_minutes: 15
+  scalp_a:
     label: 空A·5m
     direction: short
-    # 紧剥头皮：反弹 1.5% / 止盈 0.8% / 止损 1.5% / 持有 5m
-    # 五周回测合计约 +282%，周周为正，胜率约 72%。
+    # 紧剥头皮做空：反弹 1.5% / 止盈 0.8% / 止损 1.5% / 持有 5m
     ranking_limit: 3
     ranking_skip: 0
     entry_mode: pullback_on_rank
@@ -60,11 +125,10 @@ strategies:
     trail_min_filled_levels: 99
     time_stop_minutes: 0
     max_hold_minutes: 5
-  wave:
+  scalp_b:
     label: 空B·10m
     direction: short
-    # 中剥头皮：反弹 2% / 止盈 1% / 止损 2% / 持有 10m
-    # 五周回测合计约 +240%，胜率约 75%，回撤相对更小。
+    # 中剥头皮做空：反弹 2% / 止盈 1% / 止损 2% / 持有 10m
     ranking_limit: 3
     ranking_skip: 0
     entry_mode: pullback_on_rank
@@ -74,7 +138,6 @@ strategies:
     trail_pct: "1.00"
     stop_loss_pct: "2.00"
     stop_loss_after_last_level_pct: "0"
-    wave_gap_pct: "4.00"
     margin_pct_per_level: "2.00"
     total_margin_pct: "2.00"
     max_levels: 1
@@ -82,11 +145,10 @@ strategies:
     trail_min_filled_levels: 99
     time_stop_minutes: 0
     max_hold_minutes: 10
-  pullback:
+  scalp_c:
     label: 空C·15m
     direction: short
-    # 镜像现参：反弹 2.5% / 止盈 1.5% / 止损 3% / 持有 15m
-    # 五周回测合计约 +126%，更稳但偏慢。
+    # 镜像参数做空：反弹 2.5% / 止盈 1.5% / 止损 3% / 持有 15m
     ranking_limit: 3
     ranking_skip: 0
     entry_mode: pullback_on_rank
@@ -114,7 +176,7 @@ market:
 ranking:
   timeframe: 15m
   metric: change_24h
-  # 只做前 3。
+  # 只做前 3。skip=3 的第 4–10 名在五周做多平均约 -5%～-8%，已撤回。
   limit: 3
   skip: 0
   hold_limit: 10
@@ -124,13 +186,14 @@ ranking:
   min_quote_volume_usdt: "1000000"
 
 strategy:
-  name: scalp_short
-  direction: short_only
+  name: wave_dca
+  direction: long_only
 
 entry:
   mode: pullback_on_rank
-  pullback_pct: "2.00"
-  # 入榜后超过这么久还没反弹到位就放弃本次信号。
+  pullback_pct: "2.50"
+  # 入榜后超过这么久还没回踩到位就放弃本次信号：基准价是入榜那根 15m 的收盘价，
+  # 等太久基准价会过期，回踩触发点就不再代表「相对入榜价的回调」。
   pullback_timeout_minutes: 60
 
 account:
@@ -155,25 +218,29 @@ position_sizing:
 
 take_profit:
   mode: net_profit_pct
-  target_pct: "1.00"
-  target_net_pct: "1.00"
+  # 净 0.50% 的目标配 3.33% 的止损是 1:6.7 的盈亏比，需要 87% 胜率才打平，
+  # 实测胜率只有 65%。改成 2.00% 后盈亏比约 1:1，55% 胜率即可为正。
+  target_pct: "2.00"
+  target_net_pct: "2.00"
   taker_fee_pct: "0.05"
   # 碰到目标价先把止盈价锁成地板，随后按新高回撤 trail.pct 上移。
   trail:
     enabled: true
-    pct: "1.00"
+    pct: "2.00"
 
 stop_loss:
   enabled: true
   # 0 = 关闭「相对最后一档」止损，只用相对均价止损。
+  # 原来非 0 时，单档策略一开仓就立刻生效，止损距离会随入场方式漂移，
+  # 而且 max() 取到的是它而不是均价止损，实际止损点和配置不符。
   after_last_level_pct: "0"
   # 相对持仓均价的止损，各账本在 strategies.*.stop_loss_pct 覆盖。
-  max_avg_drawdown_pct: "2.00"
+  max_avg_drawdown_pct: "3.00"
 
-# 条件时间止损默认关。剥头皮靠 max_hold_minutes 到期市价平。
+# 条件时间止损默认关。07-31 起重调后边际集中在入场后 15 分钟，到期市价平。
 time_stop:
   after_minutes: 0
-  max_hold_minutes: 10
+  max_hold_minutes: 15
 
 ranking_exit:
   no_position: remove_from_watchlist

@@ -13,7 +13,7 @@ import {
 
 const API = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
 
-type ProfileId = "short" | "wave" | "pullback";
+type ProfileId = "short" | "wave" | "pullback" | "scalp_a" | "scalp_b" | "scalp_c";
 
 type Dashboard = {
   banner: {
@@ -227,16 +227,27 @@ function clock(iso: string | null | undefined): string {
 }
 
 const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
-  short: { name: "空A·5m", hint: "反弹 1.5% 开空 · 止盈 0.8% · 止损 1.5% · 持有 5m" },
-  wave: { name: "空B·10m", hint: "反弹 2% 开空 · 止盈 1% · 止损 2% · 持有 10m" },
-  pullback: { name: "空C·15m", hint: "反弹 2.5% 开空 · 止盈 1.5% · 止损 3% · 持有 15m" },
+  short: { name: "短线", hint: "回踩 2.5% 开多 · 止盈 1.5% · 持有 15m" },
+  wave: { name: "波差", hint: "回踩 2.5% 开多 · 最多 2 档 · 持有 15m" },
+  pullback: { name: "回踩", hint: "回踩 3% 开多 · 止盈 2% · 持有 15m" },
+  scalp_a: { name: "空A·5m", hint: "反弹 1.5% 开空 · 止盈 0.8% · 止损 1.5% · 持有 5m" },
+  scalp_b: { name: "空B·10m", hint: "反弹 2% 开空 · 止盈 1% · 止损 2% · 持有 10m" },
+  scalp_c: { name: "空C·15m", hint: "反弹 2.5% 开空 · 止盈 1.5% · 止损 3% · 持有 15m" },
 };
 
-const FALLBACK_PROFILES = [
-  { id: "short", label: "空A·5m", title: "OKX · 空A·5m", subtitle: PROFILE_META.short.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
-  { id: "wave", label: "空B·10m", title: "OKX · 空B·10m", subtitle: PROFILE_META.wave.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
-  { id: "pullback", label: "空C·15m", title: "OKX · 空C·15m", subtitle: PROFILE_META.pullback.hint, currentEquity: "1000", pnlAmount: "0", pnlPct: "0", openPositions: 0, winRate: null as string | null, winCount: 0, closedCount: 0 },
-];
+const FALLBACK_PROFILES = (Object.keys(PROFILE_META) as ProfileId[]).map((id) => ({
+  id,
+  label: PROFILE_META[id].name,
+  title: `OKX · ${PROFILE_META[id].name}`,
+  subtitle: PROFILE_META[id].hint,
+  currentEquity: "1000",
+  pnlAmount: "0",
+  pnlPct: "0",
+  openPositions: 0,
+  winRate: null as string | null,
+  winCount: 0,
+  closedCount: 0,
+}));
 
 export default function Page() {
   const [data, setData] = useState<Dashboard | null>(null);
@@ -354,7 +365,7 @@ export default function Page() {
             <div className="min-w-0">
               <div className="flex items-baseline gap-2">
                 <span className="text-[15px] font-semibold tracking-wide">OKX</span>
-                <span className="text-[13px] text-muted">涨幅榜剥头皮做空</span>
+                <span className="text-[13px] text-muted">涨幅榜 DCA</span>
               </div>
             </div>
             <span className="hidden rounded-sm border border-warn/40 bg-warn/10 px-1.5 py-0.5 text-[11px] font-medium text-warn sm:inline">
@@ -403,7 +414,7 @@ export default function Page() {
       ) : null}
 
       <div className="space-y-3 px-4 py-3">
-        <nav className="flex gap-1 border-b border-line">
+        <nav className="flex gap-1 overflow-x-auto border-b border-line">
           {profiles.map((card) => {
             const id = card.id as ProfileId;
             const active = profile === id;
@@ -412,7 +423,7 @@ export default function Page() {
                 key={card.id}
                 type="button"
                 onClick={() => setProfile(id)}
-                className={`-mb-px flex min-w-[140px] items-end justify-between gap-4 border-b-2 px-3 py-2 text-left transition ${
+                className={`-mb-px flex min-w-[110px] flex-1 items-end justify-between gap-2 border-b-2 px-2 py-2 text-left transition ${
                   active ? "border-warn text-text" : "border-transparent text-muted hover:text-text"
                 }`}
               >
@@ -475,11 +486,11 @@ export default function Page() {
         )}
 
         <p className="text-[11px] leading-5 text-muted">
-          {profileHint}。只对前 {limit} 名开新空，掉出前 {holdLimit} 市价收手；TEST 币不交易。
-          相对均价回撤 {data?.banner.avgDrawdownPct || "2.00"}% 止损。
+          {profileHint}。只对前 {limit} 名开新仓，掉出前 {holdLimit} 市价收手；TEST 币不交易。
+          相对均价回撤 {data?.banner.avgDrawdownPct || "3.00"}% 止损。
           {data?.banner.trailEnabled === false || (data?.banner.trailMinLevels && data.banner.trailMinLevels > 10)
             ? " 止盈即平，不做移动止损。"
-            : ` 净利达标后移动止损 ${data?.banner.trailPct || "1.00"}%。`}
+            : ` 净利达标后移动止损 ${data?.banner.trailPct || "1.50"}%。`}
         </p>
 
         <section className="grid grid-cols-1 gap-3 xl:grid-cols-12">

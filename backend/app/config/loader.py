@@ -170,7 +170,16 @@ def _nested(raw: dict[str, Any], *keys: str, default: Any = None) -> Any:
     return cursor
 
 
-STRATEGY_PROFILES = ("short", "wave", "pullback")
+STRATEGY_PROFILES = ("short", "wave", "pullback", "scalp_a", "scalp_b", "scalp_c")
+
+PROFILE_DEFAULT_LABELS = {
+    "short": "短线",
+    "wave": "波差",
+    "pullback": "回踩",
+    "scalp_a": "空A·5m",
+    "scalp_b": "空B·10m",
+    "scalp_c": "空C·15m",
+}
 
 
 def load_strategy_config(path: str | Path, profile: str | None = None) -> StrategyConfig:
@@ -188,12 +197,7 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         raise ValueError(f"未知策略档本: {profile_id}")
     overlay = ((raw.get("strategies") or {}).get(profile_id) or {})
     profile_label = str(
-        overlay.get(
-            "label",
-            {"short": "空A·5m", "wave": "空B·10m", "pullback": "空C·15m"}.get(
-                profile_id, profile_id
-            ),
-        )
+        overlay.get("label", PROFILE_DEFAULT_LABELS.get(profile_id, profile_id))
     )
     margin_pct = str(
         overlay.get(
