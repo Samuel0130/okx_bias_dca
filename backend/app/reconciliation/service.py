@@ -19,6 +19,7 @@ from app.models.tables import (
     StrategyEvent,
     SystemEvent,
 )
+from app.strategy.state_machine import CycleStatus
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -75,6 +76,35 @@ class ReconciliationService:
                     continue
                 order.status = map_okx_state(str(remote.get("state") or "live"))
                 order.exchange_order_id = oid or order.exchange_order_id
+                # 本地周期已关掉但仍挂在交易所：必须撤掉，否则会成交成无主仓
+                cycle = None
+                if order.cycle_id:
+                    cycle = await session.get(StrategyCycle, order.cycle_id)
+                if cycle is None or cycle.status == CycleStatus.CLOSED.value:
+                    inst_id = str(remote.get("instId") or order.inst_id or "")
+                    if inst_id and (oid or cl):
+                        try:
+                            await self.client.cancel_order(
+                                inst_id,
+                                ord_id=oid or None,
+                                cl_ord_id=cl or None,
+                            )
+                            order.status = "CANCELED"
+                            tag = oid or cl
+                            notes.append(f"已撤销已关闭周期挂单 {tag}")
+                            session.add(
+                                StrategyEvent(
+                                    event="stale_order_canceled",
+                                    inst_id=inst_id,
+                                    cycle_id=order.cycle_id,
+                                    reason="对账发现已关闭周期仍有交易所挂单，已撤销",
+                                    payload_json=remote,
+                                )
+                            )
+                        except OkxApiError as exc:
+                            notes.append(
+                                f"撤销已关闭周期挂单失败 {oid or cl}: {exc.code} {exc.msg}"
+                            )
 
             active_cycles = (
                 await session.scalars(

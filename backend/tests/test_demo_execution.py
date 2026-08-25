@@ -424,3 +424,164 @@ async def test_cancel_entry_orders_refuses_when_status_unknown():
         row = (await session.scalars(select(Order))).one()
         assert row.status == "CANCEL_PENDING"
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cancel_entry_orders_refuses_when_still_live():
+    """撤单 API 成功但查单仍 live：不能当成已撤干净。"""
+    from sqlalchemy import select
+
+    from app.execution.demo_executor import DemoExecutor
+    from app.models.tables import Base, Order, StrategyCycle, StrategyLedger
+    from app.strategy.state_machine import CycleStatus
+    from tests.conftest import demo_config
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        ledger = StrategyLedger(
+            name="short",
+            initial_equity=D("1000"),
+            current_equity=D("1000"),
+            available_equity=D("1000"),
+            peak_equity=D("1000"),
+            started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        )
+        session.add(ledger)
+        await session.flush()
+        cycle = StrategyCycle(
+            short_id="TEST04",
+            ledger_id=ledger.id,
+            inst_id="CRO-USDT-SWAP",
+            status=CycleStatus.ENTRY_PENDING.value,
+            position_contracts=D("0"),
+            anchor_price=D("0.06"),
+            wave_gap_pct=D("2"),
+            max_levels=1,
+            calculation_mode="geometric",
+            sizing_mode="equity_margin_pct",
+            take_profit_mode="net_profit",
+            config_snapshot_json={},
+            started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        )
+        session.add(cycle)
+        await session.flush()
+        session.add(
+            Order(
+                cycle_id=cycle.id,
+                inst_id=cycle.inst_id,
+                client_order_id="cl-open-4",
+                exchange_order_id="ex-4",
+                side="buy",
+                action="OPEN",
+                status="SUBMITTED",
+                target_sz=D("331"),
+            )
+        )
+        await session.flush()
+        client = _FakeCancelClient("live")
+        executor = DemoExecutor(client, demo_config())
+        safe = await executor.cancel_entry_orders(session, cycle)
+        assert safe is False
+        assert await executor.has_working_entry_orders(session, cycle) is True
+        row = (await session.scalars(select(Order))).one()
+        assert row.status == "SUBMITTED"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_cancels_pending_order_of_closed_cycle():
+    from app.reconciliation.service import ReconciliationService
+    from app.models.tables import Base, InstrumentGuard, Order, StrategyCycle, StrategyLedger
+    from app.strategy.state_machine import CycleStatus
+    from tests.conftest import demo_config
+
+    class FakeReconClient:
+        def __init__(self) -> None:
+            self.canceled: list[str] = []
+
+        async def get_account_config(self):
+            return {"posMode": "long_short_mode"}
+
+        async def get_pending_orders(self, inst_type="SWAP"):
+            return [
+                {
+                    "instId": "CRO-USDT-SWAP",
+                    "ordId": "stale-1",
+                    "clOrdId": "cl-stale",
+                    "state": "live",
+                }
+            ]
+
+        async def get_positions(self, inst_type="SWAP"):
+            return []
+
+        async def get_fills(self, inst_type="SWAP"):
+            return []
+
+        async def get_bills(self, **kwargs):
+            return []
+
+        async def cancel_order(self, inst_id, *, ord_id=None, cl_ord_id=None):
+            self.canceled.append(ord_id or cl_ord_id or "")
+            return [{}]
+
+        async def close_position(self, inst_id, mgn_mode, pos_side=None):
+            return [{}]
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        ledger = StrategyLedger(
+            name="short",
+            initial_equity=D("1000"),
+            current_equity=D("1000"),
+            available_equity=D("1000"),
+            peak_equity=D("1000"),
+            started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        )
+        session.add(ledger)
+        await session.flush()
+        cycle = StrategyCycle(
+            short_id="STALE1",
+            ledger_id=ledger.id,
+            inst_id="CRO-USDT-SWAP",
+            status=CycleStatus.CLOSED.value,
+            position_contracts=D("0"),
+            anchor_price=D("0.06"),
+            wave_gap_pct=D("2"),
+            max_levels=1,
+            calculation_mode="geometric",
+            sizing_mode="equity_margin_pct",
+            take_profit_mode="net_profit",
+            config_snapshot_json={},
+            started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+            closed_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+            close_reason="pullback_timeout",
+        )
+        session.add(cycle)
+        await session.flush()
+        session.add(
+            Order(
+                cycle_id=cycle.id,
+                inst_id=cycle.inst_id,
+                client_order_id="cl-stale",
+                exchange_order_id="stale-1",
+                side="buy",
+                action="OPEN",
+                status="SUBMITTED",
+                target_sz=D("10"),
+            )
+        )
+        await session.flush()
+        client = FakeReconClient()
+        config = demo_config().model_copy(update={"execution_phase": "demo_order"})
+        run = await ReconciliationService(client, config).run(session)
+        assert "stale-1" in client.canceled
+        assert run.status == "OK"
+        assert any("已关闭周期挂单" in n for n in (run.notes or "").split("; ") if n)
+    await engine.dispose()

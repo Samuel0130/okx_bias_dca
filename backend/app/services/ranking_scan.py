@@ -754,13 +754,13 @@ class RankingScanService:
             } and D(str(cycle.position_contracts)) == ZERO:
                 if self.executor is not None:
                     safe = await self.executor.cancel_entry_orders(session, cycle)
-                    if not safe:
+                    if not safe or await self.executor.has_working_entry_orders(session, cycle):
                         await self._event(
                             session,
                             "entry_cancel_already_filled",
                             inst_id=cycle.inst_id,
                             cycle_id=cycle.id,
-                            reason="撤销挂单时发现已成交，保留周期，禁止本地空关",
+                            reason="撤销挂单未完成或发现已成交，保留周期，禁止本地空关",
                             payload={"reason_code": intent.payload.get("reason_code")},
                         )
                         return created

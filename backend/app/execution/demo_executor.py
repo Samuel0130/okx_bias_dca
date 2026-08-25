@@ -38,6 +38,17 @@ def _close_side(pos_side: str) -> str:
     return "buy" if pos_side == "short" else "sell"
 
 
+_WORKING_ORDER_STATUSES = (
+    "CREATED",
+    "SUBMITTING",
+    "SUBMITTED",
+    "PARTIALLY_FILLED",
+    "UNKNOWN",
+    "LIVE",
+    "CANCEL_PENDING",
+)
+
+
 class DemoExecutor:
     """幂等模拟盘执行器。API 成功只表示交易所接受请求，不代表成交。"""
 
@@ -71,24 +82,14 @@ class DemoExecutor:
         """撤销该周期未成交的开仓/加仓挂单。
 
         返回 True 表示交易所上已无该周期敞口，可以安全关掉本地周期。
-        若撤单时发现已经成交/部分成交，返回 False，禁止本地假装没仓。
+        若撤单时发现已经成交/部分成交，或撤完后仍 live，返回 False。
         """
         working = (
             await session.scalars(
                 select(Order).where(
                     Order.cycle_id == cycle.id,
                     Order.action.in_(["OPEN", "DCA", "TP"]),
-                    Order.status.in_(
-                        [
-                            "CREATED",
-                            "SUBMITTING",
-                            "SUBMITTED",
-                            "PARTIALLY_FILLED",
-                            "UNKNOWN",
-                            "LIVE",
-                            "CANCEL_PENDING",
-                        ]
-                    ),
+                    Order.status.in_(list(_WORKING_ORDER_STATUSES)),
                 )
             )
         ).all()
@@ -102,12 +103,28 @@ class DemoExecutor:
             cancel_ok = False
             try:
                 if order.exchange_order_id or order.client_order_id:
-                    await self.client.cancel_order(
+                    data = await self.client.cancel_order(
                         cycle.inst_id,
                         ord_id=order.exchange_order_id,
                         cl_ord_id=order.client_order_id,
                     )
-                    cancel_ok = True
+                    row = data[0] if data else {}
+                    # OKX：sCode=0 才算受理；缺省按成功兼容假客户端
+                    if str(row.get("sCode", "0")) in {"0", ""}:
+                        cancel_ok = True
+                    else:
+                        await _event(
+                            session,
+                            "entry_cancel_rejected",
+                            cycle.inst_id,
+                            cycle.id,
+                            str(row.get("sMsg") or row.get("sCode") or "撤单被拒"),
+                            {
+                                "clOrdId": order.client_order_id,
+                                "ordId": order.exchange_order_id,
+                                "sCode": row.get("sCode"),
+                            },
+                        )
                 else:
                     # 本地草稿从未送到交易所
                     order.status = "CANCELED"
@@ -140,6 +157,9 @@ class DemoExecutor:
                 safe = False
             if order.status in {"FILLED", "PARTIALLY_FILLED"} or D(str(order.filled_sz or "0")) > ZERO:
                 safe = False
+            # 仍挂在交易所上 = 不能空关本地周期
+            if order.status in _WORKING_ORDER_STATUSES:
+                safe = False
             await _event(
                 session,
                 "entry_order_canceled",
@@ -153,7 +173,31 @@ class DemoExecutor:
                     "safe": safe,
                 },
             )
+        # 再扫一遍：任何仍在途的开仓单都禁止空关
+        leftover = (
+            await session.scalars(
+                select(Order.id).where(
+                    Order.cycle_id == cycle.id,
+                    Order.action.in_(["OPEN", "DCA", "TP"]),
+                    Order.status.in_(list(_WORKING_ORDER_STATUSES)),
+                )
+            )
+        ).first()
+        if leftover is not None:
+            safe = False
         return safe
+
+    async def has_working_entry_orders(self, session: AsyncSession, cycle: StrategyCycle) -> bool:
+        row = (
+            await session.scalars(
+                select(Order.id).where(
+                    Order.cycle_id == cycle.id,
+                    Order.action.in_(["OPEN", "DCA", "TP"]),
+                    Order.status.in_(list(_WORKING_ORDER_STATUSES)),
+                )
+            )
+        ).first()
+        return row is not None
 
 
     async def ensure_ready(self, session: AsyncSession) -> tuple[bool, str]:
@@ -403,6 +447,16 @@ class DemoExecutor:
             return None
         # 平仓前先撤掉未成交的开仓/加仓挂单，否则 DCA 继续成交会留下无主仓位。
         await self.cancel_entry_orders(session, cycle)
+        if await self.has_working_entry_orders(session, cycle):
+            await _event(
+                session,
+                "order_blocked",
+                cycle.inst_id,
+                cycle.id,
+                "开仓/加仓挂单仍未撤销，推迟市价平仓，避免残留挂单成交",
+                {"action": "CLOSE", "close_reason": close_reason},
+            )
+            return None
         live_qty = D(str(cycle.position_contracts or "0"))
         if live_qty > ZERO:
             contracts = live_qty
