@@ -444,9 +444,17 @@ def test_skips_open_when_quote_volume_too_thin():
 
 def test_opens_when_quote_volume_meets_floor():
     engine = StrategyEngine(demo_config())
-    ranked = [_cand("BCH-USDT-SWAP", "20", quote_volume="1000000")]
+    ranked = [_cand("BCH-USDT-SWAP", "20", quote_volume="2000000")]
     intents = engine.on_ranking(ranked, [], {"BCH-USDT-SWAP": _inst("BCH-USDT-SWAP")}, Decimal("1000"), False, True)
     assert any(i.kind == IntentKind.CREATE_CYCLE for i in intents)
+
+
+def test_skips_open_when_quote_volume_between_old_and_new_floor():
+    """成交额门槛从 1M 提到 2M 后，原先刚好过线的 1M 币不再开仓。"""
+    engine = StrategyEngine(demo_config())
+    ranked = [_cand("BCH-USDT-SWAP", "20", quote_volume="1000000")]
+    intents = engine.on_ranking(ranked, [], {"BCH-USDT-SWAP": _inst("BCH-USDT-SWAP")}, Decimal("1000"), False, True)
+    assert not any(i.kind == IntentKind.CREATE_CYCLE for i in intents)
 
 
 def test_thin_existing_position_is_not_closed_for_volume():
