@@ -32,6 +32,7 @@ from app.ranking.engine import (
     estimate_quote_volume,
     is_excluded_inst,
     is_liquid_enough,
+    is_sane_change_24h,
     take_entry_slots,
     take_open_slots,
 )
@@ -52,7 +53,8 @@ UA = {"User-Agent": "okx-dca-backtest"}
 CACHE = Path(r"C:/Users/jinto/Desktop/okx_dca/data/backtest_week")
 OUT = Path(r"C:/Users/jinto/Desktop/okx_dca/data/week_backtest.json")
 CONFIG = Path(r"C:/Users/jinto/Desktop/okx_dca/config/strategy.demo.yaml")
-MIN_QUOTE = D("1000000")
+MIN_QUOTE = D("2000000")
+MAX_ABS_CHG = D("200")
 BAR_15 = 15 * 60 * 1000
 BAR_1 = 60 * 1000
 LIQ_PCT = D("10")  # 10x 逐仓大约 10% 穿仓
@@ -61,6 +63,12 @@ HOLD_RANK_N = 50
 OFFLINE = os.environ.get("BACKTEST_OFFLINE") == "1"
 _RATE = threading.Lock()
 _LAST_REQ = 0.0
+
+
+def _entry_ok(item: RankingCandidate) -> bool:
+    return is_liquid_enough(item.quote_volume_est, MIN_QUOTE) and is_sane_change_24h(
+        item.change_24h, MAX_ABS_CHG
+    )
 
 
 def rate_limit(min_interval: float = 0.08) -> None:
@@ -428,7 +436,7 @@ def load_market(start_ms: int, end_ms: int, quiet: bool = False) -> MarketCache:
     for n, ts_open in enumerate(stamps, start=1):
         ranked = ranking_at(ts_open, bars_15, instruments)
         rank_cache[ts_open] = ranked
-        liquid = [item for item in ranked if is_liquid_enough(item.quote_volume_est, MIN_QUOTE)]
+        liquid = [item for item in ranked if _entry_ok(item)]
         for item in liquid[:10]:
             needed.add(item.inst_id)
         if n % 50 == 0:
@@ -863,7 +871,7 @@ class WeekBacktest:
         last_px: dict[str, Decimal] = {}
         for n, ts_open in enumerate(stamps, start=1):
             ranked = rank_cache[ts_open]
-            liquid = [item for item in ranked if is_liquid_enough(item.quote_volume_est, MIN_QUOTE)]
+            liquid = [item for item in ranked if _entry_ok(item)]
             for item in ranked:
                 last_px[item.inst_id] = item.last
             scan_ms = ts_open + BAR_15
@@ -1002,7 +1010,9 @@ class WeekBacktest:
             "notes": [
                 "涨幅榜用已收盘 15m 的 close / 24h 前 close，成交额用过去 96 根 volCcy×最新价。",
                 "15m 收盘后才开仓，成交价用随后 1m 开盘或触及价，不用当根未收盘数据。",
-                "K 线内做多先看低点再看高点；不含资金费。",
+                "K 线内做多先看低点再看高点。",
+                "开平仓按配置扣 taker/maker 手续费；不含资金费（funding）。",
+                f"入场过滤：估算成交额≥{MIN_QUOTE} USDT，且 |24h涨跌幅|≤{MAX_ABS_CHG}%。",
             ],
             "profiles": profiles,
         }

@@ -14,6 +14,7 @@ from app.core.decimal_utils import D
 from app.core.scheduler_time import next_scan_at
 from app.core.settings import get_settings
 from app.exchange.okx_demo import OkxDemoClient
+from app.execution.bill_sync import sync_account_bills
 from app.execution.demo_executor import DemoExecutor
 from app.execution.fill_sync import ingest_fill
 from app.execution.order_state import map_okx_state
@@ -84,9 +85,7 @@ async def run_scan(services: list[RankingScanService]) -> None:
 
 
 async def poll_prices(services: list[RankingScanService], client: OkxDemoClient) -> None:
-    tickers = await client.get_tickers("SWAP")
-    marks = await client.get_mark_prices("SWAP")
-    mark_map = {row.get("instId"): D(row.get("markPx") or "0") for row in marks if row.get("instId")}
+    """价格轮询：全市场 ticker 可能较慢，必须有超时，且成交同步只做一次。"""
     factory = get_session_factory()
     async with factory() as session:
         active = (
@@ -95,18 +94,42 @@ async def poll_prices(services: list[RankingScanService], client: OkxDemoClient)
             )
         ).all()
         wanted = {row.inst_id for row in active}
-        prices = {}
-        mark_prices = {}
-        for ticker in tickers:
-            inst = ticker.get("instId")
-            if inst in wanted and ticker.get("last"):
-                prices[inst] = D(ticker["last"])
-                mark_prices[inst] = mark_map.get(inst) or prices[inst]
+    if not wanted:
+        return
+    try:
+        tickers, marks = await asyncio.wait_for(
+            asyncio.gather(client.get_tickers("SWAP"), client.get_mark_prices("SWAP")),
+            timeout=12.0,
+        )
+    except Exception as exc:
+        print(f"price_poll 拉行情失败: {exc}", flush=True)
+        return
+    mark_map = {row.get("instId"): D(row.get("markPx") or "0") for row in marks if row.get("instId")}
+    prices: dict = {}
+    mark_prices: dict = {}
+    for ticker in tickers:
+        inst = ticker.get("instId")
+        if inst in wanted and ticker.get("last"):
+            prices[inst] = D(ticker["last"])
+            mark_prices[inst] = mark_map.get(inst) or prices[inst]
     if not prices:
         return
+    # 成交/账单同步只跑一遍，避免 6 个账本各打一遍私有 API 把事件循环堵死。
+    async with factory() as session:
+        await services[0]._sync_exchange_fills(session)
+        try:
+            await sync_account_bills(session, client)
+        except Exception:
+            pass
+        await session.commit()
     for service in services:
-        async with factory() as session:
-            await service.apply_prices(session, prices, mark_prices)
+        try:
+            async with factory() as session:
+                await service.apply_prices(
+                    session, prices, mark_prices, sync_exchange=False
+                )
+        except Exception as exc:
+            print(f"{service.config.profile_label}: apply_prices 失败 {exc}", flush=True)
 
 
 async def main() -> None:
@@ -168,18 +191,33 @@ async def main() -> None:
 
     async def price_job() -> None:
         try:
-            await poll_prices(services, client)
-        except Exception:
-            pass
+            await asyncio.wait_for(poll_prices(services, client), timeout=25.0)
+        except Exception as exc:
+            print(f"price_poll 跳过/失败: {exc}", flush=True)
 
     first = next_scan_at(datetime.now(timezone.utc), base_config.execution_delay_seconds)
     scheduler.add_job(ranking_job, DateTrigger(run_date=first), id="ranking_scan")
-    scheduler.add_job(price_job, "interval", seconds=2, id="price_poll")
+    scheduler.add_job(
+        price_job,
+        "interval",
+        seconds=2,
+        id="price_poll",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=10,
+    )
 
     async def reconcile_job() -> None:
         await _periodic_reconcile(recon)
 
-    scheduler.add_job(reconcile_job, "interval", seconds=60, id="reconcile")
+    scheduler.add_job(
+        reconcile_job,
+        "interval",
+        seconds=60,
+        id="reconcile",
+        max_instances=1,
+        coalesce=True,
+    )
     scheduler.start()
     try:
         while True:

@@ -76,6 +76,37 @@ def test_ranking_top10_and_filters():
     assert all(x.settle_ccy == "USDT" for x in ranked)
 
 
+def test_rank_skips_absurd_change_24h():
+    crazy = RankingCandidate(
+        inst_id="ZBCN-USDT-SWAP",
+        last=D("1"),
+        open_24h=D("1"),
+        change_24h=D("3000000"),
+        vol_24h=D("1"),
+        vol_ccy_24h=D("1"),
+        quote_volume_est=D("50000000"),
+        ts_ms=1,
+        state="live",
+        settle_ccy="USDT",
+        inst_type="SWAP",
+    )
+    normal = RankingCandidate(
+        inst_id="BCH-USDT-SWAP",
+        last=D("1"),
+        open_24h=D("1"),
+        change_24h=D("12"),
+        vol_24h=D("1"),
+        vol_ccy_24h=D("1"),
+        quote_volume_est=D("5000000"),
+        ts_ms=1,
+        state="live",
+        settle_ccy="USDT",
+        inst_type="SWAP",
+    )
+    ranked = rank_candidates([crazy, normal], 10, min_quote_volume=D("1000000"))
+    assert [x.inst_id for x in ranked] == ["BCH-USDT-SWAP"]
+
+
 def test_rank_skips_thin_quote_volume():
     thin = RankingCandidate(
         inst_id="CHZ-USDT-SWAP",

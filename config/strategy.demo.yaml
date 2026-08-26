@@ -183,7 +183,9 @@ ranking:
   refresh_on_candle_close: true
   execution_delay_seconds: 3
   # 估算 24h 成交额低于该值（USDT）不开新仓，已有仓不因此平掉。
-  min_quote_volume_usdt: "1000000"
+  min_quote_volume_usdt: "2000000"
+  # 绝对值超过该值的 24h 涨跌幅视为脏数据（新上线/开盘价异常），不进开仓名次。
+  max_abs_change_24h_pct: "200"
 
 strategy:
   name: wave_dca
@@ -259,7 +261,8 @@ execution:
   # 代价是开仓吃 taker 费；五周回测市价仍全为正，合计约比限价少 5～7 个百分点。
   entry_order_type: market
   maker_fee_pct: "0.02"
-  max_slippage_pct: "0.50"
+  # 山寨市价回踩后常继续滑 1%+；0.50% 会把绝大多数合法入场拦成 order_blocked 刷屏。
+  max_slippage_pct: "2.00"
   max_quote_age_ms: 20000
   request_expiry_ms: 8000
 

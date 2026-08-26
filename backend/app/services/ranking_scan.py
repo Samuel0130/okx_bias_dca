@@ -35,6 +35,7 @@ from app.ranking.engine import (
     RankingCandidate,
     is_excluded_inst,
     is_liquid_enough,
+    is_sane_change_24h,
     rank_candidates,
     take_entry_slots,
     take_open_slots,
@@ -62,7 +63,6 @@ from app.models.tables import (
     StrategyLedger,
     WaveLevel,
 )
-from app.ranking.engine import rank_candidates
 from app.strategy.engine import CycleState, IntentKind, StrategyEngine
 from app.strategy.level_calculator import WaveLevelQuote
 from app.strategy.state_machine import CycleStatus
@@ -84,6 +84,9 @@ class RankingScanService:
 
     def _min_quote_volume(self) -> Decimal:
         return D(self.config.ranking_min_quote_volume_usdt)
+
+    def _max_abs_change(self) -> Decimal:
+        return D(self.config.ranking_max_abs_change_24h_pct)
 
     async def _liquidated_inst_ids(self, session: AsyncSession, ledger: StrategyLedger) -> set[str]:
         return await load_banned_inst_ids(
@@ -127,8 +130,14 @@ class RankingScanService:
         )
         await self._upsert_instruments(session, instruments)
         min_vol = self._min_quote_volume()
-        ordered = rank_candidates(candidates, 50)
-        liquid = [item for item in ordered if is_liquid_enough(item.quote_volume_est, min_vol)]
+        max_chg = self._max_abs_change()
+        ordered = rank_candidates(candidates, 50, max_abs_change_24h_pct=max_chg)
+        liquid = [
+            item
+            for item in ordered
+            if is_liquid_enough(item.quote_volume_est, min_vol)
+            and is_sane_change_24h(item.change_24h, max_chg)
+        ]
         entry = take_entry_slots(liquid, self.config.ranking_limit, self.config.ranking_skip)
         snapshot = RankingSnapshot(
             scanned_at=now,
@@ -271,9 +280,13 @@ class RankingScanService:
         await self._upsert_instruments(session, instruments)
         live = {item.inst_id: item for item in candidates}
         min_vol = self._min_quote_volume()
+        max_chg = self._max_abs_change()
         usable = [row for row in items if not is_excluded_inst(row.inst_id)]
         liquid_rows = [
-            row for row in usable if is_liquid_enough(D(str(row.quote_volume_est)), min_vol)
+            row
+            for row in usable
+            if is_liquid_enough(D(str(row.quote_volume_est)), min_vol)
+            and is_sane_change_24h(D(str(row.change_24h)), max_chg)
         ]
         hold_n = max(self.config.ranking_hold_limit, self.config.ranking_limit)
         control = await self._control(session)
@@ -312,14 +325,26 @@ class RankingScanService:
         ranked = _as_ranked(entry_rows)
         hold = _as_ranked(hold_rows)
         if not ranked:
-            ordered = rank_candidates(candidates, max(hold_n * 2, 20), min_quote_volume=min_vol)
+            ordered = rank_candidates(
+                candidates,
+                max(hold_n * 2, 20),
+                min_quote_volume=min_vol,
+                max_abs_change_24h_pct=max_chg,
+            )
             ranked = take_entry_slots(
                 ordered, self.config.ranking_limit, self.config.ranking_skip, banned
             )
             hold = take_open_slots(ordered, hold_n, banned)
-            raw_hold_ids = {item.inst_id for item in rank_candidates(candidates, hold_n)}
+            raw_hold_ids = {
+                item.inst_id
+                for item in rank_candidates(
+                    candidates, hold_n, max_abs_change_24h_pct=max_chg
+                )
+            }
         else:
-            live_raw = rank_candidates(candidates, hold_n)
+            live_raw = rank_candidates(
+                candidates, hold_n, max_abs_change_24h_pct=max_chg
+            )
             if live_raw:
                 raw_hold_ids = {item.inst_id for item in live_raw}
         cycles = await self._load_active_cycles(session)
@@ -350,13 +375,16 @@ class RankingScanService:
         session: AsyncSession,
         prices: dict[str, Decimal],
         marks: dict[str, Decimal] | None = None,
+        *,
+        sync_exchange: bool = True,
     ) -> None:
         marks = marks or prices
-        await self._sync_exchange_fills(session)
-        try:
-            await sync_account_bills(session, self.client)
-        except Exception:
-            pass
+        if sync_exchange:
+            await self._sync_exchange_fills(session)
+            try:
+                await sync_account_bills(session, self.client)
+            except Exception:
+                pass
         ledger = await self._ledger(session)
         instruments = {
             row.inst_id: {
@@ -1061,8 +1089,12 @@ class RankingScanService:
             key=lambda row: int(row.rank),
         )
         if min_quote is not None and min_quote > ZERO:
+            max_chg = self._max_abs_change()
             ordered = [
-                row for row in ordered if is_liquid_enough(D(str(row.quote_volume_est)), min_quote)
+                row
+                for row in ordered
+                if is_liquid_enough(D(str(row.quote_volume_est)), min_quote)
+                and is_sane_change_24h(D(str(row.change_24h)), max_chg)
             ]
         blocked = skip_ids or set()
         if blocked:

@@ -1,4 +1,5 @@
 .env
+serect.txt
 .env.local
 *.pyc
 __pycache__/

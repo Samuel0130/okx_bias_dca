@@ -45,6 +45,20 @@ def is_liquid_enough(quote_volume_est: Decimal, min_quote_volume: Decimal) -> bo
     return quote_volume_est >= min_quote_volume
 
 
+# 模拟盘偶发 open24h≈0 或新上线合约，会算出百万级「涨幅」并霸榜。
+# 超过该绝对值的 24h 涨跌幅视为脏数据，不参与开仓名次（持仓掉榜仍看原始榜）。
+DEFAULT_MAX_ABS_CHANGE_24H_PCT = Decimal("200")
+
+
+def is_sane_change_24h(
+    change_24h: Decimal,
+    max_abs_change_24h_pct: Decimal = DEFAULT_MAX_ABS_CHANGE_24H_PCT,
+) -> bool:
+    if max_abs_change_24h_pct <= ZERO:
+        return True
+    return abs(change_24h) <= max_abs_change_24h_pct
+
+
 def take_open_slots(items: list, limit: int, banned: set[str] | None = None) -> list:
     """跳过本策略已强平的币，把开仓/持仓名额让给后面的可交易币。"""
     blocked = banned or set()
@@ -89,8 +103,14 @@ def rank_candidates(
     candidates: list[RankingCandidate],
     limit: int,
     min_quote_volume: Decimal | None = None,
+    max_abs_change_24h_pct: Decimal | None = DEFAULT_MAX_ABS_CHANGE_24H_PCT,
 ) -> list[RankingCandidate]:
     min_vol = min_quote_volume if min_quote_volume is not None else ZERO
+    max_chg = (
+        max_abs_change_24h_pct
+        if max_abs_change_24h_pct is not None
+        else DEFAULT_MAX_ABS_CHANGE_24H_PCT
+    )
     valid = [
         item
         for item in candidates
@@ -99,6 +119,7 @@ def rank_candidates(
         and item.open_24h > ZERO
         and not is_excluded_inst(item.inst_id)
         and is_liquid_enough(item.quote_volume_est, min_vol)
+        and is_sane_change_24h(item.change_24h, max_chg)
     ]
     ordered = sorted(valid, key=lambda item: item.change_24h, reverse=True)
     return ordered[:limit]

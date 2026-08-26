@@ -71,6 +71,7 @@ class StrategyConfig(BaseModel):
     ranking_hold_limit: int = 10
     ranking_refresh_on_candle_close: bool = True
     ranking_min_quote_volume_usdt: str = "1000000"
+    ranking_max_abs_change_24h_pct: str = "200"
     execution_delay_seconds: int = 3
 
     strategy_name: str = "wave_dca"
@@ -278,6 +279,9 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         ranking_min_quote_volume_usdt=str(
             _nested(raw, "ranking", "min_quote_volume_usdt", default="1000000")
         ),
+        ranking_max_abs_change_24h_pct=str(
+            _nested(raw, "ranking", "max_abs_change_24h_pct", default="200")
+        ),
         execution_delay_seconds=int(
             _nested(
                 raw,
@@ -426,5 +430,6 @@ def assert_decimal_fields(config: StrategyConfig) -> None:
         config.stop_loss_after_last_level_pct,
         config.stop_loss_max_avg_drawdown_pct,
         config.ranking_min_quote_volume_usdt,
+        config.ranking_max_abs_change_24h_pct,
     ):
         D(field)
