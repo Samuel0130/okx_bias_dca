@@ -47,7 +47,7 @@ def test_short_profile_is_single_level():
     assert config.margin_pct_per_level == "2.00"
     assert config.ranking_min_quote_volume_usdt == "2000000"
     assert config.ranking_max_abs_change_24h_pct == "200"
-    assert config.max_slippage_pct == "2.00"
+    assert config.max_slippage_pct == "5.00"
     assert config.skip_after_liquidation is True
 
 

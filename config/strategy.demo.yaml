@@ -261,8 +261,8 @@ execution:
   # 代价是开仓吃 taker 费；五周回测市价仍全为正，合计约比限价少 5～7 个百分点。
   entry_order_type: market
   maker_fee_pct: "0.02"
-  # 山寨市价回踩后常继续滑 1%+；0.50% 会把绝大多数合法入场拦成 order_blocked 刷屏。
-  max_slippage_pct: "2.00"
+  # 山寨市价回踩后常继续滑；过严会把合法入场拦成 order_blocked 刷屏。
+  max_slippage_pct: "5.00"
   max_quote_age_ms: 20000
   request_expiry_ms: 8000
 
