@@ -218,6 +218,14 @@ docker compose down
 
 ---
 
+## 运维记录
+
+事故复盘、CI 部署闸门说明见 [`docs/INCIDENTS.md`](docs/INCIDENTS.md)。
+
+生产部署要求交易所 **无挂单、无持仓**（`deploy/remote/deploy.sh` 会在部署前检查）。
+
+---
+
 ## 目录结构
 
 ```
