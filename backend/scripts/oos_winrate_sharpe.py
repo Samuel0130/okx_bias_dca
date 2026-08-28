@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from backtest_week import MAX_ABS_CHG, MIN_QUOTE, WeekBacktest, load_market, resolve_window
+from backtest_week import MAX_ABS_CHG, MIN_QUOTE, SLIPPAGE_PCT, WeekBacktest, load_market, resolve_window
 
 WEEKS = [
     ("07-17", "2026-07-24 18:15"),
@@ -47,8 +47,15 @@ def sharpe(rets: list[float], periods_per_year: float = 365.0) -> float | None:
 
 
 def main() -> None:
+    from app.config.loader import load_strategy_config
+    from pathlib import Path
+
+    gate = load_strategy_config(
+        Path(__file__).resolve().parents[2] / "config" / "strategy.demo.yaml", "short"
+    ).max_slippage_pct
     print("=== 严格 OOS：07-17 / 07-24（未参与调参）===")
     print(f"过滤: min_quote={MIN_QUOTE} USDT, max_|chg|={MAX_ABS_CHG}%")
+    print(f"滑点: 市价开平仓固定不利 {SLIPPAGE_PCT}%；闸门 max_slippage_pct={gate}%（对齐线上）")
     print("费用: 开平仓扣 taker/maker；不含资金费 funding")
     print()
     print(

@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.config.loader import STRATEGY_PROFILES, load_strategy_config
-from app.core.decimal_utils import D, ONE, ZERO
+from app.core.decimal_utils import D, ONE, ZERO, pct_to_ratio
 from app.ranking.engine import (
     RankingCandidate,
     change_24h_pct,
@@ -55,6 +55,8 @@ OUT = Path(r"C:/Users/jinto/Desktop/okx_dca/data/week_backtest.json")
 CONFIG = Path(r"C:/Users/jinto/Desktop/okx_dca/config/strategy.demo.yaml")
 MIN_QUOTE = D("2000000")
 MAX_ABS_CHG = D("200")
+# 市价成交的固定不利滑点（%）。0 = 关闭。与线上「最多允许多偏」的闸门分开。
+SLIPPAGE_PCT = D(os.environ.get("BACKTEST_SLIPPAGE_PCT", "3"))
 BAR_15 = 15 * 60 * 1000
 BAR_1 = 60 * 1000
 LIQ_PCT = D("10")  # 10x 逐仓大约 10% 穿仓
@@ -69,6 +71,27 @@ def _entry_ok(item: RankingCandidate) -> bool:
     return is_liquid_enough(item.quote_volume_est, MIN_QUOTE) and is_sane_change_24h(
         item.change_24h, MAX_ABS_CHG
     )
+
+
+def within_entry_gate(last: Decimal, trigger: Decimal, max_slippage_pct: Decimal) -> bool:
+    """对齐线上 can_submit_market 的触发价偏离检查。"""
+    if max_slippage_pct <= ZERO or trigger <= ZERO or last <= ZERO:
+        return True
+    return abs(last - trigger) / trigger <= pct_to_ratio(max_slippage_pct)
+
+
+def adverse_buy(px: Decimal, slip_pct: Decimal = SLIPPAGE_PCT) -> Decimal:
+    """做多开仓：买贵。"""
+    if slip_pct <= ZERO or px <= ZERO:
+        return px
+    return px * (ONE + pct_to_ratio(slip_pct))
+
+
+def adverse_sell(px: Decimal, slip_pct: Decimal = SLIPPAGE_PCT) -> Decimal:
+    """做多平仓：卖便宜。"""
+    if slip_pct <= ZERO or px <= ZERO:
+        return px
+    return px * (ONE - pct_to_ratio(slip_pct))
 
 
 def rate_limit(min_interval: float = 0.08) -> None:
@@ -678,7 +701,20 @@ class WeekBacktest:
             if contracts <= ZERO or intent.payload.get("rejected"):
                 ledger.pending_entry.pop(cycle_id, None)
                 continue
-            self._fill(ledger, cycle, level, contracts, px, ts)
+            fill_px = px
+            if ledger.config.entry_order_type != "limit":
+                target = D(
+                    intent.payload.get("target_price")
+                    or intent.payload.get("anchor_price")
+                    or str(px)
+                )
+                if not within_entry_gate(
+                    px, target, D(ledger.config.max_slippage_pct)
+                ):
+                    # 与线上 order_blocked 相同：本根不成交，下根再试。
+                    continue
+                fill_px = adverse_buy(px)
+            self._fill(ledger, cycle, level, contracts, fill_px, ts)
             ledger.pending_entry.pop(cycle_id, None)
 
     def _entry_fill(
@@ -692,7 +728,13 @@ class WeekBacktest:
         if ledger.config.entry_order_type == "limit":
             return limit_buy_fill(opened, low, target)
         px = fill_px_for_buy(opened, low, target)
-        return None if px is None else (px, False)
+        if px is None:
+            return None
+        # 闸门看「当时市价相对触发价」：跳空用开盘价，触价用成交候选价。
+        ref = opened if opened <= target else px
+        if not within_entry_gate(ref, target, D(ledger.config.max_slippage_pct)):
+            return None
+        return adverse_buy(px), False
 
     def _fill(
         self,
@@ -720,6 +762,7 @@ class WeekBacktest:
     def _close(self, ledger: LedgerSim, cycle: CycleState, px: Decimal, ts: int, reason: str) -> None:
         if cycle.status == CycleStatus.CLOSED:
             return
+        px = adverse_sell(px)
         inst = self.instruments.get(cycle.inst_id)
         pnl = ZERO
         fee = ZERO
@@ -1013,6 +1056,8 @@ class WeekBacktest:
                 "K 线内做多先看低点再看高点。",
                 "开平仓按配置扣 taker/maker 手续费；不含资金费（funding）。",
                 f"入场过滤：估算成交额≥{MIN_QUOTE} USDT，且 |24h涨跌幅|≤{MAX_ABS_CHG}%。",
+                f"市价开平仓另加固定不利滑点 {SLIPPAGE_PCT}%；"
+                "相对触发价偏离超过策略 max_slippage_pct 则本根不成交（对齐线上闸门）。",
             ],
             "profiles": profiles,
         }

@@ -6,7 +6,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.decimal_utils import D, ZERO
+from app.core.decimal_utils import D, ZERO, pct_to_ratio
 from app.execution.order_state import map_okx_state
 from app.models.tables import Fill, InstrumentMetadata, Order, StrategyCycle, StrategyLedger, WaveLevel
 from app.strategy.direction import is_short, trade_side
@@ -14,11 +14,33 @@ from app.strategy.liquidation import FORCED_CLOSE, keep_forced_close, remember_f
 from app.strategy.state_machine import CycleStatus
 
 
+# 与 execution.max_slippage_pct 对齐：成交价偏离标记价超过此值时，仓位记账用标记价。
+MAX_FILL_MARK_DEVIATION_PCT = D("5")
+
+
 def parse_fill_time(raw: str | int | None) -> datetime:
     if raw is None or raw == "":
         return datetime.now(timezone.utc)
     ms = int(raw)
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+
+
+def resolve_fill_price_for_position(
+    payload: dict,
+    *,
+    max_deviation_pct: Decimal = MAX_FILL_MARK_DEVIATION_PCT,
+) -> tuple[Decimal, bool]:
+    """返回用于本地持仓记账的价格；偏离过大时用标记价，避免止损/强平线算错。"""
+    fill_px = D(payload.get("fillPx") or payload.get("px") or "0")
+    if fill_px <= ZERO:
+        return fill_px, False
+    mark_px = D(payload.get("fillMarkPx") or payload.get("fillIdxPx") or "0")
+    if mark_px <= ZERO:
+        return fill_px, False
+    deviation = abs(fill_px - mark_px) / mark_px
+    if max_deviation_pct > ZERO and deviation > pct_to_ratio(max_deviation_pct):
+        return mark_px, True
+    return fill_px, False
 
 
 async def ingest_fill(session: AsyncSession, payload: dict) -> Fill | None:
@@ -283,24 +305,28 @@ async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
     if order.action in {"OPEN", "DCA"} and order.level_id:
         level = await session.get(WaveLevel, order.level_id)
         if level is not None:
+            raw = fill.raw_response_json if isinstance(fill.raw_response_json, dict) else {}
+            position_px, _ = resolve_fill_price_for_position(raw)
+            if position_px <= ZERO:
+                position_px = fill.price
             prev = D(str(cycle.position_contracts))
             cycle.position_contracts = prev + fill.size
             cycle.total_fee = D(str(cycle.total_fee)) + fill.fee
             if prev <= ZERO or cycle.average_price is None:
-                cycle.average_price = fill.price
+                cycle.average_price = position_px
             else:
                 cycle.average_price = (
-                    D(str(cycle.average_price)) * prev + fill.price * fill.size
+                    D(str(cycle.average_price)) * prev + position_px * fill.size
                 ) / D(str(cycle.position_contracts))
             level.filled_contracts = D(str(level.filled_contracts)) + fill.size
-            level.trigger_price = fill.price
+            level.trigger_price = position_px
             level.fill_avg_price = (
-                fill.price
+                position_px
                 if level.fill_avg_price is None
                 else (
                     (
                         D(str(level.fill_avg_price)) * (D(str(level.filled_contracts)) - fill.size)
-                        + fill.price * fill.size
+                        + position_px * fill.size
                     )
                     / D(str(level.filled_contracts))
                 )

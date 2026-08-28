@@ -3,7 +3,12 @@ from decimal import Decimal
 
 from app.core.decimal_utils import D, ZERO
 from app.exchange.base import ExchangeClient
-from app.ranking.engine import RankingCandidate, change_24h_pct, estimate_quote_volume
+from app.ranking.engine import (
+    RankingCandidate,
+    change_24h_pct,
+    estimate_quote_volume,
+    is_tradeable_instrument,
+)
 
 
 def parse_ticker(
@@ -53,6 +58,7 @@ async def collect_candidates(
         if item.get("instType") == inst_type
         and item.get("settleCcy") == settle_ccy
         and item.get("state") == "live"
+        and is_tradeable_instrument(item)
     }
     tickers = await client.get_tickers(inst_type)
     candidates: list[RankingCandidate] = []

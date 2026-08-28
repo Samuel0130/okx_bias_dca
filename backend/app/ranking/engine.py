@@ -31,6 +31,29 @@ def is_excluded_inst(inst_id: str) -> bool:
     return base.startswith("TEST")
 
 
+# 预上市/预报价合约成交价可与标记价严重偏离（如 LIT fillPx≈25 vs mark≈8），禁止交易。
+BLOCKED_OPEN_TYPES = frozenset({"pre_quote"})
+
+
+def is_tradable_open_type(open_type: str | None) -> bool:
+    if not open_type:
+        return True
+    return open_type not in BLOCKED_OPEN_TYPES
+
+
+def is_tradeable_instrument(instrument: dict) -> bool:
+    inst_id = str(instrument.get("instId") or "")
+    return (
+        not is_excluded_inst(inst_id)
+        and is_tradable_open_type(instrument.get("openType"))
+        and is_tradable_usdt_swap(
+            str(instrument.get("instType") or ""),
+            str(instrument.get("settleCcy") or ""),
+            str(instrument.get("state") or ""),
+        )
+    )
+
+
 def is_tradable_usdt_swap(
     inst_type: str,
     settle_ccy: str,

@@ -36,6 +36,8 @@ from app.ranking.engine import (
     is_excluded_inst,
     is_liquid_enough,
     is_sane_change_24h,
+    is_tradeable_instrument,
+    is_tradable_open_type,
     rank_candidates,
     take_entry_slots,
     take_open_slots,
@@ -278,10 +280,14 @@ class RankingScanService:
             self.config.settle_currency,
         )
         await self._upsert_instruments(session, instruments)
-        live = {item.inst_id: item for item in candidates}
+        tradeable_ids = {inst_id for inst_id, inst in instruments.items() if is_tradeable_instrument(inst)}
         min_vol = self._min_quote_volume()
         max_chg = self._max_abs_change()
-        usable = [row for row in items if not is_excluded_inst(row.inst_id)]
+        usable = [
+            row
+            for row in items
+            if not is_excluded_inst(row.inst_id) and row.inst_id in tradeable_ids
+        ]
         liquid_rows = [
             row
             for row in usable
@@ -297,6 +303,7 @@ class RankingScanService:
             liquid_rows, self.config.ranking_limit, self.config.ranking_skip, banned
         )
         raw_hold_ids = {row.inst_id for row in usable[:hold_n]}
+        live = {item.inst_id: item for item in candidates}
 
         def _as_ranked(rows) -> list[RankingCandidate]:
             out: list[RankingCandidate] = []
@@ -1099,7 +1106,19 @@ class RankingScanService:
         blocked = skip_ids or set()
         if blocked:
             ordered = [row for row in ordered if row.inst_id not in blocked]
+        blocked_open = await self._blocked_open_type_inst_ids(session)
+        if blocked_open:
+            ordered = [row for row in ordered if row.inst_id not in blocked_open]
         return {row.inst_id: idx for idx, row in enumerate(ordered, start=1)}
+
+    async def _blocked_open_type_inst_ids(self, session: AsyncSession) -> set[str]:
+        rows = (await session.scalars(select(InstrumentMetadata))).all()
+        out: set[str] = set()
+        for row in rows:
+            raw = row.raw_json if isinstance(row.raw_json, dict) else {}
+            if not is_tradable_open_type(raw.get("openType")):
+                out.add(row.inst_id)
+        return out
 
     async def _cycle_state(
         self,

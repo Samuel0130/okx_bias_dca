@@ -7,7 +7,7 @@ from app.core.decimal_utils import D, quantize_to_step
 from app.core.scheduler_time import next_scan_at
 from app.execution.client_order_id import make_cl_ord_id
 from app.metrics.calculator import drawdown, max_drawdown, profit_factor, win_rate
-from app.ranking.engine import RankingCandidate, change_24h_pct, rank_candidates, take_open_slots
+from app.ranking.engine import RankingCandidate, change_24h_pct, rank_candidates, take_open_slots, is_tradeable_instrument
 from app.strategy.contract_size import InstrumentSpec, contracts_from_notional
 from app.strategy.level_calculator import (
     build_wave_levels,
@@ -105,6 +105,27 @@ def test_rank_skips_absurd_change_24h():
     )
     ranked = rank_candidates([crazy, normal], 10, min_quote_volume=D("1000000"))
     assert [x.inst_id for x in ranked] == ["BCH-USDT-SWAP"]
+
+
+def test_collect_skips_pre_quote_instruments():
+    instruments = [
+        {
+            "instId": "LIT-USDT-SWAP",
+            "instType": "SWAP",
+            "settleCcy": "USDT",
+            "state": "live",
+            "openType": "pre_quote",
+        },
+        {
+            "instId": "BTC-USDT-SWAP",
+            "instType": "SWAP",
+            "settleCcy": "USDT",
+            "state": "live",
+            "openType": "",
+        },
+    ]
+    tradeable = {item["instId"] for item in instruments if is_tradeable_instrument(item)}
+    assert tradeable == {"BTC-USDT-SWAP"}
 
 
 def test_rank_skips_thin_quote_volume():
