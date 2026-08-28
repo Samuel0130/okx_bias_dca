@@ -1,3 +1,4 @@
+import time
 from datetime import datetime, timezone
 
 import pytest
@@ -584,4 +585,173 @@ async def test_reconcile_cancels_pending_order_of_closed_cycle():
         assert "stale-1" in client.canceled
         assert run.status == "OK"
         assert any("已关闭周期挂单" in n for n in (run.notes or "").split("; ") if n)
+    await engine.dispose()
+
+
+class _FakeCloseClient:
+    def __init__(self, *, reject_scode: str | None = None) -> None:
+        self.reject_scode = reject_scode
+        self.placed: list[dict] = []
+        self.closed: list[tuple[str, str, str | None]] = []
+
+    async def place_order(self, body):
+        self.placed.append(body)
+        if self.reject_scode:
+            return [{"sCode": self.reject_scode, "sMsg": "Order quantity must be a multiple of the lot size."}]
+        return [{"sCode": "0", "ordId": "close-1"}]
+
+    async def close_position(self, inst_id, mgn_mode, pos_side=None):
+        self.closed.append((inst_id, mgn_mode, pos_side))
+        return [{}]
+
+    async def cancel_order(self, inst_id, *, ord_id=None, cl_ord_id=None):
+        return [{}]
+
+    async def get_order(self, inst_id, *, ord_id=None, cl_ord_id=None):
+        return None
+
+
+async def _close_cycle_fixture(session, *, position: str, inst_id: str = "H-USDT-SWAP"):
+    from app.models.tables import ControlState, InstrumentMetadata, StrategyCycle, StrategyLedger
+    from app.strategy.state_machine import CycleStatus
+
+    session.add(
+        ControlState(
+            id="global",
+            strategy_ready=True,
+            ws_connected=True,
+            pause_all=False,
+        )
+    )
+    session.add(
+        InstrumentMetadata(
+            inst_id=inst_id,
+            inst_type="SWAP",
+            base_ccy="H",
+            quote_ccy="USDT",
+            settle_ccy="USDT",
+            lot_sz="0.1",
+            min_sz="0.1",
+            tick_sz="0.00001",
+            state="live",
+        )
+    )
+    ledger = StrategyLedger(
+        name="pullback",
+        initial_equity=D("1000"),
+        current_equity=D("1000"),
+        available_equity=D("1000"),
+        peak_equity=D("1000"),
+        started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+    )
+    session.add(ledger)
+    await session.flush()
+    cycle = StrategyCycle(
+        short_id="E27479",
+        ledger_id=ledger.id,
+        inst_id=inst_id,
+        status=CycleStatus.OPEN.value,
+        position_contracts=D(position),
+        anchor_price=D("0.05"),
+        wave_gap_pct=D("2"),
+        max_levels=1,
+        calculation_mode="geometric",
+        sizing_mode="equity_margin_pct",
+        take_profit_mode="net_profit",
+        config_snapshot_json={},
+        started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+    )
+    session.add(cycle)
+    await session.flush()
+    return cycle
+
+
+@pytest.mark.asyncio
+async def test_close_cycle_quantizes_sz_to_lot():
+    from app.execution.demo_executor import DemoExecutor
+    from app.models.tables import Base
+    from tests.conftest import demo_config
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        cycle = await _close_cycle_fixture(session, position="292.899999999999977")
+        client = _FakeCloseClient()
+        executor = DemoExecutor(client, demo_config())
+        now_ms = int(time.time() * 1000)
+        quote = QuoteGuard(last=D("0.05"), bid=D("0.049"), ask=D("0.051"), ts_ms=now_ms, trigger_price=D("0.05"))
+        order = await executor.close_cycle(
+            session, cycle, D("292.899999999999977"), quote, close_reason="max_hold"
+        )
+        assert order is not None
+        assert order.status == "SUBMITTED"
+        assert client.placed[0]["sz"] == "292.9"
+        assert cycle.status == "CLOSING"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_close_cycle_falls_back_to_close_position_on_lot_reject():
+    from app.execution.demo_executor import DemoExecutor
+    from app.models.tables import Base
+    from tests.conftest import demo_config
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        cycle = await _close_cycle_fixture(session, position="292.9")
+        client = _FakeCloseClient(reject_scode="51121")
+        executor = DemoExecutor(client, demo_config())
+        now_ms = int(time.time() * 1000)
+        quote = QuoteGuard(last=D("0.05"), bid=D("0.049"), ask=D("0.051"), ts_ms=now_ms, trigger_price=D("0.05"))
+        order = await executor.close_cycle(session, cycle, D("292.9"), quote, close_reason="max_hold")
+        assert order is not None
+        assert order.status == "SUBMITTED"
+        assert client.closed == [("H-USDT-SWAP", "isolated", "long")]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_close_cycle_uses_new_cl_ord_id_after_rejected():
+    from sqlalchemy import select
+
+    from app.execution.client_order_id import make_cl_ord_id
+    from app.execution.demo_executor import DemoExecutor
+    from app.models.tables import Base, Order
+    from tests.conftest import demo_config
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        cycle = await _close_cycle_fixture(session, position="292.9")
+        first_id = make_cl_ord_id(cycle.short_id, "MH", "CLOSE", 1)
+        session.add(
+            Order(
+                cycle_id=cycle.id,
+                inst_id=cycle.inst_id,
+                client_order_id=first_id,
+                side="sell",
+                action="CLOSE",
+                status="REJECTED",
+                target_sz=D("292.9"),
+                updated_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+            )
+        )
+        await session.flush()
+        client = _FakeCloseClient()
+        executor = DemoExecutor(client, demo_config())
+        now_ms = int(time.time() * 1000)
+        quote = QuoteGuard(last=D("0.05"), bid=D("0.049"), ask=D("0.051"), ts_ms=now_ms, trigger_price=D("0.05"))
+        order = await executor.close_cycle(session, cycle, D("292.9"), quote, close_reason="max_hold")
+        assert order is not None
+        assert order.client_order_id == make_cl_ord_id(cycle.short_id, "MH", "CLOSE", 2)
+        assert client.placed[0]["clOrdId"] == order.client_order_id
+        rows = (await session.scalars(select(Order).where(Order.action == "CLOSE"))).all()
+        assert len(rows) == 2
     await engine.dispose()

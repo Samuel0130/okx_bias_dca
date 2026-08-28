@@ -36,3 +36,27 @@ def quantize_to_step(value: Decimal, step: Decimal, mode: str = "floor") -> Deci
 
 def pct_to_ratio(pct: Decimal) -> Decimal:
     return pct / HUNDRED
+
+
+def _lot_decimal_places(lot_sz: Decimal) -> int:
+    text = format(lot_sz, "f")
+    if "." not in text:
+        return 0
+    return len(text.split(".", 1)[1].rstrip("0"))
+
+
+def format_contract_sz(contracts: Decimal, lot_sz: Decimal) -> tuple[Decimal, str]:
+    """按 lotSz 向下取整并格式化为 OKX sz 字符串，避免浮点尾数触发 51121。"""
+    if lot_sz <= ZERO:
+        raise ValueError("lot_sz 必须为正数")
+    qty = quantize_to_step(contracts, lot_sz, "floor")
+    dust = contracts - qty
+    # 本地仓位若因浮点累积差少一个 tick，仍应平掉整手。
+    if dust > ZERO and dust >= lot_sz * D("0.9999"):
+        qty += lot_sz
+    if qty <= ZERO:
+        return ZERO, "0"
+    places = _lot_decimal_places(lot_sz)
+    if places == 0:
+        return qty, format(qty.to_integral_value(rounding=ROUND_DOWN), "f")
+    return qty, format(qty, f".{places}f")

@@ -3,7 +3,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.core.decimal_utils import D, quantize_to_step
+from app.core.decimal_utils import D, format_contract_sz, quantize_to_step
 from app.core.scheduler_time import next_scan_at
 from app.execution.client_order_id import make_cl_ord_id
 from app.metrics.calculator import drawdown, max_drawdown, profit_factor, win_rate
@@ -298,6 +298,18 @@ def test_tick_and_lot_rounding():
     assert quantize_to_step(D("1.23456"), D("0.001"), "floor") == D("1.234")
     assert quantize_to_step(D("1.7"), D("1"), "floor") == D("1")
     assert quantize_to_step(D("1.23456"), D("0.001"), "nearest") == D("1.235")
+
+
+def test_format_contract_sz_avoids_float_tail():
+    qty, text = format_contract_sz(D("292.899999999999977"), D("0.1"))
+    assert qty == D("292.9")
+    assert text == "292.9"
+    qty2, text2 = format_contract_sz(D("292.9"), D("0.1"))
+    assert qty2 == D("292.9")
+    assert text2 == "292.9"
+    qty3, text3 = format_contract_sz(D("292.84"), D("0.1"))
+    assert qty3 == D("292.8")
+    assert text3 == "292.8"
 
 
 def test_min_size_reject():

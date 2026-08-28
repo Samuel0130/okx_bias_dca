@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timezone
 from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.loader import StrategyConfig
-from app.core.decimal_utils import D, ZERO
+from app.core.decimal_utils import D, ONE, ZERO, format_contract_sz
 from app.core.retry import with_backoff
 from app.exchange.base import ExchangeClient
 from app.exchange.errors import OkxApiError
@@ -20,7 +21,7 @@ from app.execution.guards import (
 )
 from app.execution.order_state import DO_NOT_REPLACE, decide_place, map_okx_state
 from app.market.service import utcnow
-from app.models.tables import ControlState, InstrumentGuard, Order, StrategyCycle, WaveLevel
+from app.models.tables import ControlState, InstrumentGuard, InstrumentMetadata, Order, StrategyCycle, WaveLevel
 from app.strategy.direction import trade_side
 from app.strategy.liquidation import keep_forced_close
 from app.strategy.state_machine import CycleStatus
@@ -37,6 +38,9 @@ def _open_side(pos_side: str) -> str:
 def _close_side(pos_side: str) -> str:
     return "buy" if pos_side == "short" else "sell"
 
+
+_CLOSE_RETRY_COOLDOWN_S = 3
+_LOT_SIZE_SCODE = "51121"
 
 _WORKING_ORDER_STATUSES = (
     "CREATED",
@@ -408,6 +412,81 @@ class DemoExecutor:
         )
         return order
 
+    async def _instrument_lot_sz(self, session: AsyncSession, inst_id: str) -> Decimal:
+        inst = await session.get(InstrumentMetadata, inst_id)
+        if inst is None or not inst.lot_sz:
+            return ONE
+        return D(inst.lot_sz)
+
+    async def _throttle_close_retry(self, session: AsyncSession, cycle_id: str) -> Order | None:
+        recent = await session.scalar(
+            select(Order)
+            .where(Order.cycle_id == cycle_id, Order.action == "CLOSE")
+            .order_by(Order.updated_at.desc())
+            .limit(1)
+        )
+        if recent is None or recent.status != "REJECTED":
+            return None
+        updated_at = recent.updated_at
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=timezone.utc)
+        age = (utcnow() - updated_at).total_seconds()
+        if age < _CLOSE_RETRY_COOLDOWN_S:
+            return recent
+        return None
+
+    async def _resolve_close_cl_ord_id(
+        self, session: AsyncSession, cycle: StrategyCycle, tag: str
+    ) -> tuple[str | None, Order | None]:
+        for attempt in range(1, 100):
+            cl_ord_id = make_cl_ord_id(cycle.short_id, tag, "CLOSE", attempt)
+            existing = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
+            if existing is None:
+                return cl_ord_id, None
+            if existing.status in DO_NOT_REPLACE:
+                return cl_ord_id, existing
+        return None, None
+
+    async def _fallback_close_position(
+        self,
+        session: AsyncSession,
+        cycle: StrategyCycle,
+        order: Order,
+        close_reason: str,
+        *,
+        why: str,
+    ) -> Order:
+        pos_side = _cycle_pos_side(cycle)
+        try:
+            data = await self.client.close_position(
+                cycle.inst_id,
+                self.config.margin_mode,
+                pos_side,
+            )
+        except Exception as exc:
+            await _event(
+                session,
+                "close_position_failed",
+                cycle.inst_id,
+                cycle.id,
+                str(exc),
+                {"action": "CLOSE", "close_reason": close_reason, "after": why},
+            )
+            return order
+        order.raw_response_json = {"fallback": "close_position", "response": data}
+        order.status = "SUBMITTED"
+        cycle.status = CycleStatus.CLOSING.value
+        cycle.close_reason = keep_forced_close(cycle.close_reason, close_reason)
+        await _event(
+            session,
+            "close_position_submitted",
+            cycle.inst_id,
+            cycle.id,
+            "市价平仓被拒后改用 close-position 接口",
+            {"action": "CLOSE", "close_reason": close_reason, "after": why},
+        )
+        return order
+
     async def close_cycle(
         self,
         session: AsyncSession,
@@ -428,11 +507,25 @@ class DemoExecutor:
             tag = "RK"
         elif close_reason == "time_stop":
             tag = "TS"
+        elif close_reason == "max_hold":
+            tag = "MH"
         else:
             tag = "TP"
-        cl_ord_id = make_cl_ord_id(cycle.short_id, tag, "CLOSE", 1)
-        existing = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
-        if existing and existing.status in DO_NOT_REPLACE:
+        throttled = await self._throttle_close_retry(session, cycle.id)
+        if throttled is not None:
+            return throttled
+        cl_ord_id, existing = await self._resolve_close_cl_ord_id(session, cycle, tag)
+        if cl_ord_id is None:
+            await _event(
+                session,
+                "order_blocked",
+                cycle.inst_id,
+                cycle.id,
+                "平仓 clOrdId 尝试次数耗尽",
+                {"action": "CLOSE", "close_reason": close_reason},
+            )
+            return None
+        if existing is not None and existing.status in DO_NOT_REPLACE:
             await self._refresh_remote(session, existing)
             return existing
         ok, why = can_submit_market(
@@ -470,9 +563,21 @@ class DemoExecutor:
                 {"action": "CLOSE", "close_reason": close_reason},
             )
             return None
+        lot_sz = await self._instrument_lot_sz(session, cycle.inst_id)
+        contracts, sz_text = format_contract_sz(contracts, lot_sz)
+        if contracts <= ZERO:
+            await _event(
+                session,
+                "order_blocked",
+                cycle.inst_id,
+                cycle.id,
+                f"取整后仓位低于 lotSz {lot_sz}，无法平仓",
+                {"action": "CLOSE", "close_reason": close_reason},
+            )
+            return None
         pos_side = _cycle_pos_side(cycle)
         close_side = _close_side(pos_side)
-        order = existing or Order(
+        order = Order(
             cycle_id=cycle.id,
             inst_id=cycle.inst_id,
             client_order_id=cl_ord_id,
@@ -483,10 +588,7 @@ class DemoExecutor:
             target_sz=contracts,
             status="SUBMITTING",
         )
-        if existing is None:
-            session.add(order)
-        else:
-            order.target_sz = contracts
+        session.add(order)
         cycle.close_reason = keep_forced_close(cycle.close_reason, close_reason)
         body = {
             "instId": cycle.inst_id,
@@ -494,7 +596,7 @@ class DemoExecutor:
             "side": close_side,
             "posSide": pos_side,
             "ordType": "market",
-            "sz": _sz(contracts),
+            "sz": sz_text,
             "reduceOnly": True,
             "clOrdId": cl_ord_id,
             "expTime": request_exp_time_ms(self.config.request_expiry_ms),
@@ -519,20 +621,28 @@ class DemoExecutor:
                 str(exc),
                 {"action": "CLOSE", "clOrdId": cl_ord_id, "close_reason": close_reason},
             )
-            # 平仓失败绝不能本地空关：交易所可能仍有仓。
+            if _response_scode(exc.payload) == _LOT_SIZE_SCODE or not exc.retryable:
+                return await self._fallback_close_position(
+                    session, cycle, order, close_reason, why=str(exc)
+                )
             return order
         row = data[0] if data else {}
         if str(row.get("sCode", "0")) not in {"0", ""}:
             order.status = "REJECTED"
             order.raw_response_json = row
+            msg = str(row.get("sMsg") or row.get("sCode") or "交易所拒单")
             await _event(
                 session,
                 "order_rejected",
                 cycle.inst_id,
                 cycle.id,
-                str(row.get("sMsg") or row.get("sCode") or "交易所拒单"),
+                msg,
                 {"action": "CLOSE", "clOrdId": cl_ord_id},
             )
+            if str(row.get("sCode") or "") == _LOT_SIZE_SCODE:
+                return await self._fallback_close_position(
+                    session, cycle, order, close_reason, why=msg
+                )
             return order
         order.exchange_order_id = row.get("ordId") or None
         order.status = "SUBMITTED"
@@ -632,6 +742,17 @@ class DemoExecutor:
 def _sz(contracts: Decimal) -> str:
     text = format(contracts, "f")
     return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _response_scode(payload: dict | None) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    if isinstance(data, list) and data:
+        code = data[0].get("sCode")
+        if code not in (None, ""):
+            return str(code)
+    return None
 
 
 def _new_order(cycle: StrategyCycle, level: WaveLevel | None, cl_ord_id: str, contracts: Decimal, action: str) -> Order:
