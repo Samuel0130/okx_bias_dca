@@ -279,7 +279,7 @@ export default function Page() {
 
   useEffect(() => {
     reload();
-    const id = setInterval(reload, 5000);
+    const id = setInterval(reload, 2000);
     return () => clearInterval(id);
   }, [profile]);
 
