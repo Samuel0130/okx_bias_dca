@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.core.decimal_utils import D
+from app.core.decimal_utils import D, ZERO
 from app.execution.fill_sync import MANUAL_FLATTEN, ingest_fill
 from app.models.tables import Base, Order, StrategyCycle, StrategyLedger
 from app.strategy.state_machine import CycleStatus
@@ -118,6 +118,36 @@ async def test_orphan_open_fill_with_zero_pnl_does_not_fabricate_cycle(session):
     )
     assert fill is not None
     assert fill.order_id is None
+    assert (
+        await session.scalar(select(StrategyCycle).where(StrategyCycle.close_reason == MANUAL_FLATTEN))
+    ) is None
+
+
+@pytest.mark.asyncio
+async def test_orphan_close_before_ledger_start_is_ignored(session):
+    ledger = await _ledger(session)
+    ledger.started_at = datetime(2026, 8, 30, 6, tzinfo=timezone.utc)
+    await session.flush()
+    fill = await ingest_fill(
+        session,
+        {
+            "tradeId": "old-band-close",
+            "instId": "BAND-USDT-SWAP",
+            "side": "buy",
+            "posSide": "short",
+            "fillSz": "100",
+            "fillPx": "0.5",
+            "fee": "-0.1",
+            "fillPnl": "-9.9",
+            "ts": str(int(datetime(2026, 8, 29, 12, tzinfo=timezone.utc).timestamp() * 1000)),
+        },
+    )
+    assert fill is not None
+    assert fill.order_id is None
+    await session.flush()
+    await session.refresh(ledger)
+    assert D(str(ledger.realized_pnl)) == ZERO
+    assert D(str(ledger.current_equity)) == D("1000")
     assert (
         await session.scalar(select(StrategyCycle).where(StrategyCycle.close_reason == MANUAL_FLATTEN))
     ) is None

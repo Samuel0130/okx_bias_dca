@@ -152,6 +152,11 @@ async def book_unmatched_close_fill(session: AsyncSession, fill: Fill) -> Strate
     ledger = await _resolve_ledger_for_orphan_fill(session, fill)
     if ledger is None:
         return None
+    started = _aware(ledger.started_at)
+    fill_time = _aware(fill.fill_time)
+    # 账本重置后：交易所历史成交仍会被同步进来，但不得打进新账本。
+    if started is not None and fill_time is not None and fill_time < started:
+        return None
     pos_side = str(fill.position_side or "long").lower()
     direction = "short" if pos_side == "short" else "long"
     short_id = uuid4().hex[:6].upper()
@@ -210,6 +215,7 @@ async def _resolve_ledger_for_orphan_fill(
     session: AsyncSession, fill: Fill
 ) -> StrategyLedger | None:
     pos_side = str(fill.position_side or "").lower()
+    fill_time = _aware(fill.fill_time)
     cycles = (
         await session.scalars(
             select(StrategyCycle)
@@ -217,17 +223,37 @@ async def _resolve_ledger_for_orphan_fill(
             .order_by(StrategyCycle.started_at.desc())
         )
     ).all()
+
+    def _ledger_covers(ledger: StrategyLedger | None) -> bool:
+        if ledger is None:
+            return False
+        started = _aware(ledger.started_at)
+        if started is not None and fill_time is not None and fill_time < started:
+            return False
+        return True
+
     for cycle in cycles:
         if pos_side and trade_side(cycle.direction) != pos_side:
             continue
         ledger = await session.get(StrategyLedger, cycle.ledger_id)
-        if ledger is not None:
+        if _ledger_covers(ledger):
             return ledger
     for cycle in cycles:
         ledger = await session.get(StrategyLedger, cycle.ledger_id)
-        if ledger is not None:
+        if _ledger_covers(ledger):
             return ledger
-    return await session.scalar(select(StrategyLedger).order_by(StrategyLedger.name.asc()).limit(1))
+    for ledger in (await session.scalars(select(StrategyLedger).order_by(StrategyLedger.name.asc()))).all():
+        if _ledger_covers(ledger):
+            return ledger
+    return None
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
 
 
 def _recompute_ledger_equity(ledger: StrategyLedger) -> None:
