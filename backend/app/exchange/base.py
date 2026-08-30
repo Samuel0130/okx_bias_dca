@@ -76,6 +76,16 @@ class ExchangeClient(ABC):
     async def get_fills(self, inst_type: str = "SWAP") -> list[dict[str, Any]]:
         raise NotImplementedError
 
+    async def get_fills_history(
+        self,
+        inst_type: str = "SWAP",
+        *,
+        inst_id: str | None = None,
+        after: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        return []
+
     async def get_bills(
         self,
         inst_type: str = "SWAP",

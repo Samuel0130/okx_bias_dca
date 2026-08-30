@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timezone
 from decimal import Decimal
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,13 +11,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.decimal_utils import D, ZERO, pct_to_ratio
 from app.execution.order_state import map_okx_state
 from app.models.tables import Fill, InstrumentMetadata, Order, StrategyCycle, StrategyLedger, WaveLevel
-from app.strategy.direction import is_short, trade_side, trade_side
+from app.strategy.direction import is_short, trade_side
 from app.strategy.liquidation import FORCED_CLOSE, keep_forced_close, remember_forced_close
 from app.strategy.state_machine import CycleStatus
 
 
 # 与 execution.max_slippage_pct 对齐：成交价偏离标记价超过此值时，仓位记账用标记价。
 MAX_FILL_MARK_DEVIATION_PCT = D("5")
+# 本地无对应仓位时的平仓入账（部署强平 / 无主仓市价平），不算交易所强平封禁。
+MANUAL_FLATTEN = "manual_flatten"
+
+
+def orphan_close_client_order_id(fill_id: str) -> str:
+    digest = hashlib.sha1(str(fill_id).encode("utf-8")).hexdigest()[:29]
+    return f"ORF{digest}"
 
 
 def parse_fill_time(raw: str | int | None) -> datetime:
@@ -92,14 +101,18 @@ async def ingest_fill(session: AsyncSession, payload: dict) -> Fill | None:
 
     if order is None:
         side = fill.side.lower()
+        remaining = fill.size
         if side == "sell" and fill.size > ZERO:
-            await reduce_open_positions(
+            remaining = await reduce_open_positions(
                 session, fill.inst_id, fill.size, fill.price, reason=FORCED_CLOSE, sides={"long"}
             )
         elif side == "buy" and fill.size > ZERO:
-            await reduce_open_positions(
+            remaining = await reduce_open_positions(
                 session, fill.inst_id, fill.size, fill.price, reason=FORCED_CLOSE, sides={"short"}
             )
+        # 本地无仓可扣：用交易所 fillPnl 记入账本，避免手动强平/无主仓平仓丢账。
+        if remaining >= fill.size and fill.realized_pnl != ZERO:
+            await book_unmatched_close_fill(session, fill)
         return fill
 
     if payload.get("accFillSz"):
@@ -119,6 +132,114 @@ async def ingest_fill(session: AsyncSession, payload: dict) -> Fill | None:
         order.status = "PARTIALLY_FILLED"
     await _touch_cycle(session, order, fill)
     return fill
+
+
+async def book_unmatched_close_fill(session: AsyncSession, fill: Fill) -> StrategyCycle | None:
+    """本地无对应仓位时，把交易所平仓盈亏记成一笔已关闭周期。"""
+    pnl = D(str(fill.realized_pnl or 0))
+    fee = abs(D(str(fill.fee or 0)))
+    if pnl == ZERO and fee == ZERO:
+        return None
+    if fill.order_id is not None:
+        return None
+    cl_ord_id = orphan_close_client_order_id(fill.fill_id)
+    existing_order = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
+    if existing_order is not None:
+        fill.order_id = existing_order.id
+        fill.client_order_id = cl_ord_id
+        return await session.get(StrategyCycle, existing_order.cycle_id) if existing_order.cycle_id else None
+
+    ledger = await _resolve_ledger_for_orphan_fill(session, fill)
+    if ledger is None:
+        return None
+    pos_side = str(fill.position_side or "long").lower()
+    direction = "short" if pos_side == "short" else "long"
+    short_id = uuid4().hex[:6].upper()
+    while await session.scalar(select(StrategyCycle.id).where(StrategyCycle.short_id == short_id)):
+        short_id = uuid4().hex[:6].upper()
+    when = fill.fill_time or datetime.now(timezone.utc)
+    cycle = StrategyCycle(
+        short_id=short_id,
+        ledger_id=ledger.id,
+        inst_id=fill.inst_id,
+        direction=direction,
+        status=CycleStatus.CLOSED.value,
+        position_contracts=ZERO,
+        average_price=fill.price if fill.price > ZERO else None,
+        anchor_price=fill.price if fill.price > ZERO else D("0"),
+        wave_gap_pct=ZERO,
+        max_levels=1,
+        calculation_mode="geometric",
+        sizing_mode="equity_margin_pct",
+        take_profit_mode="net_profit",
+        realized_pnl=pnl,
+        total_fee=fee,
+        close_reason=MANUAL_FLATTEN,
+        started_at=when,
+        closed_at=when,
+        config_snapshot_json={"source": "unmatched_close_fill", "fill_id": fill.fill_id},
+    )
+    session.add(cycle)
+    await session.flush()
+    order = Order(
+        cycle_id=cycle.id,
+        inst_id=fill.inst_id,
+        client_order_id=cl_ord_id,
+        exchange_order_id=fill.exchange_order_id,
+        side=str(fill.side or "").lower() or ("buy" if direction == "short" else "sell"),
+        position_side=pos_side,
+        action="CLOSE",
+        ord_type="market",
+        status="FILLED",
+        target_sz=fill.size,
+        filled_sz=fill.size,
+        avg_px=fill.price if fill.price > ZERO else None,
+        raw_response_json={"source": "unmatched_close_fill", "fill_id": fill.fill_id},
+    )
+    session.add(order)
+    await session.flush()
+    fill.order_id = order.id
+    fill.client_order_id = cl_ord_id
+    ledger.realized_pnl = D(str(ledger.realized_pnl or 0)) + pnl
+    ledger.total_fee = D(str(ledger.total_fee or 0)) + fee
+    _recompute_ledger_equity(ledger)
+    return cycle
+
+
+async def _resolve_ledger_for_orphan_fill(
+    session: AsyncSession, fill: Fill
+) -> StrategyLedger | None:
+    pos_side = str(fill.position_side or "").lower()
+    cycles = (
+        await session.scalars(
+            select(StrategyCycle)
+            .where(StrategyCycle.inst_id == fill.inst_id)
+            .order_by(StrategyCycle.started_at.desc())
+        )
+    ).all()
+    for cycle in cycles:
+        if pos_side and trade_side(cycle.direction) != pos_side:
+            continue
+        ledger = await session.get(StrategyLedger, cycle.ledger_id)
+        if ledger is not None:
+            return ledger
+    for cycle in cycles:
+        ledger = await session.get(StrategyLedger, cycle.ledger_id)
+        if ledger is not None:
+            return ledger
+    return await session.scalar(select(StrategyLedger).order_by(StrategyLedger.name.asc()).limit(1))
+
+
+def _recompute_ledger_equity(ledger: StrategyLedger) -> None:
+    liq = D(str(ledger.total_liquidation_fee or 0))
+    ledger.current_equity = (
+        D(str(ledger.initial_equity))
+        + D(str(ledger.realized_pnl))
+        + D(str(ledger.unrealized_pnl))
+        - D(str(ledger.total_fee))
+        - liq
+        + D(str(ledger.total_funding))
+    )
 
 
 async def reduce_open_longs(
@@ -411,6 +532,7 @@ async def _reduce_cycle(
         )
     ).all()
     closed_pnl = ZERO
+    reduced = ZERO
     short = is_short(cycle.direction)
     for level in levels:
         if leftover <= ZERO:
@@ -426,9 +548,13 @@ async def _reduce_cycle(
             closed_pnl += (price - avg) * take * unit
         level.filled_contracts = have - take
         leftover -= take
+        reduced += take
         if D(str(level.filled_contracts)) <= ZERO:
             level.status = "CLOSED"
             level.filled_contracts = ZERO
+    # 本地本来就没仓：不要误关 WATCHING / 误记强平封禁。
+    if reduced <= ZERO:
+        return leftover
     await _rebuild_cycle_position(session, cycle)
     cycle.realized_pnl = D(str(cycle.realized_pnl)) + closed_pnl
     ledger = await session.get(StrategyLedger, cycle.ledger_id)

@@ -209,6 +209,26 @@ class OkxDemoClient(ExchangeClient):
             private=True,
         )
 
+    async def get_fills_history(
+        self,
+        inst_type: str = "SWAP",
+        *,
+        inst_id: str | None = None,
+        after: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"instType": inst_type, "limit": str(limit)}
+        if inst_id:
+            params["instId"] = inst_id
+        if after:
+            params["after"] = after
+        return await self._request(
+            "GET",
+            "/api/v5/trade/fills-history",
+            params=params,
+            private=True,
+        )
+
     async def get_bills(
         self,
         inst_type: str = "SWAP",

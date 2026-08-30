@@ -180,6 +180,14 @@ class ReconciliationService:
                     if guard is not None and "外部仓位" in (guard.reason or ""):
                         guard.halted = False
                         guard.reason = "未知仓已市价平掉"
+                    # 平仓成交立刻入账，避免无本地订单号时丢盈亏。
+                    try:
+                        close_fills = await self.client.get_fills("SWAP")
+                        for fill in close_fills:
+                            if str(fill.get("instId") or "") == inst_id:
+                                await ingest_fill(session, fill)
+                    except Exception as fill_exc:
+                        notes.append(f"平仓后同步成交失败 {inst_id}: {fill_exc}")
                 except OkxApiError as exc:
                     leftover_unknown.append(inst_id)
                     notes.append(f"平未知仓失败 {inst_id}: {exc.code} {exc.msg}")

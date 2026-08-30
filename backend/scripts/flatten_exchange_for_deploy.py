@@ -1,4 +1,4 @@
-"""Flatten exchange positions for deploy gate, then show status."""
+"""Flatten exchange positions for deploy gate, then sync close fills into ledger."""
 from __future__ import annotations
 
 import base64
@@ -13,14 +13,17 @@ import asyncio
 import json
 from decimal import Decimal
 
+from app.core.db import get_session_factory
 from app.core.settings import get_settings
 from app.exchange.okx_demo import OkxDemoClient
+from app.execution.fill_sync import ingest_fill
 
 
 async def main() -> None:
     client = OkxDemoClient(get_settings())
     pending = await client.get_pending_orders("SWAP")
     print("pending_before", len(pending))
+    closed_insts: list[str] = []
     for row in pending:
         inst = row.get("instId")
         await client.cancel_order(inst, ord_id=row.get("ordId"), cl_ord_id=row.get("clOrdId"))
@@ -36,11 +39,29 @@ async def main() -> None:
         side = row.get("posSide")
         print("closing", inst, side, pos, row.get("avgPx"))
         await client.close_position(inst, mgn, side)
+        if inst:
+            closed_insts.append(str(inst))
+
+    # 等待撮合落账后把平仓成交写入本地账本
+    await asyncio.sleep(1.5)
+    factory = get_session_factory()
+    booked = 0
+    async with factory() as session:
+        fills = await client.get_fills("SWAP")
+        wanted = set(closed_insts)
+        for item in fills:
+            if wanted and str(item.get("instId") or "") not in wanted:
+                continue
+            before = await ingest_fill(session, item)
+            if before is not None and before.order_id is not None:
+                booked += 1
+        await session.commit()
+    print("fills_booked", booked)
 
     pending = await client.get_pending_orders("SWAP")
     positions = await client.get_positions("SWAP")
     active = [r for r in positions if abs(Decimal(str(r.get("pos") or "0"))) > 0]
-    print(json.dumps({"pendingOrders": len(pending), "activePositions": len(active)}))
+    print(json.dumps({"pendingOrders": len(pending), "activePositions": len(active), "fillsBooked": booked}))
 
 
 asyncio.run(main())

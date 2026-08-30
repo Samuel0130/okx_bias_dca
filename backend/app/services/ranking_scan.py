@@ -538,15 +538,8 @@ class RankingScanService:
             remote = await self.client.get_fills("SWAP")
         except Exception:
             return
-        orders = (await session.scalars(select(Order))).all()
-        known_cl = {row.client_order_id for row in orders if row.client_order_id}
-        known_oid = {row.exchange_order_id for row in orders if row.exchange_order_id}
+        # 同步全部成交（含无本地订单的手动强平），由 ingest_fill 去重并记账。
         for item in remote:
-            cl_ord_id = item.get("clOrdId")
-            ord_id = item.get("ordId")
-            known = cl_ord_id in known_cl or (ord_id and ord_id in known_oid)
-            if not known:
-                continue
             await ingest_fill(session, item)
 
     async def _retry_unfilled_entry(
