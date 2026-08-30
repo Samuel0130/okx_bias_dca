@@ -13,6 +13,7 @@ from app.exchange.base import ExchangeClient
 from app.exchange.errors import OkxApiError
 from app.exchange.leverage import leverage_body
 from app.execution.client_order_id import make_cl_ord_id
+from app.execution.fill_sync import sync_open_order_to_cycle
 from app.execution.guards import (
     QuoteGuard,
     can_submit_limit,
@@ -160,6 +161,7 @@ class DemoExecutor:
                 # 撤单失败且查不到状态：不能假装没单
                 safe = False
             if order.status in {"FILLED", "PARTIALLY_FILLED"} or D(str(order.filled_sz or "0")) > ZERO:
+                await sync_open_order_to_cycle(session, order)
                 safe = False
             # 仍挂在交易所上 = 不能空关本地周期
             if order.status in _WORKING_ORDER_STATUSES:

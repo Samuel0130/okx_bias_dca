@@ -129,11 +129,11 @@ def test_trim_price_never_uses_zero_mark():
 
 
 def test_unknown_positions_are_halted_not_taken_over():
-    known = {"AAA-USDT-SWAP"}
+    known = {("AAA-USDT-SWAP", "long")}
     positions = [
-        {"instId": "AAA-USDT-SWAP", "pos": "1"},
-        {"instId": "BBB-USDT-SWAP", "pos": "2"},
-        {"instId": "CCC-USDT-SWAP", "pos": "0"},
+        {"instId": "AAA-USDT-SWAP", "pos": "1", "posSide": "long"},
+        {"instId": "BBB-USDT-SWAP", "pos": "2", "posSide": "long"},
+        {"instId": "CCC-USDT-SWAP", "pos": "0", "posSide": "long"},
     ]
     unknown = unknown_exchange_positions(positions, known)
     assert [x["instId"] for x in unknown] == ["BBB-USDT-SWAP"]

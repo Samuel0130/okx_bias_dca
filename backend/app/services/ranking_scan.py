@@ -14,7 +14,7 @@ from app.core.scheduler_time import current_closed_candle_open, same_candle_open
 from app.exchange.base import ExchangeClient
 from app.execution.demo_executor import DemoExecutor
 from app.execution.bill_sync import recompute_ledger_equity, sync_account_bills
-from app.execution.fill_sync import ingest_fill, trim_to_exchange_qty
+from app.execution.fill_sync import ingest_fill, rebuild_cycle_from_open_orders
 from app.execution.guards import QuoteGuard
 from app.market.service import collect_candidates, utcnow
 from app.metrics.calculator import drawdown
@@ -424,6 +424,8 @@ class RankingScanService:
             price = prices.get(row.inst_id)
             if price is None:
                 continue
+            if D(str(row.position_contracts or "0")) <= ZERO:
+                await rebuild_cycle_from_open_orders(session, row)
             cycle = await self._cycle_state(session, row, ranks=liquid_ranks)
             instrument = instruments.get(row.inst_id)
             if instrument is None:
@@ -543,7 +545,7 @@ class RankingScanService:
             cl_ord_id = item.get("clOrdId")
             ord_id = item.get("ordId")
             known = cl_ord_id in known_cl or (ord_id and ord_id in known_oid)
-            if not known and str(item.get("side") or "").lower() != "sell":
+            if not known:
                 continue
             await ingest_fill(session, item)
 
@@ -790,6 +792,11 @@ class RankingScanService:
                 if self.executor is not None:
                     safe = await self.executor.cancel_entry_orders(session, cycle)
                     if not safe or await self.executor.has_working_entry_orders(session, cycle):
+                        await rebuild_cycle_from_open_orders(session, cycle)
+                        if D(str(cycle.position_contracts or "0")) > ZERO:
+                            cycle.status = CycleStatus.OPEN.value
+                            cycle.closed_at = None
+                            return created
                         await self._event(
                             session,
                             "entry_cancel_already_filled",

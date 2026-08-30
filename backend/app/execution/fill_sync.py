@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.decimal_utils import D, ZERO, pct_to_ratio
 from app.execution.order_state import map_okx_state
 from app.models.tables import Fill, InstrumentMetadata, Order, StrategyCycle, StrategyLedger, WaveLevel
-from app.strategy.direction import is_short, trade_side
+from app.strategy.direction import is_short, trade_side, trade_side
 from app.strategy.liquidation import FORCED_CLOSE, keep_forced_close, remember_forced_close
 from app.strategy.state_machine import CycleStatus
 
@@ -198,6 +198,8 @@ async def trim_to_exchange_qty(
     inst_id: str,
     exchange_qty: Decimal,
     mark_price: Decimal,
+    *,
+    pos_side: str | None = None,
 ) -> None:
     cycles = (
         await session.scalars(
@@ -207,6 +209,8 @@ async def trim_to_exchange_qty(
             )
         )
     ).all()
+    if pos_side is not None:
+        cycles = [c for c in cycles if trade_side(c.direction) == pos_side]
     local = sum((D(str(c.position_contracts or "0")) for c in cycles), ZERO)
     extra = local - D(str(exchange_qty or "0"))
     if extra <= ZERO:
@@ -219,7 +223,175 @@ async def trim_to_exchange_qty(
     )
     if price <= ZERO:
         return
-    await reduce_open_positions(session, inst_id, extra, price, reason="reconcile_qty")
+    await reduce_open_positions(
+        session,
+        inst_id,
+        extra,
+        price,
+        reason="reconcile_qty",
+        sides={pos_side} if pos_side else None,
+    )
+
+
+async def sync_open_order_to_cycle(session: AsyncSession, order: Order) -> bool:
+    """订单已成交但 fill 未入账时，从订单回报恢复 wave level 与 cycle 仓位。"""
+    if not order.cycle_id or order.action not in {"OPEN", "DCA"}:
+        return False
+    filled = D(str(order.filled_sz or "0"))
+    if filled <= ZERO:
+        return False
+    cycle = await session.get(StrategyCycle, order.cycle_id)
+    if cycle is None:
+        return False
+    px = D(str(order.avg_px or "0"))
+    if px <= ZERO:
+        fill_row = await session.scalar(
+            select(Fill.price)
+            .where(Fill.order_id == order.id)
+            .order_by(Fill.fill_time.desc())
+            .limit(1)
+        )
+        if fill_row is not None:
+            px = D(str(fill_row))
+    if px <= ZERO and order.level_id:
+        level = await session.get(WaveLevel, order.level_id)
+        if level is not None:
+            px = D(str(level.target_price or cycle.anchor_price or "0"))
+    if order.level_id:
+        level = await session.get(WaveLevel, order.level_id)
+        if level is not None:
+            level.filled_contracts = filled
+            if px > ZERO:
+                level.fill_avg_price = px
+                level.trigger_price = px
+            level.status = "FILLED"
+            if level.filled_at is None:
+                level.filled_at = datetime.now(timezone.utc)
+    await _rebuild_cycle_position(session, cycle)
+    if D(str(cycle.position_contracts)) > ZERO:
+        cycle.status = CycleStatus.OPEN.value
+        cycle.closed_at = None
+        return True
+    return False
+
+
+async def rebuild_cycle_from_open_orders(session: AsyncSession, cycle: StrategyCycle) -> bool:
+    """从已成交开仓单恢复本地仓位，避免 WATCHING + pos=0 与交易所脱节。"""
+    orders = (
+        await session.scalars(
+            select(Order)
+            .where(
+                Order.cycle_id == cycle.id,
+                Order.action.in_(["OPEN", "DCA"]),
+                Order.status.in_(["FILLED", "PARTIALLY_FILLED"]),
+            )
+            .order_by(Order.created_at.asc())
+        )
+    ).all()
+    if not orders:
+        return False
+    changed = False
+    for order in orders:
+        if await sync_open_order_to_cycle(session, order):
+            changed = True
+    return changed
+
+
+async def _adopt_gap_to_cycles(
+    session: AsyncSession,
+    cycles: list[StrategyCycle],
+    gap: Decimal,
+    mark_px: Decimal,
+) -> bool:
+    if gap <= ZERO or not cycles:
+        return False
+    weights: list[tuple[StrategyCycle, Decimal]] = []
+    for cycle in cycles:
+        orders = (
+            await session.scalars(
+                select(Order).where(
+                    Order.cycle_id == cycle.id,
+                    Order.action.in_(["OPEN", "DCA"]),
+                    Order.status.in_(["FILLED", "PARTIALLY_FILLED"]),
+                )
+            )
+        ).all()
+        w = sum(D(str(o.filled_sz or "0")) for o in orders)
+        if w > ZERO:
+            weights.append((cycle, w))
+    if not weights:
+        return False
+    total_w = sum(w for _, w in weights)
+    px = resolve_trim_price(
+        D(str(mark_px or "0")),
+        [D(str(c.average_price)) if c.average_price is not None else None for c, _ in weights]
+        + [D(str(c.anchor_price)) if c.anchor_price is not None else None for c, _ in weights],
+    )
+    if px <= ZERO:
+        return False
+    remaining = gap
+    for i, (cycle, w) in enumerate(weights):
+        share = gap * w / total_w if total_w > ZERO else gap / len(weights)
+        if i == len(weights) - 1:
+            share = remaining
+        remaining -= share
+        if share <= ZERO:
+            continue
+        level = await session.scalar(
+            select(WaveLevel)
+            .where(WaveLevel.cycle_id == cycle.id, WaveLevel.level_number == 1)
+        )
+        if level is None:
+            continue
+        level.filled_contracts = D(str(level.filled_contracts or "0")) + share
+        level.fill_avg_price = px
+        level.trigger_price = px
+        level.status = "FILLED"
+        if level.filled_at is None:
+            level.filled_at = datetime.now(timezone.utc)
+        await _rebuild_cycle_position(session, cycle)
+        cycle.status = CycleStatus.OPEN.value
+        cycle.closed_at = None
+    return True
+
+
+async def align_positions_with_exchange(
+    session: AsyncSession,
+    positions: list[dict],
+    active_cycles: list[StrategyCycle],
+) -> None:
+    """按 (instId, posSide) 对齐本地仓位与交易所，多空分开统计。"""
+    ex_map: dict[tuple[str, str], dict[str, Decimal]] = {}
+    for pos in positions:
+        qty = D(pos.get("pos") or "0")
+        if qty == ZERO:
+            continue
+        inst_id = str(pos.get("instId") or "")
+        pos_side = str(pos.get("posSide") or "long")
+        ex_map[(inst_id, pos_side)] = {
+            "qty": qty,
+            "mark": D(pos.get("markPx") or pos.get("avgPx") or "0"),
+        }
+
+    by_key: dict[tuple[str, str], list[StrategyCycle]] = {}
+    for cycle in active_cycles:
+        key = (cycle.inst_id, trade_side(cycle.direction))
+        by_key.setdefault(key, []).append(cycle)
+
+    for key, data in ex_map.items():
+        inst_id, pos_side = key
+        cycles = by_key.get(key, [])
+        if not cycles:
+            continue
+        for cycle in cycles:
+            await rebuild_cycle_from_open_orders(session, cycle)
+        local = sum(D(str(c.position_contracts or "0")) for c in cycles)
+        ex_qty = data["qty"]
+        mark = data["mark"]
+        if local > ex_qty:
+            await trim_to_exchange_qty(session, inst_id, ex_qty, mark, pos_side=pos_side)
+        elif local < ex_qty:
+            await _adopt_gap_to_cycles(session, cycles, ex_qty - local, mark)
 
 
 async def _reduce_cycle(

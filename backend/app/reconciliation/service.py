@@ -5,9 +5,9 @@ from app.core.decimal_utils import D, ZERO
 from app.exchange.base import ExchangeClient
 from app.exchange.errors import OkxApiError
 from app.execution.bill_sync import sync_account_bills
-from app.execution.fill_sync import ingest_fill, trim_to_exchange_qty
+from app.execution.fill_sync import align_positions_with_exchange, ingest_fill, rebuild_cycle_from_open_orders
 from app.execution.order_state import map_okx_state
-from app.reconciliation.match import unknown_exchange_positions
+from app.execution.order_state import map_okx_state
 from app.market.service import utcnow
 from app.models.tables import (
     ControlState,
@@ -19,6 +19,7 @@ from app.models.tables import (
     StrategyEvent,
     SystemEvent,
 )
+from app.strategy.direction import trade_side
 from app.strategy.state_machine import CycleStatus
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -111,10 +112,35 @@ class ReconciliationService:
                     select(StrategyCycle).where(StrategyCycle.status.notin_(["CLOSED"]))
                 )
             ).all()
-            known_inst = {c.inst_id for c in active_cycles}
+
+            for fill in fills:
+                await ingest_fill(session, fill)
+
+            for cycle in active_cycles:
+                await rebuild_cycle_from_open_orders(session, cycle)
+            await align_positions_with_exchange(session, positions, active_cycles)
+
+            by_key: dict[tuple[str, str], list[StrategyCycle]] = {}
+            for cycle in active_cycles:
+                key = (cycle.inst_id, trade_side(cycle.direction))
+                by_key.setdefault(key, []).append(cycle)
+
             leftover_unknown: list[str] = []
             flattened: list[str] = []
-            for pos in unknown_exchange_positions(positions, known_inst):
+            for pos in positions:
+                qty = D(pos.get("pos") or "0")
+                if qty == ZERO:
+                    continue
+                inst_id = str(pos.get("instId") or "")
+                pos_side = str(pos.get("posSide") or "long")
+                key = (inst_id, pos_side)
+                cycles = by_key.get(key, [])
+                local = sum(D(str(c.position_contracts or "0")) for c in cycles)
+                if local > ZERO:
+                    continue
+                if cycles:
+                    continue
+                # 真正无主仓：无活动周期或对齐后仍无本地记账
                 inst_id = str(pos.get("instId") or "")
                 pos_side = str(pos.get("posSide") or "long")
                 mgn_mode = str(pos.get("mgnMode") or self.config.margin_mode)
@@ -179,57 +205,7 @@ class ReconciliationService:
                     )
             unknown = leftover_unknown
 
-            for pos in positions:
-                qty = D(pos.get("pos") or "0")
-                if qty == ZERO:
-                    continue
-                inst_id = str(pos.get("instId") or "")
-                if inst_id not in known_inst:
-                    continue
-                pos_side = str(pos.get("posSide") or "long")
-                cycle = next(c for c in active_cycles if c.inst_id == inst_id)
-                existing = await session.scalar(
-                    select(Position).where(Position.cycle_id == cycle.id, Position.inst_id == inst_id)
-                )
-                if existing is None:
-                    existing = Position(cycle_id=cycle.id, inst_id=inst_id, position_side=pos_side)
-                    session.add(existing)
-                existing.contracts = qty
-                existing.avg_px = D(pos.get("avgPx") or "0")
-                existing.margin = D(pos.get("margin") or "0")
-                existing.notional = D(pos.get("notionalUsd") or "0")
-                existing.unrealized_pnl = D(pos.get("upl") or "0")
-                existing.recognized = True
-
-            for fill in fills:
-                await ingest_fill(session, fill)
-
             await sync_account_bills(session, self.client, force=True)
-
-            okx_qty: dict[str, object] = {}
-            marks: dict[str, object] = {}
-            for pos in positions:
-                inst_id = str(pos.get("instId") or "")
-                if not inst_id:
-                    continue
-                q = abs(D(pos.get("pos") or "0"))
-                okx_qty[inst_id] = D(str(okx_qty.get(inst_id) or "0")) + q
-                marks[inst_id] = D(pos.get("markPx") or pos.get("avgPx") or "0")
-            for inst_id in {c.inst_id for c in active_cycles}:
-                mark = D(str(marks.get(inst_id) or "0"))
-                if mark <= ZERO:
-                    for cycle in active_cycles:
-                        if cycle.inst_id != inst_id:
-                            continue
-                        if cycle.average_price is not None and D(str(cycle.average_price)) > ZERO:
-                            mark = D(str(cycle.average_price))
-                            break
-                await trim_to_exchange_qty(
-                    session,
-                    inst_id,
-                    D(str(okx_qty.get(inst_id) or "0")),
-                    mark,
-                )
 
             control.strategy_ready = True
             control.last_reconcile_at = utcnow()
