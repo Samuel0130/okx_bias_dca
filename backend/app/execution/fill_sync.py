@@ -499,7 +499,8 @@ async def align_positions_with_exchange(
         key = (cycle.inst_id, trade_side(cycle.direction))
         by_key.setdefault(key, []).append(cycle)
 
-    for key, data in ex_map.items():
+    all_keys = set(ex_map.keys()) | set(by_key.keys())
+    for key in all_keys:
         inst_id, pos_side = key
         cycles = by_key.get(key, [])
         if not cycles:
@@ -507,11 +508,12 @@ async def align_positions_with_exchange(
         for cycle in cycles:
             await rebuild_cycle_from_open_orders(session, cycle)
         local = sum(D(str(c.position_contracts or "0")) for c in cycles)
-        ex_qty = data["qty"]
-        mark = data["mark"]
+        ex_data = ex_map.get(key)
+        ex_qty = ex_data["qty"] if ex_data else ZERO
+        mark = ex_data["mark"] if ex_data else ZERO
         if local > ex_qty:
             await trim_to_exchange_qty(session, inst_id, ex_qty, mark, pos_side=pos_side)
-        elif local < ex_qty:
+        elif local < ex_qty and ex_data is not None:
             await _adopt_gap_to_cycles(session, cycles, ex_qty - local, mark)
 
 
