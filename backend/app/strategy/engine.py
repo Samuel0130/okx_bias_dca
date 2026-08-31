@@ -127,6 +127,18 @@ class StrategyEngine:
                 return is_short(str(raw))
         return is_short(self.config.direction)
 
+    def _short_on_pullback(self, cycle: CycleState | None = None) -> bool:
+        """做空是否按价跌回调开仓（镜像做多回踩）。默认 False = 等反弹。"""
+        if cycle is not None:
+            snap = cycle.config_snapshot or {}
+            if "short_on_pullback" in snap:
+                return bool(snap["short_on_pullback"])
+        return bool(self.config.short_on_pullback)
+
+    def _wait_bounce(self, cycle: CycleState | None = None) -> bool:
+        """做空默认等反弹；short_on_pullback 时改等回调。做多始终等回踩。"""
+        return self._short(cycle) and not self._short_on_pullback(cycle)
+
     def on_ranking(
         self,
         ranked: list[RankingCandidate],
@@ -322,18 +334,25 @@ class StrategyEngine:
             contracts = contracts_from_notional(
                 size.notional, item.last, spec, D(self.config.leverage)
             )
+            wait_bounce = self._wait_bounce()
             pullback_px = _pullback_trigger(
                 item.last,
                 D(self.config.pullback_pct),
                 spec,
                 self.config.price_rounding,
-                short=self._short(),
+                short=wait_bounce,
             )
-            if defer_entry and self._short():
+            if defer_entry and wait_bounce:
                 reason = (
                     "进入第4-10名后先观察，反弹再开空"
                     if self.config.ranking_skip
                     else "进入前三后先观察，反弹再开空"
+                )
+            elif defer_entry and self._short():
+                reason = (
+                    "进入第4-10名后先观察，回调再开空"
+                    if self.config.ranking_skip
+                    else "进入前三后先观察，回调再开空"
                 )
             elif defer_entry:
                 reason = (
@@ -355,6 +374,7 @@ class StrategyEngine:
                     {
                         "cycle_id": cycle_id,
                         "short_id": short_id,
+                        "direction": "short" if self._short() else "long",
                         "anchor_price": str(item.last),
                         "pullback_price": str(pullback_px),
                         "defer_entry": defer_entry,
@@ -536,8 +556,8 @@ class StrategyEngine:
 
         if cycle.status != CycleStatus.OPEN:
             return intents
-        # 空头账本当前只做单档剥头皮，不加仓。
-        if self._short(cycle):
+        # 反弹开空的剥头皮不加仓；回调开空的波差账本按价跌加档。
+        if self._wait_bounce(cycle):
             return intents
         allow_dca = True
         if not cycle.in_ranking and not self.config.ranking_exit_allow_new_dca:
@@ -675,14 +695,16 @@ class StrategyEngine:
         clock = now or datetime.now(timezone.utc)
         if _aware_utc(clock) - _aware_utc(cycle.watch_started_at) < timedelta(minutes=timeout):
             return None
+        if self._wait_bounce(cycle):
+            waited = "反弹"
+        elif self._short(cycle):
+            waited = "回调"
+        else:
+            waited = "回踩"
         return Intent(
             IntentKind.DROP_WATCH,
             cycle.inst_id,
-            (
-                f"入榜 {timeout} 分钟内没等到反弹，基准价已过期，放弃本次信号并撤销挂单"
-                if self._short()
-                else f"入榜 {timeout} 分钟内没等到回踩，基准价已过期，放弃本次信号并撤销挂单"
-            ),
+            f"入榜 {timeout} 分钟内没等到{waited}，基准价已过期，放弃本次信号并撤销挂单",
             {"cycle_id": cycle.cycle_id, "reason_code": "pullback_timeout"},
         )
 
@@ -766,17 +788,22 @@ class StrategyEngine:
         if expired is not None:
             return [expired]
         spec = _spec_from_instrument(instrument)
+        wait_bounce = self._wait_bounce(cycle)
         trigger = _pullback_trigger(
             cycle.anchor_price,
             D(self.config.pullback_pct),
             spec,
             self.config.price_rounding,
-            short=self._short(),
+            short=wait_bounce,
         )
-        if self._short():
+        if wait_bounce:
             if max(market_price, mark_price) < trigger:
                 return []
             open_reason = "入榜后反弹到位，开空第一档"
+        elif self._short(cycle):
+            if min(market_price, mark_price) > trigger:
+                return []
+            open_reason = "入榜后回调到位，开空第一档"
         else:
             if min(market_price, mark_price) > trigger:
                 return []

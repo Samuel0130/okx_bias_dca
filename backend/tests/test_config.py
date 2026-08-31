@@ -115,6 +115,33 @@ def test_scalp_short_profiles_added():
         assert cfg.ledger_initial_equity_usdt == "1000"
         assert cfg.max_levels == 1
         assert cfg.entry_mode == "pullback_on_rank"
+        assert cfg.short_on_pullback is False
+
+
+def test_fade_profiles_mirror_long_pullback_as_short():
+    """三套做多的镜像：同一套 24h 榜、同一套回调幅度，但回踩到位后开空。"""
+    pairs = (
+        ("short", "short_fade", "短线空"),
+        ("wave", "wave_fade", "波差空"),
+        ("pullback", "pullback_fade", "回踩空"),
+    )
+    for long_name, fade_name, label in pairs:
+        long_cfg = _profile(long_name)
+        fade = _profile(fade_name)
+        assert fade.profile_label == label
+        assert fade.direction == "short"
+        assert fade.short_on_pullback is True
+        assert fade.entry_mode == "pullback_on_rank"
+        assert fade.ledger_initial_equity_usdt == "1000"
+        assert fade.pullback_pct == long_cfg.pullback_pct
+        assert fade.take_profit_target_net_pct == long_cfg.take_profit_target_net_pct
+        assert fade.stop_loss_max_avg_drawdown_pct == long_cfg.stop_loss_max_avg_drawdown_pct
+        assert fade.max_hold_minutes == long_cfg.max_hold_minutes
+        assert fade.max_levels == long_cfg.max_levels
+        assert fade.margin_pct_per_level == long_cfg.margin_pct_per_level
+    wave_fade = _profile("wave_fade")
+    assert wave_fade.max_levels == 2
+    assert wave_fade.wave_gap_pct == "4.00"
 
 
 def test_structure_profiles_use_five_minute_universe():

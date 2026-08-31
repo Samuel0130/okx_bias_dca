@@ -165,6 +165,69 @@ strategies:
     trail_min_filled_levels: 99
     time_stop_minutes: 0
     max_hold_minutes: 15
+  # 镜像空：同一套 24h 涨幅榜、同一套回调幅度，但回踩到位后开空（不是反弹开空）。
+  # 用来对照 short / wave / pullback 做多是否「反过来就赚钱」。待验证。
+  short_fade:
+    label: 短线空
+    direction: short
+    short_on_pullback: true
+    ranking_limit: 3
+    ranking_skip: 0
+    entry_mode: pullback_on_rank
+    pullback_pct: "2.50"
+    pullback_timeout_minutes: 60
+    take_profit_pct: "1.50"
+    trail_pct: "1.50"
+    stop_loss_pct: "3.00"
+    stop_loss_after_last_level_pct: "0"
+    margin_pct_per_level: "2.00"
+    total_margin_pct: "2.00"
+    max_levels: 1
+    max_levels_per_instrument: 1
+    trail_min_filled_levels: 99
+    time_stop_minutes: 0
+    max_hold_minutes: 15
+  wave_fade:
+    label: 波差空
+    direction: short
+    short_on_pullback: true
+    ranking_limit: 3
+    ranking_skip: 0
+    entry_mode: pullback_on_rank
+    pullback_pct: "2.50"
+    pullback_timeout_minutes: 60
+    take_profit_pct: "1.50"
+    trail_pct: "1.50"
+    stop_loss_pct: "3.00"
+    stop_loss_after_last_level_pct: "0"
+    wave_gap_pct: "4.00"
+    margin_pct_per_level: "1.00"
+    total_margin_pct: "2.00"
+    max_levels: 2
+    max_levels_per_instrument: 2
+    trail_min_filled_levels: 99
+    time_stop_minutes: 0
+    max_hold_minutes: 15
+  pullback_fade:
+    label: 回踩空
+    direction: short
+    short_on_pullback: true
+    ranking_limit: 3
+    ranking_skip: 0
+    entry_mode: pullback_on_rank
+    pullback_pct: "3.00"
+    pullback_timeout_minutes: 60
+    take_profit_pct: "2.00"
+    trail_pct: "2.00"
+    stop_loss_pct: "3.00"
+    stop_loss_after_last_level_pct: "0"
+    margin_pct_per_level: "2.00"
+    total_margin_pct: "2.00"
+    max_levels: 1
+    max_levels_per_instrument: 1
+    trail_min_filled_levels: 99
+    time_stop_minutes: 0
+    max_hold_minutes: 15
   # 结构手册十套：每套独立账本，只做 BTC/ETH/SOL/XRP/OKB/BNB，5 分钟收盘。
   # 持仓只跟止盈止损；同一账本同一币反向信号先平再开。
   _structure_defaults: &structure_defaults

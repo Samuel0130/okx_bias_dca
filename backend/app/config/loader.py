@@ -80,6 +80,8 @@ class StrategyConfig(BaseModel):
     entry_mode: str = "immediate_on_rank"
     pullback_pct: str = "1.00"
     pullback_timeout_minutes: int = 0
+    # True：做空也按价跌回调触发（镜像做多回踩）；False：做空等反弹。
+    short_on_pullback: bool = False
 
     leverage: str = "10"
     margin_mode: str = "isolated"
@@ -181,6 +183,9 @@ STRATEGY_PROFILES = (
     "scalp_a",
     "scalp_b",
     "scalp_c",
+    "short_fade",
+    "wave_fade",
+    "pullback_fade",
     "disc_gap",
     "h2l2",
     "mid50",
@@ -247,6 +252,9 @@ PROFILE_DEFAULT_LABELS = {
     "scalp_a": "空A·5m",
     "scalp_b": "空B·10m",
     "scalp_c": "空C·15m",
+    "short_fade": "短线空",
+    "wave_fade": "波差空",
+    "pullback_fade": "回踩空",
     "disc_gap": "折扣缺口",
     "h2l2": "H2/L2",
     "mid50": "50%限价",
@@ -429,6 +437,7 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
                 _nested(raw, "entry", "pullback_timeout_minutes", default=0) or 0,
             )
         ),
+        short_on_pullback=bool(overlay.get("short_on_pullback", False)),
         universe=_parse_universe(overlay.get("universe")) or (
             list(STRUCTURE_UNIVERSE) if str(overlay.get("entry_mode") or "").startswith("structure") else []
         ),

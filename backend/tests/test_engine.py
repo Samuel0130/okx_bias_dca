@@ -776,6 +776,70 @@ def test_short_pullback_enters_on_rally():
     assert fills[0].payload["level"] == 1
 
 
+def test_short_on_pullback_enters_on_dip():
+    """镜像空：热币回踩到位后开空，而不是等反弹。"""
+    engine = StrategyEngine(
+        engine_config(
+            "short_fade",
+            direction="short",
+            short_on_pullback=True,
+            pullback_pct="1.00",
+            entry_mode="pullback_on_rank",
+        )
+    )
+    ranked = [_cand("AAA-USDT-SWAP", "20")]
+    instruments = {"AAA-USDT-SWAP": _inst("AAA-USDT-SWAP")}
+    first = engine.on_ranking(ranked, [], instruments, Decimal("1000"), False, True)
+    creates = [i for i in first if i.kind == IntentKind.CREATE_CYCLE]
+    assert len(creates) == 1
+    assert "回调再开空" in creates[0].reason
+    assert creates[0].payload["direction"] == "short"
+    cycle = CycleState(
+        cycle_id=creates[0].payload["cycle_id"],
+        short_id=creates[0].payload["short_id"],
+        inst_id="AAA-USDT-SWAP",
+        status=CycleStatus.WATCHING,
+        anchor_price=D("100"),
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels=set(),
+        lots=[],
+        take_profit_price=None,
+        entry_rank=1,
+        entry_change_24h=D("20"),
+        in_ranking=True,
+        direction="short",
+        config_snapshot={"short_on_pullback": True},
+    )
+    inst = instruments["AAA-USDT-SWAP"]
+    too_high = engine.on_price(cycle, D("99.5"), D("99.5"), inst, Decimal("1000"))
+    assert not any(i.kind == IntentKind.FILL_LEVEL for i in too_high)
+    bounce = engine.on_price(cycle, D("101.5"), D("101.5"), inst, Decimal("1000"))
+    assert not any(i.kind == IntentKind.FILL_LEVEL for i in bounce)
+    hit = engine.on_price(cycle, D("99"), D("99"), inst, Decimal("1000"))
+    fills = [i for i in hit if i.kind == IntentKind.FILL_LEVEL]
+    assert len(fills) == 1
+    assert fills[0].reason == "入榜后回调到位，开空第一档"
+
+
+def test_wave_fade_adds_on_further_dump():
+    """波差空：第一档回调开空后，价格继续下跌才加第二档。"""
+    engine = StrategyEngine(
+        engine_config(
+            "wave_fade",
+            direction="short",
+            short_on_pullback=True,
+            max_levels=2,
+            max_levels_per_instrument=2,
+            wave_gap_pct="3.33",
+        )
+    )
+    cycle = _wave_cycle(direction="short", config_snapshot={"short_on_pullback": True})
+    intents = engine.on_price(cycle, D("96.67"), D("96.67"), _inst("AAA-USDT-SWAP"), Decimal("1000"))
+    fills = [i for i in intents if i.kind == IntentKind.FILL_LEVEL]
+    assert len(fills) == 1
+    assert fills[0].payload["level"] == 2
+
+
 def test_short_take_profit_below_entry():
     engine = StrategyEngine(
         engine_config(

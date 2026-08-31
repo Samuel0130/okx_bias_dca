@@ -20,6 +20,9 @@ type ProfileId =
   | "scalp_a"
   | "scalp_b"
   | "scalp_c"
+  | "short_fade"
+  | "wave_fade"
+  | "pullback_fade"
   | "disc_gap"
   | "h2l2"
   | "mid50"
@@ -94,6 +97,7 @@ type Cycle = {
   shortId: string;
   instId: string;
   status: string;
+  direction?: string;
   entryRank: number | null;
   anchorPrice: string;
   averagePrice: string | null;
@@ -137,6 +141,22 @@ function fmt(value: unknown, digits = 2): string {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   });
+}
+
+function fmtMoney(value: unknown): string {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "--";
+  const sign = n > 0 ? "+" : "";
+  return `${sign}${fmt(n)} U`;
+}
+
+function floatingUsdt(row: Cycle, last: number | undefined): number | null {
+  const avg = num(row.averagePrice);
+  const notion = num(row.notional);
+  if (!last || !avg || avg === 0 || !notion) return null;
+  const move = (last - avg) / avg;
+  const short = (row.direction || "long").toLowerCase().includes("short");
+  return (short ? -move : move) * notion;
 }
 
 function fmtPct(value: unknown, digits = 2): string {
@@ -280,6 +300,9 @@ const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
   scalp_a: { name: "空A·5m", hint: "反弹 1.5% 开空 · 止盈 0.8% · 止损 1.5% · 持有 5m" },
   scalp_b: { name: "空B·10m", hint: "反弹 2% 开空 · 止盈 1% · 止损 2% · 持有 10m" },
   scalp_c: { name: "空C·15m", hint: "反弹 2.5% 开空 · 止盈 1.5% · 止损 3% · 持有 15m" },
+  short_fade: { name: "短线空", hint: "回调 2.5% 开空 · 止盈 1.5% · 持有 15m" },
+  wave_fade: { name: "波差空", hint: "回调 2.5% 开空 · 最多 2 档 · 持有 15m" },
+  pullback_fade: { name: "回踩空", hint: "回调 3% 开空 · 止盈 2% · 持有 15m" },
   h2l2: { name: "H2/L2", hint: "BTC/ETH 等 5m · 强趋势两段回调 H2/L2 · 1R" },
   disc_gap: { name: "折扣缺口", hint: "BTC/ETH 等 5m · 弱趋势折扣区缺口限价 · 1R" },
   mid50: { name: "50%限价", hint: "BTC/ETH 等 5m · 强趋势推进段 50% · 1R" },
@@ -844,9 +867,8 @@ function CycleTable({
         <tbody>
           {rows.map((row) => {
             const last = lastByInst.get(row.instId);
-            const avg = num(row.averagePrice);
             const open = row.status !== "CLOSED";
-            const pnl = open ? (avg && last ? ((last - avg) / avg) * 100 : 0) : num(row.realizedPnl);
+            const pnl = open ? floatingUsdt(row, last) : num(row.realizedPnl);
             return (
               <tr key={row.id} className="border-t border-line/70 hover:bg-panel-2">
                 <td className="px-3 py-2">
@@ -872,7 +894,7 @@ function CycleTable({
                   ) : null}
                 </td>
                 <td className={`px-3 py-2 text-right font-mono ${pnlClass(pnl)}`}>
-                  {open ? (avg && last ? fmtPct(pnl) : "--") : `${fmt(row.realizedPnl)} U`}
+                  {open ? (pnl == null ? "--" : fmtMoney(pnl)) : fmtMoney(row.realizedPnl)}
                 </td>
               </tr>
             );

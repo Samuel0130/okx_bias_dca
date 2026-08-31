@@ -305,6 +305,9 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
         "scalp_a": ("空A·5m", "反弹 1.5% 开空 · 止盈 0.8% · 持有 5m"),
         "scalp_b": ("空B·10m", "反弹 2% 开空 · 止盈 1% · 持有 10m"),
         "scalp_c": ("空C·15m", "反弹 2.5% 开空 · 止盈 1.5% · 持有 15m"),
+        "short_fade": ("短线空", "回调 2.5% 开空 · 止盈 1.5% · 持有 15m"),
+        "wave_fade": ("波差空", "回调 2.5% 开空 · 最多 2 档 · 持有 15m"),
+        "pullback_fade": ("回踩空", "回调 3% 开空 · 止盈 2% · 持有 15m"),
         "h2l2": ("H2/L2", "BTC/ETH 等 5m · 强趋势两段回调 H2/L2 · 1R"),
         "disc_gap": ("折扣缺口", "BTC/ETH 等 5m · 弱趋势折扣区缺口限价 · 1R"),
         "mid50": ("50%限价", "BTC/ETH 等 5m · 强趋势推进段 50% · 1R"),
@@ -331,9 +334,12 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
             subtitle = default_sub
         elif pb and tp and hold is not None:
             if is_short(direction):
-                subtitle = f"反弹 {pb}% 开空 · 止盈 {tp}% · 持有 {hold}m"
+                verb = "回调" if ov.get("short_on_pullback") else "反弹"
+                extra = " · 最多 2 档" if int(ov.get("max_levels") or 1) > 1 else ""
+                subtitle = f"{verb} {pb}% 开空 · 止盈 {tp}%{extra} · 持有 {hold}m"
             else:
-                subtitle = f"回踩 {pb}% 开多 · 止盈 {tp}% · 持有 {hold}m"
+                extra = " · 最多 2 档" if int(ov.get("max_levels") or 1) > 1 else ""
+                subtitle = f"回踩 {pb}% 开多 · 止盈 {tp}%{extra} · 持有 {hold}m"
         else:
             subtitle = default_sub
         led = ledgers.get(profile_id)
@@ -522,6 +528,7 @@ async def list_cycles(session: AsyncSession, profile: str = "short") -> list[dic
                 "shortId": row.short_id,
                 "instId": row.inst_id,
                 "status": row.status,
+                "direction": row.direction or "long",
                 "entryRank": row.entry_rank,
                 "anchorPrice": str(row.anchor_price),
                 "averagePrice": None if row.average_price is None else str(row.average_price),
