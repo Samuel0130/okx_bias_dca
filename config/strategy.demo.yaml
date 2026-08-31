@@ -165,63 +165,74 @@ strategies:
     trail_min_filled_levels: 99
     time_stop_minutes: 0
     max_hold_minutes: 15
-  # 结构手册：只做 BTC/ETH/SOL/XRP/OKB/BNB，5 分钟收盘确认。
-  # 顺势账本含弱回调缺口 / H2L2 / 50% / 失败再失败 + Always-in。
-  # 逆势账本含区间高抛低吸 / 宽通道三推。持仓只跟止盈止损，反向信号先平再开。
+  # 结构手册十套：每套独立账本，只做 BTC/ETH/SOL/XRP/OKB/BNB，5 分钟收盘。
+  # 持仓只跟止盈止损；同一账本同一币反向信号先平再开。
+  _structure_defaults: &structure_defaults
+    direction: both
+    entry_mode: structure_signal
+    signal_timeframe: 5m
+    universe:
+      - BTC-USDT-SWAP
+      - ETH-USDT-SWAP
+      - SOL-USDT-SWAP
+      - XRP-USDT-SWAP
+      - OKB-USDT-SWAP
+      - BNB-USDT-SWAP
+    ranking_limit: 1
+    ranking_skip: 0
+    pullback_pct: "0"
+    pullback_timeout_minutes: 0
+    take_profit_pct: "0"
+    trail_pct: "0"
+    stop_loss_pct: "0"
+    stop_loss_after_last_level_pct: "0"
+    margin_pct_per_level: "2.00"
+    total_margin_pct: "2.00"
+    max_levels: 1
+    max_levels_per_instrument: 1
+    trail_min_filled_levels: 99
+    time_stop_minutes: 0
+    max_hold_minutes: 0
+  disc_gap:
+    <<: *structure_defaults
+    label: 折扣缺口
+    structure_kinds: [discount_long, discount_short]
   h2l2:
-    label: 顺势手册
-    direction: both
-    entry_mode: structure_h2l2
-    signal_timeframe: 5m
-    universe:
-      - BTC-USDT-SWAP
-      - ETH-USDT-SWAP
-      - SOL-USDT-SWAP
-      - XRP-USDT-SWAP
-      - OKB-USDT-SWAP
-      - BNB-USDT-SWAP
-    ranking_limit: 1
-    ranking_skip: 0
-    pullback_pct: "0"
-    pullback_timeout_minutes: 0
-    take_profit_pct: "0"
-    trail_pct: "0"
-    stop_loss_pct: "0"
-    stop_loss_after_last_level_pct: "0"
-    margin_pct_per_level: "2.00"
-    total_margin_pct: "2.00"
-    max_levels: 1
-    max_levels_per_instrument: 1
-    trail_min_filled_levels: 99
-    time_stop_minutes: 0
-    max_hold_minutes: 0
+    <<: *structure_defaults
+    label: H2/L2
+    structure_kinds: [h2, l2]
+  mid50:
+    <<: *structure_defaults
+    label: 50%限价
+    structure_kinds: [mid50_long, mid50_short]
+  fail_fail:
+    <<: *structure_defaults
+    label: 失败再失败
+    structure_kinds: [fail_fail_long, fail_fail_short]
+  inv1:
+    <<: *structure_defaults
+    label: 逆1失败
+    structure_kinds: [inv1_long, inv1_short]
+  third_fail:
+    <<: *structure_defaults
+    label: 第三根未遂
+    structure_kinds: [third_fail_long, third_fail_short]
+  ema_fill:
+    <<: *structure_defaults
+    label: EMA回补
+    structure_kinds: [ema_fill_long, ema_fill_short]
+  trend_break:
+    <<: *structure_defaults
+    label: 顺势突破
+    structure_kinds: [trend_break_long, trend_break_short]
   struct_scalp:
-    label: 逆势剥头皮
-    direction: both
-    entry_mode: structure_scalp
-    signal_timeframe: 5m
-    universe:
-      - BTC-USDT-SWAP
-      - ETH-USDT-SWAP
-      - SOL-USDT-SWAP
-      - XRP-USDT-SWAP
-      - OKB-USDT-SWAP
-      - BNB-USDT-SWAP
-    ranking_limit: 1
-    ranking_skip: 0
-    pullback_pct: "0"
-    pullback_timeout_minutes: 0
-    take_profit_pct: "0"
-    trail_pct: "0"
-    stop_loss_pct: "0"
-    stop_loss_after_last_level_pct: "0"
-    margin_pct_per_level: "2.00"
-    total_margin_pct: "2.00"
-    max_levels: 1
-    max_levels_per_instrument: 1
-    trail_min_filled_levels: 99
-    time_stop_minutes: 0
-    max_hold_minutes: 0
+    <<: *structure_defaults
+    label: 区间剥头皮
+    structure_kinds: [range_long, range_short]
+  wedge:
+    <<: *structure_defaults
+    label: 三推反转
+    structure_kinds: [wedge_long, wedge_short]
 
 ledger:
   initial_equity_usdt: "1000"

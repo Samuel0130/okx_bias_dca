@@ -118,8 +118,6 @@ def test_scalp_short_profiles_added():
 
 
 def test_structure_profiles_use_five_minute_universe():
-    h2 = _profile("h2l2")
-    scalp = _profile("struct_scalp")
     universe = {
         "BTC-USDT-SWAP",
         "ETH-USDT-SWAP",
@@ -128,7 +126,10 @@ def test_structure_profiles_use_five_minute_universe():
         "OKB-USDT-SWAP",
         "BNB-USDT-SWAP",
     }
-    for cfg in (h2, scalp):
+    from app.config.loader import STRUCTURE_PROFILE_KINDS, structure_kinds_for
+
+    for name, kinds in STRUCTURE_PROFILE_KINDS.items():
+        cfg = _profile(name)
         assert cfg.ledger_initial_equity_usdt == "1000"
         assert cfg.leverage == "10"
         assert cfg.margin_pct_per_level == "2.00"
@@ -136,9 +137,8 @@ def test_structure_profiles_use_five_minute_universe():
         assert cfg.max_hold_minutes == 0
         assert cfg.signal_timeframe == "5m"
         assert set(cfg.universe) == universe
-        assert cfg.entry_order_type == "market"
-    assert h2.entry_mode == "structure_h2l2"
-    assert scalp.entry_mode == "structure_scalp"
+        assert cfg.entry_mode == "structure_signal"
+        assert set(structure_kinds_for(cfg)) == set(kinds)
 
 
 def test_live_trading_rejected_in_yaml(tmp_path):

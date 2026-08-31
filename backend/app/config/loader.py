@@ -143,6 +143,7 @@ class StrategyConfig(BaseModel):
     profile_label: str = "短线"
     universe: list[str] = Field(default_factory=list)
     signal_timeframe: str = ""
+    structure_kinds: list[str] = Field(default_factory=list)
 
     def snapshot(self) -> dict[str, Any]:
         payload = self.model_dump(exclude={"raw"})
@@ -180,10 +181,18 @@ STRATEGY_PROFILES = (
     "scalp_a",
     "scalp_b",
     "scalp_c",
+    "disc_gap",
     "h2l2",
+    "mid50",
+    "fail_fail",
+    "inv1",
+    "third_fail",
+    "ema_fill",
+    "trend_break",
     "struct_scalp",
+    "wedge",
 )
-STRUCTURE_ENTRY_MODES = frozenset({"structure_h2l2", "structure_scalp"})
+STRUCTURE_ENTRY_MODES = frozenset({"structure_h2l2", "structure_scalp", "structure_signal"})
 STRUCTURE_UNIVERSE = (
     "BTC-USDT-SWAP",
     "ETH-USDT-SWAP",
@@ -192,6 +201,44 @@ STRUCTURE_UNIVERSE = (
     "OKB-USDT-SWAP",
     "BNB-USDT-SWAP",
 )
+TREND_SETUP_KINDS = frozenset({
+    "h2",
+    "l2",
+    "discount_long",
+    "discount_short",
+    "mid50_long",
+    "mid50_short",
+    "fail_fail_long",
+    "fail_fail_short",
+})
+ALWAYS_IN_KINDS = frozenset({
+    "inv1_long",
+    "inv1_short",
+    "third_fail_long",
+    "third_fail_short",
+    "ema_fill_long",
+    "ema_fill_short",
+    "trend_break_long",
+    "trend_break_short",
+})
+SCALP_SETUP_KINDS = frozenset({
+    "range_long",
+    "range_short",
+    "wedge_long",
+    "wedge_short",
+})
+STRUCTURE_PROFILE_KINDS: dict[str, tuple[str, ...]] = {
+    "disc_gap": ("discount_long", "discount_short"),
+    "h2l2": ("h2", "l2"),
+    "mid50": ("mid50_long", "mid50_short"),
+    "fail_fail": ("fail_fail_long", "fail_fail_short"),
+    "inv1": ("inv1_long", "inv1_short"),
+    "third_fail": ("third_fail_long", "third_fail_short"),
+    "ema_fill": ("ema_fill_long", "ema_fill_short"),
+    "trend_break": ("trend_break_long", "trend_break_short"),
+    "struct_scalp": ("range_long", "range_short"),
+    "wedge": ("wedge_long", "wedge_short"),
+}
 
 PROFILE_DEFAULT_LABELS = {
     "short": "短线",
@@ -200,14 +247,43 @@ PROFILE_DEFAULT_LABELS = {
     "scalp_a": "空A·5m",
     "scalp_b": "空B·10m",
     "scalp_c": "空C·15m",
-    "h2l2": "顺势手册",
-    "struct_scalp": "逆势剥头皮",
+    "disc_gap": "折扣缺口",
+    "h2l2": "H2/L2",
+    "mid50": "50%限价",
+    "fail_fail": "失败再失败",
+    "inv1": "逆1失败",
+    "third_fail": "第三根未遂",
+    "ema_fill": "EMA回补",
+    "trend_break": "顺势突破",
+    "struct_scalp": "区间剥头皮",
+    "wedge": "三推反转",
 }
 
 
 def is_structure_entry(config: StrategyConfig | None = None, entry_mode: str | None = None) -> bool:
     mode = entry_mode if entry_mode is not None else (config.entry_mode if config else "")
-    return mode in STRUCTURE_ENTRY_MODES
+    return mode in STRUCTURE_ENTRY_MODES or str(mode).startswith("structure")
+
+
+def structure_kinds_for(config: StrategyConfig) -> frozenset[str]:
+    if config.structure_kinds:
+        return frozenset(config.structure_kinds)
+    mapped = STRUCTURE_PROFILE_KINDS.get(config.profile_id)
+    if mapped:
+        return frozenset(mapped)
+    if config.entry_mode == "structure_h2l2":
+        return TREND_SETUP_KINDS | ALWAYS_IN_KINDS
+    if config.entry_mode == "structure_scalp":
+        return SCALP_SETUP_KINDS
+    return frozenset()
+
+
+def structure_scan_flags(kinds: frozenset[str]) -> tuple[bool, bool, bool]:
+    return (
+        bool(kinds & TREND_SETUP_KINDS),
+        bool(kinds & SCALP_SETUP_KINDS),
+        bool(kinds & ALWAYS_IN_KINDS),
+    )
 
 
 def _parse_universe(raw: Any) -> list[str]:
@@ -357,6 +433,7 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
             list(STRUCTURE_UNIVERSE) if str(overlay.get("entry_mode") or "").startswith("structure") else []
         ),
         signal_timeframe=str(overlay.get("signal_timeframe") or ""),
+        structure_kinds=[str(item) for item in (overlay.get("structure_kinds") or [])],
         leverage=str(_nested(raw, "account", "leverage", default=confirmed.leverage)),
         margin_mode=_nested(raw, "account", "margin_mode", default="isolated"),
         position_mode=_nested(raw, "account", "position_mode", default="long_short"),

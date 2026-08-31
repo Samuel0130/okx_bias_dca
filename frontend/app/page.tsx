@@ -20,8 +20,16 @@ type ProfileId =
   | "scalp_a"
   | "scalp_b"
   | "scalp_c"
+  | "disc_gap"
   | "h2l2"
-  | "struct_scalp";
+  | "mid50"
+  | "fail_fail"
+  | "inv1"
+  | "third_fail"
+  | "ema_fill"
+  | "trend_break"
+  | "struct_scalp"
+  | "wedge";
 
 type Dashboard = {
   banner: {
@@ -102,6 +110,8 @@ type Cycle = {
   startedAt: string;
   closedAt?: string | null;
   closeReason: string | null;
+  signalKind?: string | null;
+  signalReason?: string | null;
 };
 
 type Fill = {
@@ -171,7 +181,7 @@ function closeReasonLabel(reason: string | null | undefined): string {
     exchange_forced_close: "强平",
     manual_flatten: "手动强平",
     exchange_rejected: "拒单",
-    reconcile_qty: "对账平仓",
+    signal_reverse: "反向翻仓",
   };
   return map[reason] || reason;
 }
@@ -181,6 +191,33 @@ function isSuccessfulClosedTrade(row: Cycle): boolean {
   if (ABANDONED_CLOSE_REASONS.has(row.closeReason || "")) return false;
   // 真正进过场：有均价，或产生过手续费/盈亏
   return Boolean(row.averagePrice) || num(row.totalFee) !== 0 || num(row.realizedPnl) !== 0;
+}
+
+function signalKindLabel(kind: string | null | undefined): string {
+  if (!kind) return "";
+  const map: Record<string, string> = {
+    h2: "H2",
+    l2: "L2",
+    discount_long: "折扣缺口",
+    discount_short: "折扣缺口",
+    mid50_long: "50%限价",
+    mid50_short: "50%限价",
+    fail_fail_long: "失败再失败",
+    fail_fail_short: "失败再失败",
+    inv1_long: "逆1失败",
+    inv1_short: "逆1失败",
+    third_fail_long: "第三根未遂",
+    third_fail_short: "第三根未遂",
+    ema_fill_long: "EMA回补",
+    ema_fill_short: "EMA回补",
+    trend_break_long: "顺势突破",
+    trend_break_short: "顺势突破",
+    range_long: "区间多",
+    range_short: "区间空",
+    wedge_long: "三推多",
+    wedge_short: "三推空",
+  };
+  return map[kind] || kind;
 }
 
 function statusLabel(status: string): string {
@@ -243,11 +280,30 @@ const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
   scalp_a: { name: "空A·5m", hint: "反弹 1.5% 开空 · 止盈 0.8% · 止损 1.5% · 持有 5m" },
   scalp_b: { name: "空B·10m", hint: "反弹 2% 开空 · 止盈 1% · 止损 2% · 持有 10m" },
   scalp_c: { name: "空C·15m", hint: "反弹 2.5% 开空 · 止盈 1.5% · 止损 3% · 持有 15m" },
-  h2l2: { name: "顺势手册", hint: "BTC/ETH 等 5m · 缺口/H2L2/50%/失败再失败 + Always-in · 1R" },
-  struct_scalp: { name: "逆势剥头皮", hint: "BTC/ETH 等 5m · 区间高抛低吸 / 三推限价 · 1R" },
+  h2l2: { name: "H2/L2", hint: "BTC/ETH 等 5m · 强趋势两段回调 H2/L2 · 1R" },
+  disc_gap: { name: "折扣缺口", hint: "BTC/ETH 等 5m · 弱趋势折扣区缺口限价 · 1R" },
+  mid50: { name: "50%限价", hint: "BTC/ETH 等 5m · 强趋势推进段 50% · 1R" },
+  fail_fail: { name: "失败再失败", hint: "BTC/ETH 等 5m · 突破失败再失败 · 1R" },
+  inv1: { name: "逆1失败", hint: "BTC/ETH 等 5m · Always-in 逆1失败 · 1R" },
+  third_fail: { name: "第三根未遂", hint: "BTC/ETH 等 5m · 第二根逆势K反手 · 1R" },
+  ema_fill: { name: "EMA回补", hint: "BTC/ETH 等 5m · 首次回补 EMA20 · 1R" },
+  trend_break: { name: "顺势突破", hint: "BTC/ETH 等 5m · 趋势K极值外突破 · 1R" },
+  struct_scalp: { name: "区间剥头皮", hint: "BTC/ETH 等 5m · 震荡区间高抛低吸 · 1R" },
+  wedge: { name: "三推反转", hint: "BTC/ETH 等 5m · 宽通道三推限价 · 1R" },
 };
 
-const STRUCTURE_PROFILES = new Set<ProfileId>(["h2l2", "struct_scalp"]);
+const STRUCTURE_PROFILES = new Set<ProfileId>([
+  "disc_gap",
+  "h2l2",
+  "mid50",
+  "fail_fail",
+  "inv1",
+  "third_fail",
+  "ema_fill",
+  "trend_break",
+  "struct_scalp",
+  "wedge",
+]);
 
 const FALLBACK_PROFILES = (Object.keys(PROFILE_META) as ProfileId[]).map((id) => ({
   id,
@@ -440,7 +496,7 @@ export default function Page() {
                 key={card.id}
                 type="button"
                 onClick={() => setProfile(id)}
-                className={`-mb-px flex min-w-[110px] flex-1 items-end justify-between gap-2 border-b-2 px-2 py-2 text-left transition ${
+                className={`-mb-px flex min-w-[92px] flex-1 items-end justify-between gap-2 border-b-2 px-2 py-2 text-left transition ${
                   active ? "border-warn text-text" : "border-transparent text-muted hover:text-text"
                 }`}
               >
@@ -796,7 +852,7 @@ function CycleTable({
                 <td className="px-3 py-2">
                   <div className="font-medium">{symbolOf(row.instId)}</div>
                   <div className="text-[10px] text-muted">
-                    {statusLabel(row.status)}
+                    {signalKindLabel(row.signalKind) || statusLabel(row.status)}
                     {row.currentLevel ? ` · ${row.currentLevel}档` : ""}
                   </div>
                 </td>

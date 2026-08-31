@@ -305,8 +305,16 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
         "scalp_a": ("空A·5m", "反弹 1.5% 开空 · 止盈 0.8% · 持有 5m"),
         "scalp_b": ("空B·10m", "反弹 2% 开空 · 止盈 1% · 持有 10m"),
         "scalp_c": ("空C·15m", "反弹 2.5% 开空 · 止盈 1.5% · 持有 15m"),
-        "h2l2": ("顺势手册", "BTC/ETH 等 5m · 缺口/H2L2/50%/失败再失败 + Always-in · 1R"),
-        "struct_scalp": ("逆势剥头皮", "BTC/ETH 等 5m · 区间高抛低吸 / 三推限价 · 1R"),
+        "h2l2": ("H2/L2", "BTC/ETH 等 5m · 强趋势两段回调 H2/L2 · 1R"),
+        "disc_gap": ("折扣缺口", "BTC/ETH 等 5m · 弱趋势折扣区缺口限价 · 1R"),
+        "mid50": ("50%限价", "BTC/ETH 等 5m · 强趋势推进段 50% · 1R"),
+        "fail_fail": ("失败再失败", "BTC/ETH 等 5m · 突破失败再失败 · 1R"),
+        "inv1": ("逆1失败", "BTC/ETH 等 5m · Always-in 逆1失败 · 1R"),
+        "third_fail": ("第三根未遂", "BTC/ETH 等 5m · 第二根逆势K反手 · 1R"),
+        "ema_fill": ("EMA回补", "BTC/ETH 等 5m · 首次回补 EMA20 · 1R"),
+        "trend_break": ("顺势突破", "BTC/ETH 等 5m · 趋势K极值外突破 · 1R"),
+        "struct_scalp": ("区间剥头皮", "BTC/ETH 等 5m · 震荡区间高抛低吸 · 1R"),
+        "wedge": ("三推反转", "BTC/ETH 等 5m · 宽通道三推限价 · 1R"),
     }
     for profile_id in STRATEGY_PROFILES:
         ov = overlays.get(profile_id) or {}
@@ -528,6 +536,8 @@ async def list_cycles(session: AsyncSession, profile: str = "short") -> list[dic
                 "realizedPnl": str(row.realized_pnl),
                 "totalFee": str(row.total_fee),
                 "closeReason": row.close_reason,
+                "signalKind": (row.config_snapshot_json or {}).get("signal_kind"),
+                "signalReason": (row.config_snapshot_json or {}).get("signal_reason"),
                 "startedAt": isoformat_z(row.started_at),
                 "closedAt": isoformat_z(row.closed_at),
                 "levels": [

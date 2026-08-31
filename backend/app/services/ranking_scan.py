@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.config.loader import StrategyConfig, is_structure_entry
+from app.config.loader import StrategyConfig, is_structure_entry, structure_kinds_for, structure_scan_flags
 from app.core.decimal_utils import D, ZERO
 from app.core.scheduler_time import current_closed_candle_open, same_candle_open
 from app.exchange.base import ExchangeClient
@@ -416,9 +416,8 @@ class RankingScanService:
         active = await self._load_active_cycles(session)
         active_map = {row.inst_id: row for row in active}
         bar = self.config.signal_timeframe or "5m"
-        enable_h2 = self.config.entry_mode == "structure_h2l2"
-        enable_scalp = self.config.entry_mode == "structure_scalp"
-        enable_always = enable_h2
+        kinds = structure_kinds_for(self.config)
+        enable_h2, enable_scalp, enable_always = structure_scan_flags(kinds)
         now = utcnow()
         placed = 0
         paper_like = self.config.execution_phase in {"signal_only", "paper"}
@@ -486,16 +485,20 @@ class RankingScanService:
                             cycle_id=row.id,
                         )
 
-            signals = scan_last_bar(
-                o,
-                h,
-                l,
-                c,
-                tick=tick,
-                enable_h2l2=enable_h2,
-                enable_scalp=enable_scalp,
-                enable_always=enable_always,
-            )
+            signals = [
+                item
+                for item in scan_last_bar(
+                    o,
+                    h,
+                    l,
+                    c,
+                    tick=tick,
+                    enable_h2l2=enable_h2,
+                    enable_scalp=enable_scalp,
+                    enable_always=enable_always,
+                )
+                if not kinds or item.kind in kinds
+            ]
             signal = pick_structure_signal(signals)
             if signal is None:
                 signal = self._pending_reverse.get(inst_id)
