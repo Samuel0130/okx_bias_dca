@@ -801,3 +801,32 @@ def test_short_take_profit_below_entry():
     stops = [i for i in miss if i.kind == IntentKind.CLOSE_CYCLE]
     assert len(stops) == 1
     assert stops[0].payload["close_reason"] == "stop_loss"
+
+
+def test_structure_signal_uses_1r_stop_and_target():
+    engine = StrategyEngine(load_strategy_config(ROOT / "config" / "strategy.demo.yaml", "h2l2"))
+    cycle = CycleState(
+        cycle_id="s1",
+        short_id="S1",
+        inst_id="BTC-USDT-SWAP",
+        status=CycleStatus.OPEN,
+        anchor_price=D("100"),
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels={1},
+        lots=[_lot("100")],
+        take_profit_price=None,
+        entry_rank=0,
+        entry_change_24h=D("0"),
+        direction="long",
+        config_snapshot={"signal_stop_price": "98", "signal_take_profit_price": "102"},
+    )
+    inst = _inst("BTC-USDT-SWAP")
+    tp = engine.after_fill(cycle, inst)
+    assert tp is not None
+    assert tp.payload["take_profit_price"] == "102"
+    assert engine._effective_stop_price(cycle) == D("98")
+    hit_stop = engine.on_price(cycle, D("97.5"), D("97.5"), inst, Decimal("1000"))
+    assert any(i.payload.get("close_reason") == "stop_loss" for i in hit_stop)
+    cycle.take_profit_price = D("102")
+    hit_tp = engine.on_price(cycle, D("102.5"), D("102.5"), inst, Decimal("1000"))
+    assert any(i.payload.get("close_reason") == "take_profit" for i in hit_tp)

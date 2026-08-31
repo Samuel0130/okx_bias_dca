@@ -7,11 +7,11 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
 from sqlalchemy import select
 
-from app.config.loader import load_all_strategy_profiles
+from app.config.loader import is_structure_entry, load_all_strategy_profiles
 from app.config.paths import resolve_strategy_config_path
 from app.core.db import create_schema, get_session_factory
 from app.core.decimal_utils import D
-from app.core.scheduler_time import next_scan_at
+from app.core.scheduler_time import bar_minutes, next_scan_at
 from app.core.settings import get_settings
 from app.exchange.okx_demo import OkxDemoClient
 from app.execution.bill_sync import sync_account_bills
@@ -74,17 +74,33 @@ async def _on_ws_message(channel: str, data: list[dict]) -> None:
 
 async def run_scan(services: list[RankingScanService]) -> None:
     factory = get_session_factory()
-    try:
-        async with factory() as session:
-            await services[0].scan(session)
-    except Exception as exc:
-        print(f"榜单扫描失败: {exc}", flush=True)
+    ranking_services = [s for s in services if not is_structure_entry(s.config)]
+    if ranking_services:
+        try:
+            async with factory() as session:
+                await ranking_services[0].scan(session)
+        except Exception as exc:
+            print(f"榜单扫描失败: {exc}", flush=True)
+        for service in ranking_services:
+            async with factory() as session:
+                try:
+                    await service.process_latest_ranking(session)
+                except Exception as exc:
+                    print(f"{service.config.profile_label}: 开仓扫描失败 {exc}", flush=True)
+
+
+async def run_structure_scan(services: list[RankingScanService]) -> None:
+    factory = get_session_factory()
     for service in services:
+        if not is_structure_entry(service.config):
+            continue
         async with factory() as session:
             try:
-                await service.process_latest_ranking(session)
+                placed = await service.process_structure_signals(session)
+                if placed:
+                    print(f"{service.config.profile_label}: 结构信号开仓 {placed}", flush=True)
             except Exception as exc:
-                print(f"{service.config.profile_label}: 开仓扫描失败 {exc}", flush=True)
+                print(f"{service.config.profile_label}: 结构扫描失败 {exc}", flush=True)
 
 
 async def _active_inst_ids() -> set[str]:
@@ -230,7 +246,10 @@ async def main() -> None:
                 for service in services:
                     try:
                         closed = await service.close_unsubmitted_cycles(session)
-                        created = await service.process_latest_ranking(session)
+                        if is_structure_entry(service.config):
+                            created = await service.process_structure_signals(session)
+                        else:
+                            created = await service.process_latest_ranking(session)
                         print(
                             f"{service.config.profile_label}: 关闭理论周期 {closed} 个，提交开仓意图 {created} 个",
                             flush=True,
@@ -259,6 +278,31 @@ async def main() -> None:
             replace_existing=True,
         )
 
+    struct_minutes = 5
+    for cfg in profiles.values():
+        if is_structure_entry(cfg) and cfg.signal_timeframe:
+            struct_minutes = bar_minutes(cfg.signal_timeframe, 5)
+            break
+
+    async def structure_job() -> None:
+        await run_structure_scan(services)
+        try:
+            await public_ws.set_instruments(await _active_inst_ids())
+        except Exception:
+            pass
+        scheduler.add_job(
+            structure_job,
+            DateTrigger(
+                run_date=next_scan_at(
+                    datetime.now(timezone.utc),
+                    base_config.execution_delay_seconds,
+                    bar_minutes=struct_minutes,
+                )
+            ),
+            id="structure_scan",
+            replace_existing=True,
+        )
+
     async def price_rest_job() -> None:
         try:
             await asyncio.wait_for(rest_price_fallback(services, client, book), timeout=25.0)
@@ -267,6 +311,12 @@ async def main() -> None:
 
     first = next_scan_at(datetime.now(timezone.utc), base_config.execution_delay_seconds)
     scheduler.add_job(ranking_job, DateTrigger(run_date=first), id="ranking_scan")
+    first_struct = next_scan_at(
+        datetime.now(timezone.utc),
+        base_config.execution_delay_seconds,
+        bar_minutes=struct_minutes,
+    )
+    scheduler.add_job(structure_job, DateTrigger(run_date=first_struct), id="structure_scan")
     # REST 降为兜底 + 成交同步，主路径改走公开行情 WS
     scheduler.add_job(
         price_rest_job,

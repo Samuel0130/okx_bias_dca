@@ -7,6 +7,7 @@ from enum import StrEnum
 from uuid import uuid4
 
 from app.config.loader import StrategyConfig
+from app.strategy.mnq_structure import StructureSignal
 from app.core.decimal_utils import D, ONE, ZERO, pct_to_ratio
 from app.ranking.engine import RankingCandidate, is_excluded_inst
 from app.strategy.contract_size import InstrumentSpec, contracts_from_notional
@@ -69,6 +70,7 @@ class CycleState:
     trail_stop_price: Decimal | None = None
     opened_at: datetime | None = None
     watch_started_at: datetime | None = None
+    direction: str = ""
 
     def current_filled(self) -> int:
         return len(self.filled_levels)
@@ -118,7 +120,11 @@ class StrategyEngine:
     def __init__(self, config: StrategyConfig) -> None:
         self.config = config
 
-    def _short(self) -> bool:
+    def _short(self, cycle: CycleState | None = None) -> bool:
+        if cycle is not None:
+            raw = cycle.direction or (cycle.config_snapshot or {}).get("cycle_direction")
+            if raw:
+                return is_short(str(raw))
         return is_short(self.config.direction)
 
     def on_ranking(
@@ -372,6 +378,60 @@ class StrategyEngine:
             active_count += 1
         return intents
 
+    def create_structure_cycle(
+        self,
+        inst_id: str,
+        last: Decimal,
+        instrument: dict,
+        equity: Decimal,
+        signal: StructureSignal,
+    ) -> Intent:
+        cycle_id = str(uuid4())
+        short_id = cycle_id.replace("-", "")[:6].upper()
+        spec = _spec_from_instrument(instrument)
+        size = quote_position_size(
+            mode=self.config.sizing_mode,
+            equity=equity,
+            leverage=D(self.config.leverage),
+            margin_pct_per_level=D(self.config.margin_pct_per_level),
+            fixed_margin_usdt=D(self.config.fixed_margin_usdt),
+            fixed_notional_usdt=D(self.config.fixed_notional_usdt),
+            total_margin_pct=D(self.config.total_margin_pct),
+            ranking_limit=max(self.config.ranking_limit, 1),
+        )
+        contracts = contracts_from_notional(size.notional, last, spec, D(self.config.leverage))
+        snap = self.config.snapshot()
+        snap["cycle_direction"] = signal.direction
+        snap["signal_kind"] = signal.kind
+        snap["signal_reason"] = signal.reason
+        snap["signal_entry_price"] = str(signal.entry)
+        snap["signal_stop_price"] = str(signal.stop)
+        snap["signal_take_profit_price"] = str(signal.target)
+        return Intent(
+            IntentKind.CREATE_CYCLE,
+            inst_id,
+            signal.reason,
+            {
+                "cycle_id": cycle_id,
+                "short_id": short_id,
+                "direction": signal.direction,
+                "anchor_price": str(last),
+                "pullback_price": str(last),
+                "defer_entry": False,
+                "entry_rank": 0,
+                "entry_change_24h": "0",
+                "levels": [{"level": 1, "target_price": str(last)}],
+                "target_notional": str(size.notional),
+                "target_margin": str(size.margin),
+                "contracts": str(contracts.contracts),
+                "rejected": contracts.rejected,
+                "reject_reason": contracts.reason,
+                "sizing_mode": self.config.sizing_mode,
+                "hypothesis": True,
+                "config_snapshot": snap,
+            },
+        )
+
     def on_price(
         self,
         cycle: CycleState,
@@ -406,7 +466,7 @@ class StrategyEngine:
                         cycle.inst_id,
                         (
                             "触及止损（空头均价上方回撤）"
-                            if self._short()
+                            if self._short(cycle)
                             else "触及止损（满档后再跌，或均价回撤碰到 10x 强平前）"
                         ),
                         {
@@ -459,7 +519,7 @@ class StrategyEngine:
         if cycle.status != CycleStatus.OPEN:
             return intents
         # 空头账本当前只做单档剥头皮，不加仓。
-        if self._short():
+        if self._short(cycle):
             return intents
         allow_dca = True
         if not cycle.in_ranking and not self.config.ranking_exit_allow_new_dca:
@@ -540,7 +600,7 @@ class StrategyEngine:
         # 做多：仍在均价下方；做空：仍在均价上方（都在亏）
         underwater = (
             max(market_price, mark_price) > avg
-            if self._short()
+            if self._short(cycle)
             else min(market_price, mark_price) < avg
         )
         if not underwater:
@@ -550,7 +610,7 @@ class StrategyEngine:
             cycle.inst_id,
             (
                 f"开仓已满 {minutes} 分钟仍在均价上方，时间止损"
-                if self._short()
+                if self._short(cycle)
                 else f"开仓已满 {minutes} 分钟仍在均价下方，时间止损"
             ),
             {
@@ -673,6 +733,15 @@ class StrategyEngine:
         ]
 
     def _effective_stop_price(self, cycle: CycleState) -> Decimal | None:
+        snap = cycle.config_snapshot or {}
+        raw_signal = snap.get("signal_stop_price")
+        if raw_signal:
+            try:
+                px = D(str(raw_signal))
+            except Exception:
+                px = ZERO
+            if px > ZERO:
+                return px
         if not self.config.stop_loss_enabled:
             return None
         if not cycle.filled_levels:
@@ -680,7 +749,7 @@ class StrategyEngine:
         stops: list[Decimal] = []
         last_px = _last_filled_level_price(cycle)
         last_level_pct = D(self.config.stop_loss_after_last_level_pct or "0")
-        short = self._short()
+        short = self._short(cycle)
         if (
             last_px is not None
             and last_level_pct > ZERO
@@ -704,7 +773,7 @@ class StrategyEngine:
         stop_px = self._effective_stop_price(cycle)
         if stop_px is None:
             return False
-        if self._short():
+        if self._short(cycle):
             return max(market_price, mark_price) >= stop_px
         return min(market_price, mark_price) <= stop_px
 
@@ -712,7 +781,7 @@ class StrategyEngine:
         tp = cycle.take_profit_price
         if tp is None:
             return False
-        if self._short():
+        if self._short(cycle):
             return market_price <= tp
         return market_price >= tp
 
@@ -729,7 +798,7 @@ class StrategyEngine:
         low_now = market_price if market_price <= mark_price else mark_price
         filled_n = max(cycle.filled_levels) if cycle.filled_levels else 0
         can_arm = filled_n >= self.config.take_profit_trail_min_levels
-        short = self._short()
+        short = self._short(cycle)
         if short:
             armed = cycle.trail_armed or (can_arm and low_now <= tp)
             if not armed:
@@ -835,6 +904,46 @@ class StrategyEngine:
     def after_fill(self, cycle: CycleState, instrument: dict) -> Intent | None:
         if not cycle.lots:
             return None
+        short = self._short(cycle)
+        snap = cycle.config_snapshot or {}
+        raw_stop = snap.get("signal_stop_price")
+        raw_tp = snap.get("signal_take_profit_price")
+        if raw_stop or raw_tp:
+            avg = weighted_average_price(cycle.lots)
+            if avg > ZERO:
+                try:
+                    stop = D(str(raw_stop)) if raw_stop else ZERO
+                except Exception:
+                    stop = ZERO
+                if stop > ZERO:
+                    risk = abs(avg - stop)
+                    if risk > ZERO:
+                        tp = avg - risk if short else avg + risk
+                        return Intent(
+                            IntentKind.UPDATE_TAKE_PROFIT,
+                            cycle.inst_id,
+                            "按信号 1R 重算止盈",
+                            {
+                                "cycle_id": cycle.cycle_id,
+                                "take_profit_price": str(tp),
+                                "average_price": str(avg),
+                                "mode": "signal_1r",
+                                "hypothesis": True,
+                            },
+                        )
+                if raw_tp:
+                    return Intent(
+                        IntentKind.UPDATE_TAKE_PROFIT,
+                        cycle.inst_id,
+                        "按信号目标价止盈",
+                        {
+                            "cycle_id": cycle.cycle_id,
+                            "take_profit_price": str(raw_tp),
+                            "average_price": str(avg),
+                            "mode": "signal_target",
+                            "hypothesis": True,
+                        },
+                    )
         level_prices = [lv.target_price for lv in cycle.levels]
         filled_level = max(cycle.filled_levels) if cycle.filled_levels else 1
         quote = calculate_take_profit(
@@ -845,7 +954,7 @@ class StrategyEngine:
             taker_fee_pct=D(self.config.taker_fee_pct),
             level_prices=level_prices,
             current_filled_level=filled_level,
-            short=self._short(),
+            short=short,
         )
         return Intent(
             IntentKind.UPDATE_TAKE_PROFIT,

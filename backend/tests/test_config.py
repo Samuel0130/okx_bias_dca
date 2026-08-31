@@ -117,6 +117,30 @@ def test_scalp_short_profiles_added():
         assert cfg.entry_mode == "pullback_on_rank"
 
 
+def test_structure_profiles_use_five_minute_universe():
+    h2 = _profile("h2l2")
+    scalp = _profile("struct_scalp")
+    universe = {
+        "BTC-USDT-SWAP",
+        "ETH-USDT-SWAP",
+        "SOL-USDT-SWAP",
+        "XRP-USDT-SWAP",
+        "OKB-USDT-SWAP",
+        "BNB-USDT-SWAP",
+    }
+    for cfg in (h2, scalp):
+        assert cfg.ledger_initial_equity_usdt == "1000"
+        assert cfg.leverage == "10"
+        assert cfg.margin_pct_per_level == "2.00"
+        assert cfg.max_levels == 1
+        assert cfg.max_hold_minutes == 0
+        assert cfg.signal_timeframe == "5m"
+        assert set(cfg.universe) == universe
+        assert cfg.entry_order_type == "market"
+    assert h2.entry_mode == "structure_h2l2"
+    assert scalp.entry_mode == "structure_scalp"
+
+
 def test_live_trading_rejected_in_yaml(tmp_path):
     text = (ROOT / "config" / "strategy.demo.yaml").read_text(encoding="utf-8")
     text = text.replace("live_trading_enabled: false", "live_trading_enabled: true")

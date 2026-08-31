@@ -233,7 +233,7 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
 
 
 async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[dict]:
-    from app.config.loader import PROFILE_DEFAULT_LABELS
+    from app.config.loader import PROFILE_DEFAULT_LABELS, is_structure_entry
     from app.strategy.direction import is_short
 
     ledgers = {row.name: row for row in (await session.scalars(select(StrategyLedger))).all()}
@@ -246,6 +246,8 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
         "scalp_a": ("空A·5m", "反弹 1.5% 开空 · 止盈 0.8% · 持有 5m"),
         "scalp_b": ("空B·10m", "反弹 2% 开空 · 止盈 1% · 持有 10m"),
         "scalp_c": ("空C·15m", "反弹 2.5% 开空 · 止盈 1.5% · 持有 15m"),
+        "h2l2": ("H2/L2", "BTC/ETH 等 5m · H2多/L2空 · 结构止损 1R"),
+        "struct_scalp": ("结构剥头皮", "BTC/ETH 等 5m · 区间/三推 · 结构止损 1R"),
     }
     for profile_id in STRATEGY_PROFILES:
         ov = overlays.get(profile_id) or {}
@@ -257,7 +259,10 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
         tp = str(ov.get("take_profit_pct") or "")
         hold = ov.get("max_hold_minutes")
         direction = str(ov.get("direction") or "long")
-        if pb and tp and hold is not None:
+        entry_mode = str(ov.get("entry_mode") or "")
+        if is_structure_entry(entry_mode=entry_mode):
+            subtitle = default_sub
+        elif pb and tp and hold is not None:
             if is_short(direction):
                 subtitle = f"反弹 {pb}% 开空 · 止盈 {tp}% · 持有 {hold}m"
             else:

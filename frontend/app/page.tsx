@@ -13,7 +13,15 @@ import {
 
 const API = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
 
-type ProfileId = "short" | "wave" | "pullback" | "scalp_a" | "scalp_b" | "scalp_c";
+type ProfileId =
+  | "short"
+  | "wave"
+  | "pullback"
+  | "scalp_a"
+  | "scalp_b"
+  | "scalp_c"
+  | "h2l2"
+  | "struct_scalp";
 
 type Dashboard = {
   banner: {
@@ -234,6 +242,8 @@ const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
   scalp_a: { name: "空A·5m", hint: "反弹 1.5% 开空 · 止盈 0.8% · 止损 1.5% · 持有 5m" },
   scalp_b: { name: "空B·10m", hint: "反弹 2% 开空 · 止盈 1% · 止损 2% · 持有 10m" },
   scalp_c: { name: "空C·15m", hint: "反弹 2.5% 开空 · 止盈 1.5% · 止损 3% · 持有 15m" },
+  h2l2: { name: "H2/L2", hint: "BTC/ETH 等 5m · H2多/L2空 · 结构止损 1R" },
+  struct_scalp: { name: "结构剥头皮", hint: "BTC/ETH 等 5m · 区间/三推 · 结构止损 1R" },
 };
 
 const FALLBACK_PROFILES = (Object.keys(PROFILE_META) as ProfileId[]).map((id) => ({

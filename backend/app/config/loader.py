@@ -141,6 +141,8 @@ class StrategyConfig(BaseModel):
 
     profile_id: str = "short"
     profile_label: str = "短线"
+    universe: list[str] = Field(default_factory=list)
+    signal_timeframe: str = ""
 
     def snapshot(self) -> dict[str, Any]:
         payload = self.model_dump(exclude={"raw"})
@@ -171,7 +173,25 @@ def _nested(raw: dict[str, Any], *keys: str, default: Any = None) -> Any:
     return cursor
 
 
-STRATEGY_PROFILES = ("short", "wave", "pullback", "scalp_a", "scalp_b", "scalp_c")
+STRATEGY_PROFILES = (
+    "short",
+    "wave",
+    "pullback",
+    "scalp_a",
+    "scalp_b",
+    "scalp_c",
+    "h2l2",
+    "struct_scalp",
+)
+STRUCTURE_ENTRY_MODES = frozenset({"structure_h2l2", "structure_scalp"})
+STRUCTURE_UNIVERSE = (
+    "BTC-USDT-SWAP",
+    "ETH-USDT-SWAP",
+    "SOL-USDT-SWAP",
+    "XRP-USDT-SWAP",
+    "OKB-USDT-SWAP",
+    "BNB-USDT-SWAP",
+)
 
 PROFILE_DEFAULT_LABELS = {
     "short": "短线",
@@ -180,7 +200,31 @@ PROFILE_DEFAULT_LABELS = {
     "scalp_a": "空A·5m",
     "scalp_b": "空B·10m",
     "scalp_c": "空C·15m",
+    "h2l2": "H2/L2",
+    "struct_scalp": "结构剥头皮",
 }
+
+
+def is_structure_entry(config: StrategyConfig | None = None, entry_mode: str | None = None) -> bool:
+    mode = entry_mode if entry_mode is not None else (config.entry_mode if config else "")
+    return mode in STRUCTURE_ENTRY_MODES
+
+
+def _parse_universe(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        items = raw.split(",")
+    else:
+        items = list(raw)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        inst = str(item).strip()
+        if inst and inst not in seen:
+            seen.add(inst)
+            out.append(inst)
+    return out
 
 
 def load_strategy_config(path: str | Path, profile: str | None = None) -> StrategyConfig:
@@ -309,6 +353,10 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
                 _nested(raw, "entry", "pullback_timeout_minutes", default=0) or 0,
             )
         ),
+        universe=_parse_universe(overlay.get("universe")) or (
+            list(STRUCTURE_UNIVERSE) if str(overlay.get("entry_mode") or "").startswith("structure") else []
+        ),
+        signal_timeframe=str(overlay.get("signal_timeframe") or ""),
         leverage=str(_nested(raw, "account", "leverage", default=confirmed.leverage)),
         margin_mode=_nested(raw, "account", "margin_mode", default="isolated"),
         position_mode=_nested(raw, "account", "position_mode", default="long_short"),

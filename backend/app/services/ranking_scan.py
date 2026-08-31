@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config.loader import StrategyConfig
+from app.config.loader import StrategyConfig, is_structure_entry
 from app.core.decimal_utils import D, ZERO
 from app.core.scheduler_time import current_closed_candle_open, same_candle_open
 from app.exchange.base import ExchangeClient
@@ -42,6 +42,7 @@ from app.ranking.engine import (
     take_entry_slots,
     take_open_slots,
 )
+from app.strategy.mnq_structure import confirmed_ohlc, min_bars, scan_last_bar
 from app.strategy.contract_size import contracts_from_notional
 from app.strategy.direction import is_short, trade_side
 from app.strategy.engine import CycleState, Intent, IntentKind, StrategyEngine, _spec_from_instrument
@@ -260,6 +261,8 @@ class RankingScanService:
         return closed
 
     async def process_latest_ranking(self, session: AsyncSession) -> int:
+        if is_structure_entry(self.config):
+            return 0
         snapshot = await session.scalar(
             select(RankingSnapshot).order_by(RankingSnapshot.scanned_at.desc()).limit(1)
         )
@@ -377,6 +380,81 @@ class RankingScanService:
         await session.commit()
         return placed
 
+    async def process_structure_signals(self, session: AsyncSession) -> int:
+        if not is_structure_entry(self.config):
+            return 0
+        control = await self._control(session)
+        ledger = await self._ledger(session)
+        if control.pause_all or control.stop_new_entries:
+            control.last_scan_at = utcnow()
+            await session.commit()
+            return 0
+        if self.config.execution_phase == "demo_order" and not control.ws_connected:
+            return 0
+        universe = list(self.config.universe)
+        if not universe:
+            return 0
+        candidates, instruments, _ = await collect_candidates(
+            self.client,
+            self.config.instrument_type,
+            self.config.settle_currency,
+        )
+        wanted = {inst_id: instruments[inst_id] for inst_id in universe if inst_id in instruments}
+        await self._upsert_instruments(session, wanted)
+        live_last = {item.inst_id: item.last for item in candidates}
+        banned = await self._liquidated_inst_ids(session, ledger)
+        active = await self._load_active_cycles(session)
+        active_ids = {row.inst_id for row in active}
+        bar = self.config.signal_timeframe or "5m"
+        enable_h2 = self.config.entry_mode == "structure_h2l2"
+        enable_scalp = self.config.entry_mode == "structure_scalp"
+        now = utcnow()
+        placed = 0
+        for inst_id in universe:
+            if inst_id in banned or inst_id in active_ids:
+                continue
+            instrument = wanted.get(inst_id)
+            if instrument is None:
+                continue
+            try:
+                rows = await self.client.get_candles(inst_id, bar, limit=300)
+            except Exception as exc:
+                print(f"{self.config.profile_label} {inst_id}: 拉 5m K 失败 {exc}", flush=True)
+                continue
+            o, h, l, c = confirmed_ohlc(rows)
+            if len(c) < min_bars():
+                continue
+            tick = float(instrument.get("tickSz") or "0.0001")
+            signals = scan_last_bar(
+                o,
+                h,
+                l,
+                c,
+                tick=tick,
+                enable_h2l2=enable_h2,
+                enable_scalp=enable_scalp,
+            )
+            if not signals:
+                continue
+            signal = signals[0]
+            last = live_last.get(inst_id)
+            if last is None or last <= ZERO:
+                last = D(str(c[-1]))
+            intent = self.engine.create_structure_cycle(
+                inst_id,
+                last,
+                instrument,
+                D(str(ledger.current_equity)),
+                signal,
+            )
+            created = await self._apply_intent(session, intent, ledger, wanted, now)
+            if created:
+                placed += 1
+                active_ids.add(inst_id)
+        control.last_scan_at = now
+        await session.commit()
+        return placed
+
     async def apply_prices(
         self,
         session: AsyncSession,
@@ -439,8 +517,9 @@ class RankingScanService:
             )
             in_liquid_hold = rank is not None and rank <= hold_n
             in_raw_hold = raw_rank is not None and raw_rank <= hold_n
-            left_hold = is_excluded_inst(row.inst_id) or (
-                bool(raw_ranks) and not in_liquid_hold and not (has_pos and in_raw_hold)
+            left_hold = (not is_structure_entry(self.config)) and (
+                is_excluded_inst(row.inst_id)
+                or (bool(raw_ranks) and not in_liquid_hold and not (has_pos and in_raw_hold))
             )
             if (
                 not left_hold
@@ -622,7 +701,7 @@ class RankingScanService:
                 short_id=payload["short_id"],
                 ledger_id=ledger.id,
                 inst_id=intent.inst_id,
-                direction=trade_side(self.config.direction),
+                direction=trade_side(payload.get("direction") or self.config.direction),
                 status=(
                     CycleStatus.WATCHING.value
                     if payload.get("defer_entry")
@@ -1169,7 +1248,9 @@ class RankingScanService:
             entry_rank=row.entry_rank or 0,
             entry_change_24h=D(str(row.entry_change_24h or "0")),
             in_ranking=(
-                ranks.get(row.inst_id, 999) <= self.config.ranking_limit if ranks else True
+                True
+                if is_structure_entry(self.config)
+                else (ranks.get(row.inst_id, 999) <= self.config.ranking_limit if ranks else True)
             ),
             blocked_levels=blocked,
             config_snapshot=row.config_snapshot_json,
@@ -1178,6 +1259,7 @@ class RankingScanService:
             trail_stop_price=D(str(row.trail_stop_price)) if row.trail_stop_price is not None else None,
             opened_at=opened_at,
             watch_started_at=row.started_at,
+            direction=trade_side(row.direction),
         )
 
     async def _load_active_cycles(self, session: AsyncSession) -> list[CycleState]:
