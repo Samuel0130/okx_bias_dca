@@ -23,6 +23,7 @@ from app.models.tables import (
 )
 from app.ranking.engine import is_excluded_inst, is_liquid_enough, take_open_slots
 from app.strategy.contract_size import InstrumentSpec, notional_of
+from app.strategy.direction import is_short
 from app.strategy.liquidation import load_banned_inst_ids
 from app.strategy.state_machine import CycleStatus
 
@@ -496,6 +497,17 @@ async def list_cycles(session: AsyncSession, profile: str = "short") -> list[dic
             .order_by(StrategyCycle.started_at.desc())
         )
     ).all()
+    last_map: dict[str, Decimal] = {}
+    snap = await session.scalar(
+        select(RankingSnapshot).order_by(RankingSnapshot.scanned_at.desc()).limit(1)
+    )
+    if snap is not None:
+        for item in (
+            await session.scalars(
+                select(RankingItem).where(RankingItem.snapshot_id == snap.id)
+            )
+        ).all():
+            last_map[item.inst_id] = D(str(item.last_price))
     result = []
     for row in rows:
         levels = (
@@ -522,6 +534,20 @@ async def list_cycles(session: AsyncSession, profile: str = "short") -> list[dic
             notional = notional_of(qty, D(str(row.average_price)), spec)
             lever = D(str((row.config_snapshot_json or {}).get("leverage") or "10"))
             margin = notional / lever if lever > ZERO else notional
+        last_px = last_map.get(row.inst_id)
+        unrealized = None
+        if (
+            row.status != CycleStatus.CLOSED.value
+            and last_px is not None
+            and notional is not None
+            and row.average_price is not None
+            and D(str(row.average_price)) > ZERO
+        ):
+            avg = D(str(row.average_price))
+            move = (last_px - avg) / avg
+            if is_short(row.direction):
+                move = -move
+            unrealized = move * notional
         result.append(
             {
                 "id": row.id,
@@ -532,6 +558,8 @@ async def list_cycles(session: AsyncSession, profile: str = "short") -> list[dic
                 "entryRank": row.entry_rank,
                 "anchorPrice": str(row.anchor_price),
                 "averagePrice": None if row.average_price is None else str(row.average_price),
+                "lastPrice": None if last_px is None else str(last_px),
+                "unrealizedPnl": None if unrealized is None else str(unrealized),
                 "takeProfitPrice": None if row.take_profit_price is None else str(row.take_profit_price),
                 "trailArmed": bool(row.trail_armed),
                 "trailHigh": None if row.trail_high is None else str(row.trail_high),

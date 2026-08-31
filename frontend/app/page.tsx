@@ -101,6 +101,8 @@ type Cycle = {
   entryRank: number | null;
   anchorPrice: string;
   averagePrice: string | null;
+  lastPrice?: string | null;
+  unrealizedPnl?: string | null;
   takeProfitPrice: string | null;
   trailArmed?: boolean;
   trailHigh?: string | null;
@@ -151,10 +153,15 @@ function fmtMoney(value: unknown): string {
 }
 
 function floatingUsdt(row: Cycle, last: number | undefined): number | null {
+  if (row.unrealizedPnl != null && row.unrealizedPnl !== "") {
+    const marked = Number(row.unrealizedPnl);
+    if (Number.isFinite(marked)) return marked;
+  }
   const avg = num(row.averagePrice);
   const notion = num(row.notional);
-  if (!last || !avg || avg === 0 || !notion) return null;
-  const move = (last - avg) / avg;
+  const px = last || num(row.lastPrice);
+  if (!px || !avg || avg === 0 || !notion) return null;
+  const move = (px - avg) / avg;
   const short = (row.direction || "long").toLowerCase().includes("short");
   return (short ? -move : move) * notion;
 }
@@ -424,8 +431,12 @@ export default function Page() {
   const lastByInst = useMemo(() => {
     const map = new Map<string, number>();
     for (const row of data?.ranking || []) map.set(row.instId, num(row.last));
+    for (const row of cycles) {
+      const px = num(row.lastPrice);
+      if (px) map.set(row.instId, px);
+    }
     return map;
-  }, [data]);
+  }, [data, cycles]);
 
   const openCycles = useMemo(() => cycles.filter((row) => row.status !== "CLOSED"), [cycles]);
   const closedCycles = useMemo(() => cycles.filter((row) => row.status === "CLOSED").slice(0, 30), [cycles]);
@@ -554,8 +565,8 @@ export default function Page() {
               hint={fmtPct(ledger.pnlPct)}
               tone={pnlTone(ledger.pnlAmount)}
             />
-            <Kpi label="已实现" value={fmt(ledger.realizedPnl)} tone={pnlTone(ledger.realizedPnl)} />
-            <Kpi label="浮动盈亏" value={fmt(ledger.unrealizedPnl)} tone={pnlTone(ledger.unrealizedPnl)} />
+            <Kpi label="已实现" value={fmtMoney(ledger.realizedPnl)} tone={pnlTone(ledger.realizedPnl)} />
+            <Kpi label="浮动盈亏" value={fmtMoney(ledger.unrealizedPnl)} tone={pnlTone(ledger.unrealizedPnl)} />
             <Kpi label="手续费" value={fmtCost(ledger.totalFee)} tone="down" />
             <Kpi label="资金费" value={fmt(ledger.funding)} tone={pnlTone(ledger.funding)} />
             <Kpi
@@ -602,7 +613,11 @@ export default function Page() {
           <Panel
             className="xl:col-span-7"
             title={`${profileName} · 收益曲线`}
-            extra={<span className={`font-mono text-[15px] font-medium ${pnlClass(lastPct)}`}>{fmtPct(lastPct)}</span>}
+            extra={
+              <span className={`font-mono text-[15px] font-medium ${pnlClass(data?.ledger?.pnlAmount)}`}>
+                {fmtMoney(data?.ledger?.pnlAmount)}
+              </span>
+            }
           >
             <div className="h-[280px]">
               <ResponsiveContainer width="100%" height="100%">
