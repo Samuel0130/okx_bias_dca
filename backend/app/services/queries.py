@@ -3,7 +3,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config.loader import STRATEGY_PROFILES, StrategyConfig
+from app.config.loader import STRATEGY_PROFILES, StrategyConfig, is_structure_entry
 from app.core.scheduler_time import current_closed_candle_open
 from app.core.decimal_utils import D, ZERO
 from app.market.service import isoformat_z
@@ -51,6 +51,61 @@ def _cycle_net_pnl(cycle: StrategyCycle) -> Decimal:
     return D(str(cycle.realized_pnl or "0")) - D(str(cycle.total_fee or "0"))
 
 
+async def _universe_items(
+    session: AsyncSession,
+    config: StrategyConfig,
+    ledger: StrategyLedger | None,
+    snapshot: RankingSnapshot | None,
+) -> list[dict]:
+    universe = list(config.universe)
+    row_by_inst: dict[str, RankingItem] = {}
+    if snapshot is not None:
+        rows = (
+            await session.scalars(
+                select(RankingItem).where(RankingItem.snapshot_id == snapshot.id)
+            )
+        ).all()
+        row_by_inst = {row.inst_id: row for row in rows}
+    cycles = []
+    if ledger is not None:
+        cycles = (
+            await session.scalars(
+                select(StrategyCycle).where(
+                    StrategyCycle.status.notin_([CycleStatus.CLOSED.value]),
+                    StrategyCycle.ledger_id == ledger.id,
+                )
+            )
+        ).all()
+    cycle_map = {c.inst_id: c for c in cycles}
+    liquidated: set[str] = set()
+    if ledger is not None:
+        liquidated = await load_banned_inst_ids(
+            session, ledger, enabled=config.skip_after_liquidation
+        )
+    scanned = isoformat_z(snapshot.scanned_at) if snapshot else None
+    items = []
+    for idx, inst_id in enumerate(universe, start=1):
+        row = row_by_inst.get(inst_id)
+        cycle = cycle_map.get(inst_id)
+        banned = inst_id in liquidated
+        items.append(
+            {
+                "rank": idx,
+                "instId": inst_id,
+                "change24h": str(row.change_24h) if row is not None else "",
+                "last": str(row.last_price) if row is not None else "",
+                "quoteVolumeEst": str(row.quote_volume_est) if row is not None else "",
+                "selectedAt": scanned,
+                "selected": not banned,
+                "liquidated": banned,
+                "hasPosition": bool(cycle and D(str(cycle.position_contracts)) > ZERO),
+                "currentLevel": cycle.current_level if cycle else 0,
+                "status": cycle.status if cycle else "WATCHING",
+            }
+        )
+    return items
+
+
 async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> dict:
     ledger = await session.scalar(
         select(StrategyLedger).where(StrategyLedger.name == config.strategy_name)
@@ -59,8 +114,11 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
     snapshot = await session.scalar(
         select(RankingSnapshot).order_by(RankingSnapshot.scanned_at.desc()).limit(1)
     )
+    structure = is_structure_entry(config)
     items = []
-    if snapshot is not None:
+    if structure:
+        items = await _universe_items(session, config, ledger, snapshot)
+    elif snapshot is not None:
         rows = (
             await session.scalars(
                 select(RankingItem)
@@ -171,10 +229,11 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
 
     return {
         "banner": {
-            "title": "涨幅榜策略·收益跟踪",
-            "timeframe": config.confirmed.timeframe,
-            "rankingLimit": config.confirmed.ranking_limit,
-            "rankingHoldLimit": config.ranking_hold_limit,
+            "title": "结构策略·收益跟踪" if structure else "涨幅榜策略·收益跟踪",
+            "timeframe": (config.signal_timeframe or config.confirmed.timeframe) if structure else config.confirmed.timeframe,
+            "listMode": "universe" if structure else "ranking",
+            "rankingLimit": len(config.universe) if structure else config.confirmed.ranking_limit,
+            "rankingHoldLimit": len(config.universe) if structure else config.ranking_hold_limit,
             "leverage": config.confirmed.leverage,
             "ledgerInitial": config.confirmed.ledger_initial_equity,
             "waveGapPct": config.confirmed.wave_gap_pct,

@@ -29,6 +29,7 @@ type Dashboard = {
     timeframe: string;
     rankingLimit: number;
     rankingHoldLimit?: number;
+    listMode?: "ranking" | "universe";
     leverage: string;
     ledgerInitial: string;
     waveGapPct: string;
@@ -246,6 +247,8 @@ const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
   struct_scalp: { name: "结构剥头皮", hint: "BTC/ETH 等 5m · 区间/三推 · 结构止损 1R" },
 };
 
+const STRUCTURE_PROFILES = new Set<ProfileId>(["h2l2", "struct_scalp"]);
+
 const FALLBACK_PROFILES = (Object.keys(PROFILE_META) as ProfileId[]).map((id) => ({
   id,
   label: PROFILE_META[id].name,
@@ -359,6 +362,7 @@ export default function Page() {
 
   const ledger = data?.ledger;
   const profiles = data?.profiles || FALLBACK_PROFILES;
+  const isStructure = STRUCTURE_PROFILES.has(profile) || data?.banner.listMode === "universe";
   const limit = data?.banner.rankingLimit || 3;
   const holdLimit = data?.banner.rankingHoldLimit || 10;
   const activeMeta = profiles.find((p) => p.id === profile);
@@ -376,14 +380,16 @@ export default function Page() {
             <div className="min-w-0">
               <div className="flex items-baseline gap-2">
                 <span className="text-[15px] font-semibold tracking-wide">OKX</span>
-                <span className="text-[13px] text-muted">涨幅榜 DCA</span>
+                <span className="text-[13px] text-muted">{isStructure ? "结构策略" : "涨幅榜 DCA"}</span>
               </div>
             </div>
             <span className="hidden rounded-sm border border-warn/40 bg-warn/10 px-1.5 py-0.5 text-[11px] font-medium text-warn sm:inline">
               模拟盘
             </span>
             <span className="hidden text-[12px] text-muted lg:inline">
-              {data?.banner.timeframe || "15m"} · 前{limit}开仓 · 前{holdLimit}持仓 · {data?.banner.leverage || 10}x
+              {isStructure
+                ? `${data?.banner.timeframe || "5m"} · ${limit || 6}个币 · ${data?.banner.leverage || 10}x`
+                : `${data?.banner.timeframe || "15m"} · 前${limit}开仓 · 前${holdLimit}持仓 · ${data?.banner.leverage || 10}x`}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -497,11 +503,20 @@ export default function Page() {
         )}
 
         <p className="text-[11px] leading-5 text-muted">
-          {profileHint}。只对前 {limit} 名开新仓，掉出前 {holdLimit} 市价收手；TEST 币不交易。
-          相对均价回撤 {data?.banner.avgDrawdownPct || "3.00"}% 止损。
-          {data?.banner.trailEnabled === false || (data?.banner.trailMinLevels && data.banner.trailMinLevels > 10)
-            ? " 止盈即平，不做移动止损。"
-            : ` 净利达标后移动止损 ${data?.banner.trailPct || "1.50"}%。`}
+          {isStructure ? (
+            <>
+              {profileHint}。固定交易 BTC/ETH/SOL/XRP/OKB/BNB，5 分钟收盘确认。
+              止盈止损按信号 1R，不按涨幅榜进出。
+            </>
+          ) : (
+            <>
+              {profileHint}。只对前 {limit} 名开新仓，掉出前 {holdLimit} 市价收手；TEST 币不交易。
+              相对均价回撤 {data?.banner.avgDrawdownPct || "3.00"}% 止损。
+              {data?.banner.trailEnabled === false || (data?.banner.trailMinLevels && data.banner.trailMinLevels > 10)
+                ? " 止盈即平，不做移动止损。"
+                : ` 净利达标后移动止损 ${data?.banner.trailPct || "1.50"}%。`}
+            </>
+          )}
         </p>
 
         <section className="grid grid-cols-1 gap-3 xl:grid-cols-12">
@@ -552,8 +567,12 @@ export default function Page() {
 
           <Panel
             className="xl:col-span-5"
-            title="24h 涨幅榜"
-            extra={<span className="text-[11px] text-muted">绿=可开 · 前{limit}</span>}
+            title={isStructure ? "交易品种" : "24h 涨幅榜"}
+            extra={
+              <span className="text-[11px] text-muted">
+                {isStructure ? "固定 6 币" : `绿=可开 · 前${limit}`}
+              </span>
+            }
           >
             <div className="max-h-[316px] overflow-auto">
               <table className="w-full text-[12px]">
@@ -571,13 +590,13 @@ export default function Page() {
                   {(data?.ranking || []).length === 0 ? (
                     <tr>
                       <td className="px-3 py-8 text-muted" colSpan={6}>
-                        等待扫描
+                        {isStructure ? "等待品种列表" : "等待扫描"}
                       </td>
                     </tr>
                   ) : (
                     (data?.ranking || []).map((row) => {
                       const blocked = Boolean(row.liquidated);
-                      const entry = !blocked && row.selected === true;
+                      const entry = !blocked && (isStructure || row.selected === true);
                       const chg = num(row.change24h);
                       return (
                         <tr
@@ -589,11 +608,11 @@ export default function Page() {
                             <div className="font-medium">{symbolOf(row.instId)}</div>
                             <div className="text-[10px] text-muted">USDT 永续</div>
                           </td>
-                          <td className="py-1.5 text-right font-mono">{fmt(row.last, 6)}</td>
-                          <td className={`py-1.5 text-right font-mono ${chg >= 0 ? "text-up" : "text-down"}`}>
-                            {fmtPct(row.change24h)}
+                          <td className="py-1.5 text-right font-mono">{row.last ? fmt(row.last, 6) : "--"}</td>
+                          <td className={`py-1.5 text-right font-mono ${row.change24h === "" ? "text-muted" : chg >= 0 ? "text-up" : "text-down"}`}>
+                            {row.change24h === "" ? "--" : fmtPct(row.change24h)}
                           </td>
-                          <td className="py-1.5 text-right font-mono text-muted">{fmtVol(row.quoteVolumeEst)}</td>
+                          <td className="py-1.5 text-right font-mono text-muted">{row.quoteVolumeEst ? fmtVol(row.quoteVolumeEst) : "--"}</td>
                           <td className="px-3 py-1.5 text-right">
                             {blocked ? (
                               <Tag tone="down">已强平</Tag>
