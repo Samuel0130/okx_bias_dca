@@ -423,7 +423,25 @@ async def sync_open_order_to_cycle(session: AsyncSession, order: Order) -> bool:
 
 
 async def rebuild_cycle_from_open_orders(session: AsyncSession, cycle: StrategyCycle) -> bool:
-    """从已成交开仓单恢复本地仓位，避免 WATCHING + pos=0 与交易所脱节。"""
+    """从已成交开仓单恢复本地仓位，避免 WATCHING + pos=0 与交易所脱节。
+
+    已关闭、或已经有平仓成交的周期禁止恢复：对账若先入账平仓再按开仓单加回，
+    下一步就会把多出来的仓位 trim 成 reconcile_qty，把真实平仓盈亏覆盖掉。
+    """
+    if cycle.status == CycleStatus.CLOSED.value:
+        return False
+    close_filled = await _cycle_close_filled_qty(session, cycle.id)
+    if close_filled > ZERO:
+        open_filled = await _cycle_open_filled_qty(session, cycle.id)
+        local = D(str(cycle.position_contracts or "0"))
+        if close_filled >= open_filled and local <= ZERO:
+            cycle.position_contracts = ZERO
+            cycle.status = CycleStatus.CLOSED.value
+            if not cycle.close_reason:
+                cycle.close_reason = "take_profit"
+            if cycle.closed_at is None:
+                cycle.closed_at = datetime.now(timezone.utc)
+        return False
     orders = (
         await session.scalars(
             select(Order)
@@ -442,6 +460,69 @@ async def rebuild_cycle_from_open_orders(session: AsyncSession, cycle: StrategyC
         if await sync_open_order_to_cycle(session, order):
             changed = True
     return changed
+
+
+async def _cycle_open_filled_qty(session: AsyncSession, cycle_id: str) -> Decimal:
+    orders = (
+        await session.scalars(
+            select(Order).where(
+                Order.cycle_id == cycle_id,
+                Order.action.in_(["OPEN", "DCA"]),
+            )
+        )
+    ).all()
+    return sum((D(str(o.filled_sz or "0")) for o in orders), ZERO)
+
+
+async def _cycle_close_filled_qty(session: AsyncSession, cycle_id: str) -> Decimal:
+    orders = (
+        await session.scalars(
+            select(Order).where(
+                Order.cycle_id == cycle_id,
+                Order.action.in_(["CLOSE", "TP"]),
+            )
+        )
+    ).all()
+    return sum((D(str(o.filled_sz or "0")) for o in orders), ZERO)
+
+
+async def _inflight_close_qty(
+    session: AsyncSession,
+    inst_id: str,
+    pos_side: str,
+) -> Decimal:
+    """已提交但还未把本地仓减完的平仓量。这些仓位交易所可能已经是 0。"""
+    cycles = (
+        await session.scalars(
+            select(StrategyCycle).where(
+                StrategyCycle.inst_id == inst_id,
+                StrategyCycle.status.notin_([CycleStatus.CLOSED.value]),
+            )
+        )
+    ).all()
+    ids = [c.id for c in cycles if trade_side(c.direction) == pos_side]
+    if not ids:
+        return ZERO
+    orders = (
+        await session.scalars(
+            select(Order).where(
+                Order.cycle_id.in_(ids),
+                Order.action.in_(["CLOSE", "TP"]),
+                Order.status.in_(
+                    ["CREATED", "SUBMITTED", "LIVE", "PARTIALLY_FILLED", "FILLED"]
+                ),
+            )
+        )
+    ).all()
+    total = ZERO
+    for order in orders:
+        target = D(str(order.target_sz or "0"))
+        filled = D(str(order.filled_sz or "0"))
+        if order.status == "FILLED":
+            total += filled if filled > ZERO else target
+        else:
+            total += target if target > ZERO else filled
+    return total
 
 
 async def _adopt_gap_to_cycles(
@@ -528,16 +609,23 @@ async def align_positions_with_exchange(
     all_keys = set(ex_map.keys()) | set(by_key.keys())
     for key in all_keys:
         inst_id, pos_side = key
-        cycles = by_key.get(key, [])
+        cycles = [c for c in by_key.get(key, []) if c.status != CycleStatus.CLOSED.value]
         if not cycles:
             continue
         for cycle in cycles:
             await rebuild_cycle_from_open_orders(session, cycle)
+        cycles = [c for c in cycles if c.status != CycleStatus.CLOSED.value]
+        if not cycles:
+            continue
         local = sum(D(str(c.position_contracts or "0")) for c in cycles)
         ex_data = ex_map.get(key)
         ex_qty = ex_data["qty"] if ex_data else ZERO
         mark = ex_data["mark"] if ex_data else ZERO
         if local > ex_qty:
+            extra = local - ex_qty
+            inflight = await _inflight_close_qty(session, inst_id, pos_side)
+            if inflight >= extra:
+                continue
             await trim_to_exchange_qty(session, inst_id, ex_qty, mark, pos_side=pos_side)
         elif local < ex_qty and ex_data is not None:
             await _adopt_gap_to_cycles(session, cycles, ex_qty - local, mark)

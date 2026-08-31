@@ -7,6 +7,7 @@ K 线内部做多路径：先低后高，避免同一根里先用到未来的高
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import json
 import os
@@ -57,6 +58,10 @@ MIN_QUOTE = D("2000000")
 MAX_ABS_CHG = D("200")
 # 市价成交的固定不利滑点（%）。0 = 关闭。与线上「最多允许多偏」的闸门分开。
 SLIPPAGE_PCT = D(os.environ.get("BACKTEST_SLIPPAGE_PCT", "3"))
+# 限价：low 严格低于挂单价时，按该概率判定排队成交（1=旧行为≈100%触价成交）。
+LIMIT_FILL_PROB = D(os.environ.get("BACKTEST_LIMIT_FILL_PROB", "1"))
+# 市价：价格触达触发价时，按该概率判定能成交（模拟 WS 延迟、闸门拦截、吃单失败等）。
+TOUCH_FILL_PROB = D(os.environ.get("BACKTEST_TOUCH_FILL_PROB", "1"))
 BAR_15 = 15 * 60 * 1000
 BAR_1 = 60 * 1000
 LIQ_PCT = D("10")  # 10x 逐仓大约 10% 穿仓
@@ -255,6 +260,54 @@ def to_bars(rows: list[list[str]]) -> Bars:
     return bars
 
 
+def parse_dt_ms(raw: str | datetime) -> int:
+    if isinstance(raw, datetime):
+        dt = raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+        return align_15m(int(dt.astimezone(timezone.utc).timestamp() * 1000))
+    text = str(raw).replace("Z", "+00:00")
+    if "+" not in text and text.count("-") <= 2:
+        text = text + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        dt = datetime.strptime(str(raw)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return align_15m(int(dt.astimezone(timezone.utc).timestamp() * 1000))
+
+
+def load_live_rank_cache(path: Path) -> tuple[dict[int, list[RankingCandidate]], list[int]]:
+    """Load production ranking_snapshots export keyed by 15m candle open ms."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    rank_cache: dict[int, list[RankingCandidate]] = {}
+    for snap in data.get("snapshots") or []:
+        ts_open = parse_dt_ms(snap["candle_open_at"])
+        items: list[RankingCandidate] = []
+        for row in snap.get("items") or []:
+            last = D(row["last_price"])
+            open_24h = D(row["open_24h"])
+            vol = D(row.get("vol_24h") or "0")
+            vol_ccy = D(row.get("vol_ccy_24h") or vol)
+            items.append(
+                RankingCandidate(
+                    inst_id=row["inst_id"],
+                    last=last,
+                    open_24h=open_24h,
+                    change_24h=D(row["change_24h"]),
+                    vol_24h=vol,
+                    vol_ccy_24h=vol_ccy,
+                    quote_volume_est=D(row.get("quote_volume_est") or "0"),
+                    ts_ms=ts_open + BAR_15,
+                    state="live",
+                    settle_ccy="USDT",
+                    inst_type="SWAP",
+                )
+            )
+        items.sort(key=lambda item: item.change_24h, reverse=True)
+        rank_cache[ts_open] = items
+    return rank_cache, sorted(rank_cache)
+
+
 def ranking_at(
     ts_open: int,
     bars_15: dict[str, Bars],
@@ -324,6 +377,7 @@ class LedgerSim:
     curve: list[dict] = field(default_factory=list)
     pending_entry: dict[str, Intent] = field(default_factory=dict)
     pending_close: dict[str, Intent] = field(default_factory=dict)
+    cycle_outcomes: dict[str, str] = field(default_factory=dict)
 
 
 def spec_unit(inst: dict) -> Decimal:
@@ -350,8 +404,25 @@ def fill_px_for_buy(opened: Decimal, low: Decimal, target: Decimal) -> Decimal |
     return None
 
 
+def _fill_roll(inst_id: str, ts: int, target: Decimal, prob: Decimal) -> bool:
+    """Deterministic pseudo-random fill gate for reproducible backtests."""
+    if prob >= ONE:
+        return True
+    if prob <= ZERO:
+        return False
+    digest = hashlib.sha256(f"{inst_id}:{ts}:{target}".encode()).hexdigest()
+    bucket = D(str(int(digest[:8], 16))) / D(str(0xFFFFFFFF))
+    return bucket < prob
+
+
 def limit_buy_fill(
-    opened: Decimal, low: Decimal, target: Decimal
+    opened: Decimal,
+    low: Decimal,
+    target: Decimal,
+    *,
+    inst_id: str = "",
+    ts: int = 0,
+    fill_prob: Decimal = LIMIT_FILL_PROB,
 ) -> tuple[Decimal, bool] | None:
     """限价买单成交判定，返回（成交价, 是否吃到 maker 费率）。
 
@@ -359,8 +430,12 @@ def limit_buy_fill(
     盘中要严格跌破挂单价才算被动成交；仅触及不算，避免高估排队成交的概率。
     """
     if opened <= target:
+        if inst_id and not _fill_roll(inst_id, ts, target, fill_prob):
+            return None
         return opened, False
     if low < target:
+        if inst_id and not _fill_roll(inst_id, ts, target, fill_prob):
+            return None
         return target, True
     return None
 
@@ -384,6 +459,7 @@ class MarketCache:
     bars_1: dict[str, Bars]
     stamps: list[int]
     rank_cache: dict[int, list[RankingCandidate]]
+    rank_source: str = "rebuilt"
 
 
 def _assert_no_gaps(
@@ -425,7 +501,14 @@ def _assert_no_gaps(
     raise RuntimeError(msg)
 
 
-def load_market(start_ms: int, end_ms: int, quiet: bool = False) -> MarketCache:
+def load_market(
+    start_ms: int,
+    end_ms: int,
+    quiet: bool = False,
+    *,
+    rank_cache: dict[int, list[RankingCandidate]] | None = None,
+    rank_source: str = "rebuilt",
+) -> MarketCache:
     def log(msg: str) -> None:
         if not quiet:
             print(msg, flush=True)
@@ -450,20 +533,29 @@ def load_market(start_ms: int, end_ms: int, quiet: bool = False) -> MarketCache:
             if done % 40 == 0 or done == len(inst_ids):
                 log(f"  15m {done}/{len(inst_ids)}")
 
-    ref = bars_15.get("BTC-USDT-SWAP") or next(iter(bars_15.values()))
-    stamps = [ts for ts in ref.ts if start_ms <= ts <= end_ms - BAR_15]
-
-    log(f"重建涨幅榜 {len(stamps)} 根 15m ...")
-    rank_cache: dict[int, list[RankingCandidate]] = {}
-    needed: set[str] = set()
-    for n, ts_open in enumerate(stamps, start=1):
-        ranked = ranking_at(ts_open, bars_15, instruments)
-        rank_cache[ts_open] = ranked
-        liquid = [item for item in ranked if _entry_ok(item)]
-        for item in liquid[:10]:
-            needed.add(item.inst_id)
-        if n % 50 == 0:
-            log(f"  榜 {n}/{len(stamps)} 观察池 {len(needed)}")
+    if rank_cache is None:
+        ref = bars_15.get("BTC-USDT-SWAP") or next(iter(bars_15.values()))
+        stamps = [ts for ts in ref.ts if start_ms <= ts <= end_ms - BAR_15]
+        log(f"重建涨幅榜 {len(stamps)} 根 15m ...")
+        rank_cache = {}
+        needed: set[str] = set()
+        for n, ts_open in enumerate(stamps, start=1):
+            ranked = ranking_at(ts_open, bars_15, instruments)
+            rank_cache[ts_open] = ranked
+            liquid = [item for item in ranked if _entry_ok(item)]
+            for item in liquid[:10]:
+                needed.add(item.inst_id)
+            if n % 50 == 0:
+                log(f"  榜 {n}/{len(stamps)} 观察池 {len(needed)}")
+    else:
+        stamps = [ts for ts in sorted(rank_cache) if start_ms <= ts <= end_ms - BAR_15]
+        needed = set()
+        log(f"使用{rank_source}涨幅榜 {len(stamps)} 根 15m ...")
+        for ts_open in stamps:
+            ranked = rank_cache[ts_open]
+            liquid = [item for item in ranked if _entry_ok(item)]
+            for item in liquid[:10]:
+                needed.add(item.inst_id)
 
     bars_1: dict[str, Bars] = {}
     names = sorted(needed)
@@ -493,7 +585,33 @@ def load_market(start_ms: int, end_ms: int, quiet: bool = False) -> MarketCache:
         bars_1=bars_1,
         stamps=stamps,
         rank_cache=rank_cache,
+        rank_source=rank_source,
     )
+
+
+def export_cycle_rows(ledger: LedgerSim) -> list[dict]:
+    rows: list[dict] = []
+    for cycle in ledger.cycles:
+        opened = int(cycle.opened_at.timestamp() * 1000) if cycle.opened_at else None
+        watch_ms = int(cycle.watch_started_at.timestamp() * 1000) if cycle.watch_started_at else None
+        filled = bool(cycle.filled_levels)
+        rows.append(
+            {
+                "profile": ledger.profile,
+                "inst_id": cycle.inst_id,
+                "cycle_id": cycle.cycle_id,
+                "watch_ms": watch_ms,
+                "candle_ms": align_15m(watch_ms) if watch_ms is not None else None,
+                "opened_ms": opened,
+                "anchor_price": str(cycle.anchor_price),
+                "entry_rank": cycle.entry_rank,
+                "filled": filled,
+                "close_reason": ledger.cycle_outcomes.get(cycle.cycle_id),
+                "status": cycle.status.value if hasattr(cycle.status, "value") else str(cycle.status),
+                "levels": len(cycle.filled_levels),
+            }
+        )
+    return rows
 
 
 class WeekBacktest:
@@ -513,6 +631,7 @@ class WeekBacktest:
         self.instruments = market.instruments
         self.bars_15 = market.bars_15
         self.bars_1 = market.bars_1
+        self.rank_source = market.rank_source
         self.ledgers: dict[str, LedgerSim] = {}
         if configs is None:
             configs = {}
@@ -649,6 +768,8 @@ class WeekBacktest:
         if intent.kind == IntentKind.DROP_WATCH:
             cycle = self._cycle(ledger, intent.payload.get("cycle_id"))
             if cycle is not None and not cycle.lots:
+                reason = str(intent.payload.get("reason_code") or "pullback_timeout")
+                ledger.cycle_outcomes[cycle.cycle_id] = reason
                 cycle.status = CycleStatus.CLOSED
             return
         if intent.kind == IntentKind.CLOSE_CYCLE:
@@ -723,12 +844,23 @@ class WeekBacktest:
         opened: Decimal,
         low: Decimal,
         target: Decimal,
+        inst_id: str = "",
+        ts: int = 0,
     ) -> tuple[Decimal, bool] | None:
         """按配置的入场订单类型判定成交价与费率档。"""
         if ledger.config.entry_order_type == "limit":
-            return limit_buy_fill(opened, low, target)
+            return limit_buy_fill(
+                opened,
+                low,
+                target,
+                inst_id=inst_id,
+                ts=ts,
+                fill_prob=LIMIT_FILL_PROB,
+            )
         px = fill_px_for_buy(opened, low, target)
         if px is None:
+            return None
+        if inst_id and not _fill_roll(inst_id, ts, target, TOUCH_FILL_PROB):
             return None
         # 闸门看「当时市价相对触发价」：跳空用开盘价，触价用成交候选价。
         ref = opened if opened <= target else px
@@ -792,6 +924,7 @@ class WeekBacktest:
         )
         cycle.status = CycleStatus.CLOSED
         cycle.lots = []
+        ledger.cycle_outcomes[cycle.cycle_id] = reason
         if reason == "exchange_forced_close":
             ledger.banned.add(cycle.inst_id)
         ledger.pending_entry.pop(cycle.cycle_id, None)
@@ -859,7 +992,7 @@ class WeekBacktest:
                     self._queue_or_apply(ledger, intent)
                 if intent.kind == IntentKind.FILL_LEVEL:
                     target = D(intent.payload.get("target_price") or str(px))
-                    hit = self._entry_fill(ledger, o, l, target)
+                    hit = self._entry_fill(ledger, o, l, target, inst_id=inst_id, ts=ts)
                     if hit is None:
                         continue
                     buy, maker = hit
@@ -880,7 +1013,7 @@ class WeekBacktest:
                         return
                     if intent.kind == IntentKind.FILL_LEVEL:
                         target = D(intent.payload.get("target_price") or str(l))
-                        hit = self._entry_fill(ledger, o, l, target)
+                        hit = self._entry_fill(ledger, o, l, target, inst_id=inst_id, ts=ts)
                         if hit is None:
                             continue
                         buy, maker = hit
@@ -1044,12 +1177,20 @@ class WeekBacktest:
                     ],
                 }
             )
+        cycle_rows = [
+            row for ledger in self.ledgers.values() for row in export_cycle_rows(ledger)
+        ]
         payload = {
             "start": iso(self.start_ms),
             "end": iso(self.end_ms),
             "bars15": len(stamps),
             "universe": len(self.bars_15),
             "oneMinuteNames": len(self.bars_1),
+            "rankSource": getattr(self, "rank_source", "rebuilt"),
+            "limitFillProb": str(LIMIT_FILL_PROB),
+            "touchFillProb": str(TOUCH_FILL_PROB),
+            "slippagePct": str(SLIPPAGE_PCT),
+            "cycleRows": cycle_rows,
             "notes": [
                 "涨幅榜用已收盘 15m 的 close / 24h 前 close，成交额用过去 96 根 volCcy×最新价。",
                 "15m 收盘后才开仓，成交价用随后 1m 开盘或触及价，不用当根未收盘数据。",

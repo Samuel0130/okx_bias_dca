@@ -107,17 +107,22 @@ class ReconciliationService:
                                 f"撤销已关闭周期挂单失败 {oid or cl}: {exc.code} {exc.msg}"
                             )
 
+            for fill in fills:
+                await ingest_fill(session, fill)
+
+            try:
+                positions = await self.client.get_positions("SWAP")
+            except Exception as exc:
+                notes.append(f"成交入账后刷新持仓失败，沿用对账开始时快照: {exc}")
+
             active_cycles = (
                 await session.scalars(
                     select(StrategyCycle).where(StrategyCycle.status.notin_(["CLOSED"]))
                 )
             ).all()
-
-            for fill in fills:
-                await ingest_fill(session, fill)
-
             for cycle in active_cycles:
                 await rebuild_cycle_from_open_orders(session, cycle)
+            active_cycles = [c for c in active_cycles if c.status != CycleStatus.CLOSED.value]
             await align_positions_with_exchange(session, positions, active_cycles)
 
             by_key: dict[tuple[str, str], list[StrategyCycle]] = {}
