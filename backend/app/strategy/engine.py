@@ -401,12 +401,25 @@ class StrategyEngine:
         )
         contracts = contracts_from_notional(size.notional, last, spec, D(self.config.leverage))
         snap = self.config.snapshot()
+        style = getattr(signal, "order_style", "market") or "market"
+        last_f = float(last)
+        entry_f = float(signal.entry)
+        is_short_sig = signal.direction == "short"
+        if style == "limit":
+            through = last_f >= entry_f if is_short_sig else last_f <= entry_f
+        elif style == "stop":
+            through = last_f <= entry_f if is_short_sig else last_f >= entry_f
+        else:
+            through = True
+        defer = style in {"limit", "stop"} and not through
+        fill_px = str(signal.entry) if defer else str(last)
         snap["cycle_direction"] = signal.direction
         snap["signal_kind"] = signal.kind
         snap["signal_reason"] = signal.reason
         snap["signal_entry_price"] = str(signal.entry)
         snap["signal_stop_price"] = str(signal.stop)
         snap["signal_take_profit_price"] = str(signal.target)
+        snap["signal_order_style"] = style
         return Intent(
             IntentKind.CREATE_CYCLE,
             inst_id,
@@ -416,11 +429,11 @@ class StrategyEngine:
                 "short_id": short_id,
                 "direction": signal.direction,
                 "anchor_price": str(last),
-                "pullback_price": str(last),
-                "defer_entry": False,
+                "pullback_price": fill_px,
+                "defer_entry": defer,
                 "entry_rank": 0,
                 "entry_change_24h": "0",
-                "levels": [{"level": 1, "target_price": str(last)}],
+                "levels": [{"level": 1, "target_price": fill_px}],
                 "target_notional": str(size.notional),
                 "target_margin": str(size.margin),
                 "contracts": str(contracts.contracts),
@@ -445,6 +458,11 @@ class StrategyEngine:
         if cycle.status in {CycleStatus.CLOSED, CycleStatus.PAUSED, CycleStatus.ERROR}:
             return intents
         if cycle.status == CycleStatus.WATCHING:
+            snap = cycle.config_snapshot or {}
+            if snap.get("signal_kind"):
+                return self._structure_pending_entry(
+                    cycle, market_price, mark_price, instrument, equity
+                )
             return self._pullback_entry_intents(
                 cycle, market_price, mark_price, instrument, equity, now
             )
@@ -667,6 +685,69 @@ class StrategyEngine:
             ),
             {"cycle_id": cycle.cycle_id, "reason_code": "pullback_timeout"},
         )
+
+    def _structure_pending_entry(
+        self,
+        cycle: CycleState,
+        market_price: Decimal,
+        mark_price: Decimal,
+        instrument: dict,
+        equity: Decimal,
+    ) -> list[Intent]:
+        snap = cycle.config_snapshot or {}
+        style = str(snap.get("signal_order_style") or "limit")
+        raw_entry = snap.get("signal_entry_price")
+        if not raw_entry and cycle.levels:
+            raw_entry = cycle.levels[0].target_price
+        try:
+            entry = D(str(raw_entry or "0"))
+        except Exception:
+            return []
+        if entry <= ZERO:
+            return []
+        short = self._short(cycle)
+        px_hi = max(market_price, mark_price)
+        px_lo = min(market_price, mark_price)
+        if style == "stop":
+            hit = px_lo <= entry if short else px_hi >= entry
+            open_reason = "结构突破单触发"
+        else:
+            hit = px_hi >= entry if short else px_lo <= entry
+            open_reason = "结构限价触发"
+        if not hit:
+            return []
+        spec = _spec_from_instrument(instrument)
+        size = quote_position_size(
+            mode=self.config.sizing_mode,
+            equity=equity,
+            leverage=D(self.config.leverage),
+            margin_pct_per_level=D(self.config.margin_pct_per_level),
+            fixed_margin_usdt=D(self.config.fixed_margin_usdt),
+            fixed_notional_usdt=D(self.config.fixed_notional_usdt),
+            total_margin_pct=D(self.config.total_margin_pct),
+            ranking_limit=max(self.config.ranking_limit, 1),
+        )
+        contracts = contracts_from_notional(size.notional, market_price, spec, D(self.config.leverage))
+        return [
+            Intent(
+                IntentKind.FILL_LEVEL,
+                cycle.inst_id,
+                open_reason,
+                {
+                    "cycle_id": cycle.cycle_id,
+                    "level": 1,
+                    "action": "OPEN",
+                    "target_price": str(entry),
+                    "market_price": str(market_price),
+                    "target_notional": str(size.notional),
+                    "contracts": str(contracts.contracts),
+                    "rejected": contracts.rejected,
+                    "reject_reason": contracts.reason,
+                    "actual_notional": str(contracts.actual_notional),
+                    "actual_margin": str(contracts.actual_margin),
+                },
+            )
+        ]
 
     def _pullback_entry_intents(
         self,

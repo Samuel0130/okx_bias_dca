@@ -200,8 +200,8 @@ PROFILE_DEFAULT_LABELS = {
     "scalp_a": "空A·5m",
     "scalp_b": "空B·10m",
     "scalp_c": "空C·15m",
-    "h2l2": "H2/L2",
-    "struct_scalp": "结构剥头皮",
+    "h2l2": "顺势手册",
+    "struct_scalp": "逆势剥头皮",
 }
 
 

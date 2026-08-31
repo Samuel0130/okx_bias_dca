@@ -305,8 +305,8 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
         "scalp_a": ("空A·5m", "反弹 1.5% 开空 · 止盈 0.8% · 持有 5m"),
         "scalp_b": ("空B·10m", "反弹 2% 开空 · 止盈 1% · 持有 10m"),
         "scalp_c": ("空C·15m", "反弹 2.5% 开空 · 止盈 1.5% · 持有 15m"),
-        "h2l2": ("H2/L2", "BTC/ETH 等 5m · H2多/L2空 · 结构止损 1R"),
-        "struct_scalp": ("结构剥头皮", "BTC/ETH 等 5m · 区间/三推 · 结构止损 1R"),
+        "h2l2": ("顺势手册", "BTC/ETH 等 5m · 缺口/H2L2/50%/失败再失败 + Always-in · 1R"),
+        "struct_scalp": ("逆势剥头皮", "BTC/ETH 等 5m · 区间高抛低吸 / 三推限价 · 1R"),
     }
     for profile_id in STRATEGY_PROFILES:
         ov = overlays.get(profile_id) or {}

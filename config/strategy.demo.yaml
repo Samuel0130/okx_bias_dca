@@ -165,10 +165,11 @@ strategies:
     trail_min_filled_levels: 99
     time_stop_minutes: 0
     max_hold_minutes: 15
-  # MNQ 结构策略：只做 BTC/ETH/SOL/XRP/OKB/BNB，5 分钟收盘确认。
-  # 不走涨幅榜；止盈止损用信号 1R，不用 15m 持有上限。待验证规则。
+  # 结构手册：只做 BTC/ETH/SOL/XRP/OKB/BNB，5 分钟收盘确认。
+  # 顺势账本含弱回调缺口 / H2L2 / 50% / 失败再失败 + Always-in。
+  # 逆势账本含区间高抛低吸 / 宽通道三推。持仓只跟止盈止损，反向信号先平再开。
   h2l2:
-    label: H2/L2
+    label: 顺势手册
     direction: both
     entry_mode: structure_h2l2
     signal_timeframe: 5m
@@ -195,7 +196,7 @@ strategies:
     time_stop_minutes: 0
     max_hold_minutes: 0
   struct_scalp:
-    label: 结构剥头皮
+    label: 逆势剥头皮
     direction: both
     entry_mode: structure_scalp
     signal_timeframe: 5m

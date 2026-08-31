@@ -1,4 +1,10 @@
-from app.strategy.mnq_structure import confirmed_ohlc, scan_last_bar
+from app.strategy.mnq_structure import (
+    confirmed_ohlc,
+    pick_structure_signal,
+    resolve_structure_action,
+    scan_last_bar,
+    suggested_structure_stop,
+)
 
 
 def _up_bar(px: float, step: float = 0.8) -> tuple[float, float, float, float, float]:
@@ -100,23 +106,83 @@ def test_short_history_returns_no_signal():
 def test_h2_fires_on_second_bull_attempt():
     o, h, l, c = _h2_series()
     signals = scan_last_bar(o, h, l, c, tick=0.01, enable_h2l2=True, enable_scalp=False)
-    assert len(signals) == 1
-    sig = signals[0]
-    assert sig.kind == "h2"
+    sig = next(s for s in signals if s.kind == "h2")
     assert sig.direction == "long"
     assert sig.stop < sig.entry < sig.target
+    assert pick_structure_signal(signals).kind == "h2"
 
 
 def test_l2_fires_on_second_bear_attempt():
     o, h, l, c = _l2_series()
     signals = scan_last_bar(o, h, l, c, tick=0.01, enable_h2l2=True, enable_scalp=False)
-    assert len(signals) == 1
-    sig = signals[0]
-    assert sig.kind == "l2"
+    sig = next(s for s in signals if s.kind == "l2")
     assert sig.direction == "short"
     assert sig.target < sig.entry < sig.stop
+    assert pick_structure_signal(signals).kind == "l2"
 
 
 def test_h2l2_disabled_skips_h2():
     o, h, l, c = _h2_series()
     assert scan_last_bar(o, h, l, c, tick=0.01, enable_h2l2=False, enable_scalp=True) == []
+
+
+def test_third_fail_long_on_second_counter_bar():
+    o, h, l, c = [], [], [], []
+    px = 100.0
+    for _ in range(50):
+        px = _append(o, h, l, c, _up_bar(px, 0.7))
+    px = _append(o, h, l, c, _down_bar(px, 0.15))
+    _append(o, h, l, c, _down_bar(px, 0.15))
+    signals = scan_last_bar(
+        o, h, l, c, tick=0.01, enable_h2l2=False, enable_scalp=False, enable_always=True
+    )
+    kinds = {s.kind for s in signals}
+    assert "third_fail_long" in kinds
+    sig = next(s for s in signals if s.kind == "third_fail_long")
+    assert sig.direction == "long"
+    assert sig.order_style == "market"
+    assert sig.stop < sig.entry
+
+
+def test_resolve_structure_action_reverse_flattens_first():
+    assert resolve_structure_action(
+        has_cycle=False, cycle_direction="long", has_position=False, signal_direction="short"
+    ) == "create"
+    assert resolve_structure_action(
+        has_cycle=True, cycle_direction="short", has_position=True, signal_direction="short"
+    ) == "skip"
+    assert resolve_structure_action(
+        has_cycle=True, cycle_direction="short", has_position=True, signal_direction="long"
+    ) == "reverse_close"
+    assert resolve_structure_action(
+        has_cycle=True, cycle_direction="short", has_position=False, signal_direction="long"
+    ) == "replace_watch"
+
+
+def test_suggested_stop_tightens_after_three_counter_bars():
+    o = [100.0, 99.6, 99.2, 98.8]
+    h = [100.2, 99.7, 99.3, 98.9]
+    l = [99.8, 99.4, 99.0, 98.5]
+    c = [99.9, 99.5, 99.1, 98.6]
+    new_stop = suggested_structure_stop(
+        direction="long",
+        current_stop=97.0,
+        kind="h2",
+        o=o,
+        h=h,
+        l=l,
+        c=c,
+        tick=0.01,
+    )
+    assert new_stop is not None
+    assert new_stop == 98.5 - 0.01
+    assert suggested_structure_stop(
+        direction="long",
+        current_stop=99.0,
+        kind="h2",
+        o=o,
+        h=h,
+        l=l,
+        c=c,
+        tick=0.01,
+    ) is None

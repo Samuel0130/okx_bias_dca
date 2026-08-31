@@ -830,3 +830,47 @@ def test_structure_signal_uses_1r_stop_and_target():
     cycle.take_profit_price = D("102")
     hit_tp = engine.on_price(cycle, D("102.5"), D("102.5"), inst, Decimal("1000"))
     assert any(i.payload.get("close_reason") == "take_profit" for i in hit_tp)
+
+
+def test_structure_stop_order_defers_until_break():
+    from app.strategy.mnq_structure import StructureSignal
+
+    engine = StrategyEngine(load_strategy_config(ROOT / "config" / "strategy.demo.yaml", "h2l2"))
+    inst = _inst("BTC-USDT-SWAP")
+    signal = StructureSignal(
+        kind="h2",
+        direction="long",
+        entry=101.0,
+        stop=98.0,
+        target=104.0,
+        reason="H2",
+        order_style="stop",
+    )
+    intent = engine.create_structure_cycle("BTC-USDT-SWAP", D("100"), inst, Decimal("1000"), signal)
+    assert intent.payload["defer_entry"] is True
+    assert intent.payload["levels"][0]["target_price"] == "101.0"
+    cycle = CycleState(
+        cycle_id="w1",
+        short_id="W1",
+        inst_id="BTC-USDT-SWAP",
+        status=CycleStatus.WATCHING,
+        anchor_price=D("100"),
+        levels=[WaveLevelQuote(1, D("101"))],
+        filled_levels=set(),
+        lots=[],
+        take_profit_price=None,
+        entry_rank=0,
+        entry_change_24h=D("0"),
+        direction="long",
+        config_snapshot={
+            "signal_kind": "h2",
+            "signal_entry_price": "101",
+            "signal_order_style": "stop",
+            "signal_stop_price": "98",
+        },
+    )
+    miss = engine.on_price(cycle, D("100.2"), D("100.2"), inst, Decimal("1000"))
+    assert miss == []
+    hit = engine.on_price(cycle, D("101.2"), D("101.2"), inst, Decimal("1000"))
+    fills = [i for i in hit if i.kind == IntentKind.FILL_LEVEL]
+    assert len(fills) == 1

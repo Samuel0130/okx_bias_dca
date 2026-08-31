@@ -243,8 +243,8 @@ const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
   scalp_a: { name: "空A·5m", hint: "反弹 1.5% 开空 · 止盈 0.8% · 止损 1.5% · 持有 5m" },
   scalp_b: { name: "空B·10m", hint: "反弹 2% 开空 · 止盈 1% · 止损 2% · 持有 10m" },
   scalp_c: { name: "空C·15m", hint: "反弹 2.5% 开空 · 止盈 1.5% · 止损 3% · 持有 15m" },
-  h2l2: { name: "H2/L2", hint: "BTC/ETH 等 5m · H2多/L2空 · 结构止损 1R" },
-  struct_scalp: { name: "结构剥头皮", hint: "BTC/ETH 等 5m · 区间/三推 · 结构止损 1R" },
+  h2l2: { name: "顺势手册", hint: "BTC/ETH 等 5m · 缺口/H2L2/50%/失败再失败 + Always-in · 1R" },
+  struct_scalp: { name: "逆势剥头皮", hint: "BTC/ETH 等 5m · 区间高抛低吸 / 三推限价 · 1R" },
 };
 
 const STRUCTURE_PROFILES = new Set<ProfileId>(["h2l2", "struct_scalp"]);
@@ -506,7 +506,7 @@ export default function Page() {
           {isStructure ? (
             <>
               {profileHint}。固定交易 BTC/ETH/SOL/XRP/OKB/BNB，5 分钟收盘确认。
-              止盈止损按信号 1R，不按涨幅榜进出。
+              止盈止损按信号 1R，持仓不按时间强平；同一币反向信号先平再开。
             </>
           ) : (
             <>

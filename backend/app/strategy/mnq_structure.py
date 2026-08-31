@@ -1,7 +1,7 @@
-"""MNQ H2/L2 + range/wedge scalp, ported from the Pine v6 overlay.
+"""结构策略扫描：手册顺势 / 逆势剥头皮 / Always-in。
 
-Replay is strictly on confirmed bars. Crypto is 24h, so there is no RTH filter.
-Signals are attributed to the last bar in the series.
+回放只在已确认 K 线上进行。加密货币 24h，无纽约 RTH 过滤。
+信号归属最后一根已确认 K。
 """
 from __future__ import annotations
 
@@ -64,6 +64,23 @@ def _sum_bool(flags: list[bool], end: int, lookback: int) -> float:
     return float(sum(1 for i in range(start, end + 1) if flags[i]))
 
 
+def _run_len(flags: list[bool], end: int) -> int:
+    n = 0
+    for j in range(end, -1, -1):
+        if flags[j]:
+            n += 1
+        else:
+            break
+    return n
+
+
+def _target_1r(entry: float, stop: float, direction: str) -> float:
+    risk = abs(entry - stop)
+    if risk <= 0:
+        return entry
+    return entry - risk if direction == "short" else entry + risk
+
+
 @dataclass(frozen=True)
 class StructureParams:
     ema_length: int = 20
@@ -95,6 +112,11 @@ class StructureParams:
     wide_slope_max_atr: float = 1.25
     wedge_stop_atr: float = 0.80
     wedge_cooldown: int = 10
+    impulse_lookback: int = 24
+    fib_shallow: float = 0.295
+    fib_deep: float = 0.382
+    inv1_cooldown: int = 10
+    trend_break_cooldown: int = 8
 
 
 @dataclass(frozen=True)
@@ -105,6 +127,96 @@ class StructureSignal:
     stop: float
     target: float
     reason: str
+    order_style: str = "market"
+
+
+SIGNAL_PRIORITY = (
+    "h2",
+    "l2",
+    "fail_fail_long",
+    "fail_fail_short",
+    "trend_break_long",
+    "trend_break_short",
+    "mid50_long",
+    "mid50_short",
+    "discount_long",
+    "discount_short",
+    "ema_fill_long",
+    "ema_fill_short",
+    "inv1_long",
+    "inv1_short",
+    "third_fail_long",
+    "third_fail_short",
+    "range_long",
+    "range_short",
+    "wedge_long",
+    "wedge_short",
+)
+
+
+def pick_structure_signal(signals: list[StructureSignal]) -> StructureSignal | None:
+    if not signals:
+        return None
+    rank = {kind: idx for idx, kind in enumerate(SIGNAL_PRIORITY)}
+    return min(signals, key=lambda sig: rank.get(sig.kind, 99))
+
+
+def resolve_structure_action(
+    *,
+    has_cycle: bool,
+    cycle_direction: str,
+    has_position: bool,
+    signal_direction: str,
+) -> str:
+    """同一币：同向跳过；反向有仓先平；反向无仓撤挂单再开。"""
+    if not has_cycle:
+        return "create"
+    same = (cycle_direction or "long").lower() == (signal_direction or "long").lower()
+    if same:
+        return "skip"
+    if has_position:
+        return "reverse_close"
+    return "replace_watch"
+
+
+def suggested_structure_stop(
+    *,
+    direction: str,
+    current_stop: float,
+    kind: str,
+    o: list[float],
+    h: list[float],
+    l: list[float],
+    c: list[float],
+    tick: float,
+) -> float | None:
+    """持仓后按手册收紧止损：连续 3 根逆势 K，或剥头皮的突破 K+跟随 K。"""
+    n = len(c)
+    if n < 3 or tick <= 0:
+        return None
+    i = n - 1
+    is_long = (direction or "long").lower() != "short"
+    three_counter = all((c[j] < o[j] if is_long else c[j] > o[j]) for j in (i, i - 1, i - 2))
+    scalp = kind.startswith("range") or kind.startswith("wedge")
+    follow_break = False
+    if scalp and n >= 3:
+        brk, fol = i - 1, i
+        if is_long:
+            follow_break = c[brk] < o[brk] and c[fol] < o[fol] and c[brk] < min(o[brk - 1], c[brk - 1])
+        else:
+            follow_break = c[brk] > o[brk] and c[fol] > o[fol] and c[brk] > max(o[brk - 1], c[brk - 1])
+    if not three_counter and not follow_break:
+        return None
+    if follow_break and not three_counter:
+        extreme = l[i] if is_long else h[i]
+    else:
+        extreme = min(l[i], l[i - 1], l[i - 2]) if is_long else max(h[i], h[i - 1], h[i - 2])
+    new_stop = extreme - tick if is_long else extreme + tick
+    if is_long and new_stop > current_stop:
+        return new_stop
+    if (not is_long) and new_stop < current_stop:
+        return new_stop
+    return None
 
 
 def min_bars(params: StructureParams | None = None) -> int:
@@ -120,6 +232,72 @@ def min_bars(params: StructureParams | None = None) -> int:
     )
 
 
+def _impulse_indices(
+    h: list[float], l: list[float], i: int, lookback: int, *, bull: bool
+) -> tuple[int, int]:
+    start = max(0, i - lookback)
+    if bull:
+        hi = max(range(start, i + 1), key=lambda j: (h[j], j))
+        lo = min(range(start, hi + 1), key=lambda j: (l[j], j))
+        return lo, hi
+    lo = min(range(start, i + 1), key=lambda j: (l[j], j))
+    hi = max(range(start, lo + 1), key=lambda j: (h[j], j))
+    return hi, lo
+
+
+def _gap_price_in_zone(
+    h: list[float],
+    l: list[float],
+    o: list[float],
+    c: list[float],
+    i: int,
+    zone_lo: float,
+    zone_hi: float,
+    *,
+    bull: bool,
+) -> float | None:
+    """优先影线缺口（未回补前一根实体），其次真缺口。"""
+    found: list[tuple[int, float]] = []
+    for j in range(max(1, i - 8), i + 1):
+        prev_body_high = max(o[j - 1], c[j - 1])
+        prev_body_low = min(o[j - 1], c[j - 1])
+        if bull:
+            wick = l[j] > prev_body_high
+            true_gap = l[j] > h[j - 1]
+            px = l[j]
+        else:
+            wick = h[j] < prev_body_low
+            true_gap = h[j] < l[j - 1]
+            px = h[j]
+        if not (wick or true_gap):
+            continue
+        if zone_lo <= px <= zone_hi:
+            found.append((0 if wick else 1, px))
+    if not found:
+        return None
+    found.sort()
+    return found[0][1]
+
+
+def _sig(
+    kind: str,
+    direction: str,
+    entry: float,
+    stop: float,
+    reason: str,
+    order_style: str = "market",
+) -> StructureSignal:
+    return StructureSignal(
+        kind=kind,
+        direction=direction,
+        entry=entry,
+        stop=stop,
+        target=_target_1r(entry, stop, direction),
+        reason=reason,
+        order_style=order_style,
+    )
+
+
 def scan_last_bar(
     o: list[float],
     h: list[float],
@@ -129,6 +307,7 @@ def scan_last_bar(
     tick: float,
     enable_h2l2: bool,
     enable_scalp: bool,
+    enable_always: bool = False,
     params: StructureParams | None = None,
 ) -> list[StructureSignal]:
     """Return signals that fire on the last confirmed bar."""
@@ -149,6 +328,12 @@ def scan_last_bar(
     bear_age = 0
     strong_bull_prev = False
     strong_bear_prev = False
+    bull_tries = 0
+    bear_tries = 0
+    bull_ema_done = False
+    bear_ema_done = False
+    last_inv1: int | None = None
+    last_trend_break: int | None = None
 
     prev_high2: float | None = None
     prev_high1: float | None = None
@@ -167,6 +352,20 @@ def scan_last_bar(
 
     def cooldown_ok(last: int | None, bar: int, wait: int) -> bool:
         return last is None or bar - last >= wait
+
+    def wide_flags(idx: int) -> tuple[bool, bool]:
+        if idx < p.ema_slope_bars or idx < 0 or atr[idx] <= 0:
+            return False, False
+        sidx = idx - p.ema_slope_bars
+        span_i = _window_max(h, idx, p.wide_channel_lookback) - _window_min(
+            l, idx, p.wide_channel_lookback
+        )
+        slope = abs(ema[idx] - ema[sidx]) / atr[idx]
+        if not (p.wide_slope_min_atr <= slope <= p.wide_slope_max_atr):
+            return False, False
+        if span_i < atr[idx] * p.wide_channel_min_span_atr:
+            return False, False
+        return ema[idx] > ema[sidx], ema[idx] < ema[sidx]
 
     for i in range(n):
         if atr[i] <= 0:
@@ -200,6 +399,7 @@ def scan_last_bar(
         strong_bear = bear_trend and (bear_breakout or bear_narrow or bear_pct >= p.trend_bar_ratio)
         three_bear = i >= 2 and all(c[j] < o[j] for j in (i, i - 1, i - 2))
         three_bull = i >= 2 and all(c[j] > o[j] for j in (i, i - 1, i - 2))
+        wide_up, wide_down = wide_flags(i)
 
         if enable_h2l2 and i >= 2:
             new_bull_pb = strong_bull_prev and c[i] < c[i - 1] and l[i] < l[i - 1]
@@ -227,15 +427,14 @@ def scan_last_bar(
                         if c[i] > o[i] and last_bar:
                             entry = h[i] + tick
                             stop = l[i] - tick
-                            risk = max(entry - stop, tick)
                             last_signals.append(
-                                StructureSignal(
-                                    kind="h2",
-                                    direction="long",
-                                    entry=entry,
-                                    stop=stop,
-                                    target=entry + risk,
-                                    reason="H2 两段回调完成，阳线确认",
+                                _sig(
+                                    "h2",
+                                    "long",
+                                    entry,
+                                    stop,
+                                    "H2 两段回调完成，阳线确认",
+                                    "stop",
                                 )
                             )
                         bull_active, bull_attempts, bull_age = False, 0, 0
@@ -254,18 +453,302 @@ def scan_last_bar(
                         if c[i] < o[i] and last_bar:
                             entry = l[i] - tick
                             stop = h[i] + tick
-                            risk = max(stop - entry, tick)
                             last_signals.append(
-                                StructureSignal(
-                                    kind="l2",
-                                    direction="short",
-                                    entry=entry,
-                                    stop=stop,
-                                    target=entry - risk,
-                                    reason="L2 两段反弹完成，阴线确认",
+                                _sig(
+                                    "l2",
+                                    "short",
+                                    entry,
+                                    stop,
+                                    "L2 两段反弹完成，阴线确认",
+                                    "stop",
                                 )
                             )
                         bear_active, bear_attempts, bear_age = False, 0, 0
+
+        if enable_h2l2 and last_bar and i >= p.impulse_lookback:
+            if wide_up and bull_trend and (not bull_narrow) and (not three_bear):
+                lo_i, hi_i = _impulse_indices(h, l, i, p.impulse_lookback, bull=True)
+                swing_lo, swing_hi = l[lo_i], h[hi_i]
+                span = swing_hi - swing_lo
+                if span > tick * 8:
+                    fib295 = swing_hi - p.fib_shallow * span
+                    fib382 = swing_hi - p.fib_deep * span
+                    zone_lo, zone_hi = min(fib382, fib295), max(fib382, fib295)
+                    if l[i] <= zone_hi and h[i] >= zone_lo:
+                        gap_px = _gap_price_in_zone(h, l, o, c, i, zone_lo, zone_hi, bull=True)
+                        if gap_px is not None:
+                            entry = fib382 if abs(gap_px - fib382) <= abs(gap_px - fib295) else fib295
+                            stop = swing_lo - tick
+                            last_signals.append(
+                                _sig(
+                                    "discount_long",
+                                    "long",
+                                    entry,
+                                    stop,
+                                    "弱趋势回调，折扣区缺口限价",
+                                    "limit",
+                                )
+                            )
+            if wide_down and bear_trend and (not bear_narrow) and (not three_bull):
+                hi_i, lo_i = _impulse_indices(h, l, i, p.impulse_lookback, bull=False)
+                swing_hi, swing_lo = h[hi_i], l[lo_i]
+                span = swing_hi - swing_lo
+                if span > tick * 8:
+                    fib295 = swing_lo + p.fib_shallow * span
+                    fib382 = swing_lo + p.fib_deep * span
+                    zone_lo, zone_hi = min(fib295, fib382), max(fib295, fib382)
+                    if l[i] <= zone_hi and h[i] >= zone_lo:
+                        gap_px = _gap_price_in_zone(h, l, o, c, i, zone_lo, zone_hi, bull=False)
+                        if gap_px is not None:
+                            entry = fib382 if abs(gap_px - fib382) <= abs(gap_px - fib295) else fib295
+                            stop = swing_hi + tick
+                            last_signals.append(
+                                _sig(
+                                    "discount_short",
+                                    "short",
+                                    entry,
+                                    stop,
+                                    "弱趋势回调，折扣区缺口限价",
+                                    "limit",
+                                )
+                            )
+
+            end = i
+            while end >= 0 and not bull_bar[end]:
+                end -= 1
+            run = _run_len(bull_bar, end) if end >= 0 else 0
+            if (
+                strong_bull_prev
+                and run >= 3
+                and end >= 0
+                and _run_len(bear_bar, i) < 3
+                and i > end
+            ):
+                start = end - run + 1
+                mid = (o[start] + c[end]) / 2.0
+                if l[i] <= mid <= h[i]:
+                    stop = l[start] - tick
+                    last_signals.append(
+                        _sig(
+                            "mid50_long",
+                            "long",
+                            mid,
+                            stop,
+                            "强趋势推进段 50% 限价",
+                            "limit",
+                        )
+                    )
+            end = i
+            while end >= 0 and not bear_bar[end]:
+                end -= 1
+            run = _run_len(bear_bar, end) if end >= 0 else 0
+            if (
+                strong_bear_prev
+                and run >= 3
+                and end >= 0
+                and _run_len(bull_bar, i) < 3
+                and i > end
+            ):
+                start = end - run + 1
+                mid = (o[start] + c[end]) / 2.0
+                if l[i] <= mid <= h[i]:
+                    stop = h[start] + tick
+                    last_signals.append(
+                        _sig(
+                            "mid50_short",
+                            "short",
+                            mid,
+                            stop,
+                            "强趋势推进段 50% 限价",
+                            "limit",
+                        )
+                    )
+
+            if i >= 3:
+                key_hi = _window_max(h, i - 3, p.breakout_lookback)
+                key_lo = _window_min(l, i - 3, p.breakout_lookback)
+                b0, b1, b2 = i - 2, i - 1, i
+                if (
+                    min(o[b0], c[b0]) > key_hi
+                    and c[b1] < key_hi
+                    and min(o[b2], c[b2]) > key_hi
+                ):
+                    entry = h[b2] + tick
+                    stop = min(l[b0], l[b1], l[b2]) - tick
+                    last_signals.append(
+                        _sig(
+                            "fail_fail_long",
+                            "long",
+                            entry,
+                            stop,
+                            "突破-失败-再失败，第二次突破",
+                            "stop",
+                        )
+                    )
+                if (
+                    max(o[b0], c[b0]) < key_lo
+                    and c[b1] > key_lo
+                    and max(o[b2], c[b2]) < key_lo
+                ):
+                    entry = l[b2] - tick
+                    stop = max(h[b0], h[b1], h[b2]) + tick
+                    last_signals.append(
+                        _sig(
+                            "fail_fail_short",
+                            "short",
+                            entry,
+                            stop,
+                            "突破-失败-再失败，第二次突破",
+                            "stop",
+                        )
+                    )
+
+        if enable_always:
+            if strong_bull:
+                if not strong_bull_prev:
+                    bull_tries = 0
+                    bull_ema_done = False
+                if (not bull_ema_done) and l[i] <= ema[i] <= h[i]:
+                    if last_bar:
+                        stop = min(l[i], ema[i] - atr[i] * 0.75) - tick
+                        last_signals.append(
+                            _sig(
+                                "ema_fill_long",
+                                "long",
+                                ema[i],
+                                stop,
+                                "强趋势首次回补 EMA20",
+                                "limit",
+                            )
+                        )
+                    bull_ema_done = True
+                if (
+                    _run_len(bear_bar, i) == 2
+                    and i >= 1
+                    and _run_len(bear_bar, i - 1) == 1
+                    and bull_tries < 2
+                ):
+                    stop = l[i - 2] - tick
+                    if last_bar and stop < c[i]:
+                        last_signals.append(
+                            _sig(
+                                "third_fail_long",
+                                "long",
+                                c[i],
+                                stop,
+                                "第二根逆势 K 收盘反手，赌收不出第三根",
+                                "market",
+                            )
+                        )
+                    bull_tries += 1
+                if last_bar and (not three_bear) and bull_bar[i] and body_ratio >= 0.50:
+                    if cooldown_ok(last_inv1, i, p.inv1_cooldown):
+                        stop = (l[i - 1] if i >= 1 and bull_bar[i - 1] else l[i]) - tick
+                        last_signals.append(
+                            _sig(
+                                "inv1_long",
+                                "long",
+                                l[i],
+                                stop,
+                                "跟随 K 低点挂限价，等低 1",
+                                "limit",
+                            )
+                        )
+                        last_inv1 = i
+                if (
+                    last_bar
+                    and bull_bar[i]
+                    and close_pos >= 0.50
+                    and (bull_breakout or bull_narrow)
+                    and cooldown_ok(last_trend_break, i, p.trend_break_cooldown)
+                ):
+                    stop = (l[i - 1] if i >= 1 and bull_bar[i - 1] else l[i]) - tick
+                    last_signals.append(
+                        _sig(
+                            "trend_break_long",
+                            "long",
+                            h[i] + tick,
+                            stop,
+                            "顺势突破，趋势 K 极值外 1 tick",
+                            "stop",
+                        )
+                    )
+                    last_trend_break = i
+            else:
+                bull_ema_done = False
+
+            if strong_bear:
+                if not strong_bear_prev:
+                    bear_tries = 0
+                    bear_ema_done = False
+                if (not bear_ema_done) and l[i] <= ema[i] <= h[i]:
+                    if last_bar:
+                        stop = max(h[i], ema[i] + atr[i] * 0.75) + tick
+                        last_signals.append(
+                            _sig(
+                                "ema_fill_short",
+                                "short",
+                                ema[i],
+                                stop,
+                                "强趋势首次回补 EMA20",
+                                "limit",
+                            )
+                        )
+                    bear_ema_done = True
+                if (
+                    _run_len(bull_bar, i) == 2
+                    and i >= 1
+                    and _run_len(bull_bar, i - 1) == 1
+                    and bear_tries < 2
+                ):
+                    stop = h[i - 2] + tick
+                    if last_bar and stop > c[i]:
+                        last_signals.append(
+                            _sig(
+                                "third_fail_short",
+                                "short",
+                                c[i],
+                                stop,
+                                "第二根逆势 K 收盘反手，赌收不出第三根",
+                                "market",
+                            )
+                        )
+                    bear_tries += 1
+                if last_bar and (not three_bull) and bear_bar[i] and body_ratio >= 0.50:
+                    if cooldown_ok(last_inv1, i, p.inv1_cooldown):
+                        stop = (h[i - 1] if i >= 1 and bear_bar[i - 1] else h[i]) + tick
+                        last_signals.append(
+                            _sig(
+                                "inv1_short",
+                                "short",
+                                h[i],
+                                stop,
+                                "跟随 K 高点挂限价，等高 1",
+                                "limit",
+                            )
+                        )
+                        last_inv1 = i
+                if (
+                    last_bar
+                    and bear_bar[i]
+                    and close_pos <= 0.50
+                    and (bear_breakout or bear_narrow)
+                    and cooldown_ok(last_trend_break, i, p.trend_break_cooldown)
+                ):
+                    stop = (h[i - 1] if i >= 1 and bear_bar[i - 1] else h[i]) + tick
+                    last_signals.append(
+                        _sig(
+                            "trend_break_short",
+                            "short",
+                            l[i] - tick,
+                            stop,
+                            "顺势突破，趋势 K 极值外 1 tick",
+                            "stop",
+                        )
+                    )
+                    last_trend_break = i
+            else:
+                bear_ema_done = False
 
         if enable_scalp and i >= p.range_lookback + 1:
             range_high = _window_max(h, i - 1, p.range_lookback)
@@ -280,55 +763,38 @@ def scan_last_bar(
             range_bg = ema_flat and valid_w and not strong_bull and not strong_bear
             long_touch = range_bg and l[i] <= range_low + atr[i] * p.range_touch_atr
             short_touch = range_bg and h[i] >= range_high - atr[i] * p.range_touch_atr
-            bull_rev = c[i] > o[i] and close_pos >= p.range_reversal_close
-            bear_rev = c[i] < o[i] and close_pos <= 1.0 - p.range_reversal_close
-            if long_touch and bull_rev and cooldown_ok(last_range_long, i, p.range_cooldown):
+            if long_touch and cooldown_ok(last_range_long, i, p.range_cooldown):
                 last_range_long = i
                 if last_bar:
                     risk = max(atr[i] * p.range_stop_atr, tick * 4)
                     last_signals.append(
-                        StructureSignal(
-                            kind="range_long",
-                            direction="long",
-                            entry=range_low,
-                            stop=range_low - risk,
-                            target=range_low + risk,
-                            reason="震荡区间低位反转K确认",
+                        _sig(
+                            "range_long",
+                            "long",
+                            range_low,
+                            range_low - risk,
+                            "震荡区间前低挂多",
+                            "limit",
                         )
                     )
-            if short_touch and bear_rev and cooldown_ok(last_range_short, i, p.range_cooldown):
+            if short_touch and cooldown_ok(last_range_short, i, p.range_cooldown):
                 last_range_short = i
                 if last_bar:
                     risk = max(atr[i] * p.range_stop_atr, tick * 4)
                     last_signals.append(
-                        StructureSignal(
-                            kind="range_short",
-                            direction="short",
-                            entry=range_high,
-                            stop=range_high + risk,
-                            target=range_high - risk,
-                            reason="震荡区间高位反转K确认",
+                        _sig(
+                            "range_short",
+                            "short",
+                            range_high,
+                            range_high + risk,
+                            "震荡区间前高挂空",
+                            "limit",
                         )
                     )
 
             pl, pr = p.pivot_left, p.pivot_right
             pivot_i = i - pr
-
-            def _wide_at(idx: int) -> tuple[bool, bool]:
-                if idx < p.ema_slope_bars or idx < 0 or atr[idx] <= 0:
-                    return False, False
-                sidx = idx - p.ema_slope_bars
-                span_i = _window_max(h, idx, p.wide_channel_lookback) - _window_min(
-                    l, idx, p.wide_channel_lookback
-                )
-                slope = abs(ema[idx] - ema[sidx]) / atr[idx]
-                if not (p.wide_slope_min_atr <= slope <= p.wide_slope_max_atr):
-                    return False, False
-                if span_i < atr[idx] * p.wide_channel_min_span_atr:
-                    return False, False
-                return ema[idx] > ema[sidx], ema[idx] < ema[sidx]
-
-            wide_up, wide_down = _wide_at(pivot_i if pivot_i >= 0 else i)
+            wide_up_p, wide_down_p = wide_flags(pivot_i if pivot_i >= 0 else i)
             if pivot_i - pl >= 0:
                 left_h = h[pivot_i - pl : pivot_i]
                 right_h = h[pivot_i + 1 : pivot_i + pr + 1]
@@ -362,18 +828,18 @@ def scan_last_bar(
                             and p.wedge_min_spacing <= sp2 <= p.wedge_max_spacing
                         )
                         cd = cooldown_ok(last_wedge_short, pivot_i, p.wedge_cooldown)
-                        if wide_up and rising and similar and spacing_ok and cd:
+                        if wide_up_p and rising and similar and spacing_ok and cd:
                             last_wedge_short = pivot_i
                             if last_bar:
                                 risk = max(atr[pivot_i] * p.wedge_stop_atr, tick * 4)
                                 last_signals.append(
-                                    StructureSignal(
-                                        kind="wedge_short",
-                                        direction="short",
-                                        entry=h[pivot_i],
-                                        stop=h[pivot_i] + risk,
-                                        target=h[pivot_i] - risk,
-                                        reason="宽通道三推高点确认做空",
+                                    _sig(
+                                        "wedge_short",
+                                        "short",
+                                        h[pivot_i],
+                                        h[pivot_i] + risk,
+                                        "宽通道三推位置限价做空",
+                                        "limit",
                                     )
                                 )
                     prev_high2, prev_high_bar2 = prev_high1, prev_high_bar1
@@ -404,18 +870,18 @@ def scan_last_bar(
                             and p.wedge_min_spacing <= sp2 <= p.wedge_max_spacing
                         )
                         cd = cooldown_ok(last_wedge_long, pivot_i, p.wedge_cooldown)
-                        if wide_down and falling and similar and spacing_ok and cd:
+                        if wide_down_p and falling and similar and spacing_ok and cd:
                             last_wedge_long = pivot_i
                             if last_bar:
                                 risk = max(atr[pivot_i] * p.wedge_stop_atr, tick * 4)
                                 last_signals.append(
-                                    StructureSignal(
-                                        kind="wedge_long",
-                                        direction="long",
-                                        entry=l[pivot_i],
-                                        stop=l[pivot_i] - risk,
-                                        target=l[pivot_i] + risk,
-                                        reason="宽通道三推低点确认做多",
+                                    _sig(
+                                        "wedge_long",
+                                        "long",
+                                        l[pivot_i],
+                                        l[pivot_i] - risk,
+                                        "宽通道三推位置限价做多",
+                                        "limit",
                                     )
                                 )
                     prev_low2, prev_low_bar2 = prev_low1, prev_low_bar1

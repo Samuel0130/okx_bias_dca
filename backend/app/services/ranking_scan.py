@@ -7,6 +7,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.config.loader import StrategyConfig, is_structure_entry
 from app.core.decimal_utils import D, ZERO
@@ -42,7 +43,15 @@ from app.ranking.engine import (
     take_entry_slots,
     take_open_slots,
 )
-from app.strategy.mnq_structure import confirmed_ohlc, min_bars, scan_last_bar
+from app.strategy.mnq_structure import (
+    StructureSignal,
+    confirmed_ohlc,
+    min_bars,
+    pick_structure_signal,
+    resolve_structure_action,
+    scan_last_bar,
+    suggested_structure_stop,
+)
 from app.strategy.contract_size import contracts_from_notional
 from app.strategy.direction import is_short, trade_side
 from app.strategy.engine import CycleState, Intent, IntentKind, StrategyEngine, _spec_from_instrument
@@ -84,6 +93,7 @@ class RankingScanService:
         self.config = config
         self.engine = StrategyEngine(config)
         self.executor = executor
+        self._pending_reverse: dict[str, StructureSignal] = {}
 
     def _min_quote_volume(self) -> Decimal:
         return D(self.config.ranking_min_quote_volume_usdt)
@@ -404,14 +414,33 @@ class RankingScanService:
         live_last = {item.inst_id: item.last for item in candidates}
         banned = await self._liquidated_inst_ids(session, ledger)
         active = await self._load_active_cycles(session)
-        active_ids = {row.inst_id for row in active}
+        active_map = {row.inst_id: row for row in active}
         bar = self.config.signal_timeframe or "5m"
         enable_h2 = self.config.entry_mode == "structure_h2l2"
         enable_scalp = self.config.entry_mode == "structure_scalp"
+        enable_always = enable_h2
         now = utcnow()
         placed = 0
+        paper_like = self.config.execution_phase in {"signal_only", "paper"}
+
+        async def _open_structure(
+            inst_id: str, last: Decimal, instrument: dict, signal: StructureSignal
+        ) -> bool:
+            intent = self.engine.create_structure_cycle(
+                inst_id,
+                last,
+                instrument,
+                D(str(ledger.current_equity)),
+                signal,
+            )
+            created = await self._apply_intent(session, intent, ledger, wanted, now)
+            if created:
+                self._pending_reverse.pop(inst_id, None)
+            return bool(created)
+
         for inst_id in universe:
-            if inst_id in banned or inst_id in active_ids:
+            if inst_id in banned:
+                self._pending_reverse.pop(inst_id, None)
                 continue
             instrument = wanted.get(inst_id)
             if instrument is None:
@@ -425,6 +454,38 @@ class RankingScanService:
             if len(c) < min_bars():
                 continue
             tick = float(instrument.get("tickSz") or "0.0001")
+            existing = active_map.get(inst_id)
+            if existing is not None and existing.lots:
+                try:
+                    current_stop = float((existing.config_snapshot or {}).get("signal_stop_price") or 0)
+                except Exception:
+                    current_stop = 0.0
+                new_stop = suggested_structure_stop(
+                    direction=existing.direction or "long",
+                    current_stop=current_stop,
+                    kind=str((existing.config_snapshot or {}).get("signal_kind") or ""),
+                    o=o,
+                    h=h,
+                    l=l,
+                    c=c,
+                    tick=tick,
+                )
+                if new_stop is not None:
+                    row = await session.get(StrategyCycle, existing.cycle_id)
+                    if row is not None:
+                        snap = dict(row.config_snapshot_json or {})
+                        snap["signal_stop_price"] = str(new_stop)
+                        row.config_snapshot_json = snap
+                        flag_modified(row, "config_snapshot_json")
+                        await self._event(
+                            session,
+                            "structure_stop_tighten",
+                            "收线后按手册收紧止损",
+                            {"stop": str(new_stop), "kind": snap.get("signal_kind")},
+                            inst_id=inst_id,
+                            cycle_id=row.id,
+                        )
+
             signals = scan_last_bar(
                 o,
                 h,
@@ -433,24 +494,69 @@ class RankingScanService:
                 tick=tick,
                 enable_h2l2=enable_h2,
                 enable_scalp=enable_scalp,
+                enable_always=enable_always,
             )
-            if not signals:
+            signal = pick_structure_signal(signals)
+            if signal is None:
+                signal = self._pending_reverse.get(inst_id)
+            if signal is None:
                 continue
-            signal = signals[0]
             last = live_last.get(inst_id)
             if last is None or last <= ZERO:
                 last = D(str(c[-1]))
-            intent = self.engine.create_structure_cycle(
-                inst_id,
-                last,
-                instrument,
-                D(str(ledger.current_equity)),
-                signal,
+            action = resolve_structure_action(
+                has_cycle=existing is not None,
+                cycle_direction=(existing.direction if existing else "") or "long",
+                has_position=bool(existing.lots) if existing else False,
+                signal_direction=signal.direction,
             )
-            created = await self._apply_intent(session, intent, ledger, wanted, now)
+            if action == "skip":
+                self._pending_reverse.pop(inst_id, None)
+                continue
+            if action == "reverse_close" and existing is not None:
+                await self._apply_intent(
+                    session,
+                    Intent(
+                        IntentKind.CLOSE_CYCLE,
+                        inst_id,
+                        f"反向信号 {signal.kind}，先平仓再反手",
+                        {
+                            "cycle_id": existing.cycle_id,
+                            "market_price": str(last),
+                            "close_reason": "signal_reverse",
+                        },
+                    ),
+                    ledger,
+                    wanted,
+                    now,
+                    fill_price=last,
+                )
+                await session.flush()
+                closed = await session.get(StrategyCycle, existing.cycle_id)
+                still_open = closed is not None and closed.status != CycleStatus.CLOSED.value
+                if still_open or not paper_like:
+                    self._pending_reverse[inst_id] = signal
+                    continue
+                active_map.pop(inst_id, None)
+            if action == "replace_watch" and existing is not None:
+                await self._apply_intent(
+                    session,
+                    Intent(
+                        IntentKind.DROP_WATCH,
+                        inst_id,
+                        f"反向信号 {signal.kind}，撤销未成交挂单",
+                        {"cycle_id": existing.cycle_id, "reason_code": "signal_reverse"},
+                    ),
+                    ledger,
+                    wanted,
+                    now,
+                    fill_price=last,
+                )
+                await session.flush()
+                active_map.pop(inst_id, None)
+            created = await _open_structure(inst_id, last, instrument, signal)
             if created:
                 placed += 1
-                active_ids.add(inst_id)
         control.last_scan_at = now
         await session.commit()
         return placed
