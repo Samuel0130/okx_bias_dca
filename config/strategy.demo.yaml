@@ -39,7 +39,8 @@ hypothesis:
 
 # 短线 / 波差 / 回踩三套独立做多账本，共用涨幅榜，互不共用仓位记账。
 # 2026-08-22 重调：约束 07-31、08-07、08-14 三周做多都为正，
-# 再用 07-17、07-24 两周验证。关闭 trail（档数门槛 99），固定止盈。
+# 再用 07-17、07-24 两周验证。当时关闭 trail 以免 15 分钟内反弹被吃掉。
+# 2026-09-01：涨幅榜九套改回移动止盈——触及固定止盈价后锁定，回撤 trail_pct 才平。
 #
 # 另加空A / 空B / 空C 三套剥头皮做空账本（各 1000 USDT），与做多并行。
 strategies:
@@ -60,7 +61,7 @@ strategies:
     total_margin_pct: "2.00"
     max_levels: 1
     max_levels_per_instrument: 1
-    trail_min_filled_levels: 99
+    trail_min_filled_levels: 1
     time_stop_minutes: 0
     max_hold_minutes: 15
   wave:
@@ -82,7 +83,7 @@ strategies:
     total_margin_pct: "2.00"
     max_levels: 2
     max_levels_per_instrument: 2
-    trail_min_filled_levels: 99
+    trail_min_filled_levels: 1
     time_stop_minutes: 0
     max_hold_minutes: 15
   pullback:
@@ -102,7 +103,7 @@ strategies:
     total_margin_pct: "2.00"
     max_levels: 1
     max_levels_per_instrument: 1
-    trail_min_filled_levels: 99
+    trail_min_filled_levels: 1
     time_stop_minutes: 0
     max_hold_minutes: 15
   scalp_a:
@@ -122,7 +123,7 @@ strategies:
     total_margin_pct: "2.00"
     max_levels: 1
     max_levels_per_instrument: 1
-    trail_min_filled_levels: 99
+    trail_min_filled_levels: 1
     time_stop_minutes: 0
     max_hold_minutes: 5
   scalp_b:
@@ -142,7 +143,7 @@ strategies:
     total_margin_pct: "2.00"
     max_levels: 1
     max_levels_per_instrument: 1
-    trail_min_filled_levels: 99
+    trail_min_filled_levels: 1
     time_stop_minutes: 0
     max_hold_minutes: 10
   scalp_c:
@@ -162,7 +163,7 @@ strategies:
     total_margin_pct: "2.00"
     max_levels: 1
     max_levels_per_instrument: 1
-    trail_min_filled_levels: 99
+    trail_min_filled_levels: 1
     time_stop_minutes: 0
     max_hold_minutes: 15
   # 镜像空：同一套 24h 涨幅榜、同一套回调幅度，但回踩到位后开空（不是反弹开空）。
@@ -184,7 +185,7 @@ strategies:
     total_margin_pct: "2.00"
     max_levels: 1
     max_levels_per_instrument: 1
-    trail_min_filled_levels: 99
+    trail_min_filled_levels: 1
     time_stop_minutes: 0
     max_hold_minutes: 15
   wave_fade:
@@ -205,7 +206,7 @@ strategies:
     total_margin_pct: "2.00"
     max_levels: 2
     max_levels_per_instrument: 2
-    trail_min_filled_levels: 99
+    trail_min_filled_levels: 1
     time_stop_minutes: 0
     max_hold_minutes: 15
   pullback_fade:
@@ -225,7 +226,7 @@ strategies:
     total_margin_pct: "2.00"
     max_levels: 1
     max_levels_per_instrument: 1
-    trail_min_filled_levels: 99
+    trail_min_filled_levels: 1
     time_stop_minutes: 0
     max_hold_minutes: 15
   # 结构手册十套：每套独立账本，只做 BTC/ETH/SOL/XRP/OKB/BNB，5 分钟收盘。

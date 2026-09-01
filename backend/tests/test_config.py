@@ -76,10 +76,23 @@ def test_profiles_use_unconditional_max_hold():
         assert config.max_hold_minutes == 15
 
 
-def test_profiles_disable_trail_so_fixed_take_profit_fires():
-    """档数门槛 99 = 关闭移动止损，只用固定止盈，避免 trail 把 15 分钟内的反弹吃掉。"""
-    for name in ("short", "wave", "pullback"):
-        assert _profile(name).take_profit_trail_min_levels == 99
+def test_ranking_profiles_enable_trail_after_first_fill():
+    """涨幅榜九套：开仓后触及止盈价就锁定移动止盈，回撤 trail_pct 才平。"""
+    names = (
+        "short",
+        "wave",
+        "pullback",
+        "scalp_a",
+        "scalp_b",
+        "scalp_c",
+        "short_fade",
+        "wave_fade",
+        "pullback_fade",
+    )
+    for name in names:
+        cfg = _profile(name)
+        assert cfg.take_profit_trail_enabled is True
+        assert cfg.take_profit_trail_min_levels == 1
 
 
 def test_long_profiles_stay_long():
@@ -139,6 +152,8 @@ def test_fade_profiles_mirror_long_pullback_as_short():
         assert fade.max_hold_minutes == long_cfg.max_hold_minutes
         assert fade.max_levels == long_cfg.max_levels
         assert fade.margin_pct_per_level == long_cfg.margin_pct_per_level
+        assert fade.take_profit_trail_min_levels == long_cfg.take_profit_trail_min_levels
+        assert fade.take_profit_trail_pct == long_cfg.take_profit_trail_pct
     wave_fade = _profile("wave_fade")
     assert wave_fade.max_levels == 2
     assert wave_fade.wave_gap_pct == "4.00"
