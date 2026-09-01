@@ -438,7 +438,13 @@ export default function Page() {
     return map;
   }, [data, cycles]);
 
-  const openCycles = useMemo(() => cycles.filter((row) => row.status !== "CLOSED"), [cycles]);
+  const openCycles = useMemo(
+    () =>
+      cycles.filter(
+        (row) => row.status === "OPEN" && num(row.positionContracts) > 0,
+      ),
+    [cycles],
+  );
   const closedCycles = useMemo(() => cycles.filter((row) => row.status === "CLOSED").slice(0, 30), [cycles]);
   const successfulClosed = useMemo(
     () => cycles.filter(isSuccessfulClosedTrade).slice(0, 50),

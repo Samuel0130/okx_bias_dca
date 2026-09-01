@@ -75,6 +75,8 @@ def _ensure_columns(sync_conn) -> None:
         sync_conn.exec_driver_sql(
             "ALTER TABLE strategy_cycles ADD COLUMN trail_stop_price NUMERIC(36, 18)"
         )
+    if "mark_price" not in cycle_names:
+        sync_conn.exec_driver_sql("ALTER TABLE strategy_cycles ADD COLUMN mark_price NUMERIC(36, 18)")
 
 
 async def create_schema() -> None:

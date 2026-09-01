@@ -52,7 +52,8 @@ from app.strategy.mnq_structure import (
     scan_last_bar,
     suggested_structure_stop,
 )
-from app.strategy.contract_size import contracts_from_notional
+from app.strategy.contract_size import InstrumentSpec, contracts_from_notional, notional_of
+from app.strategy.pnl import unrealized_usdt
 from app.strategy.direction import is_short, trade_side
 from app.strategy.engine import CycleState, Intent, IntentKind, StrategyEngine, _spec_from_instrument
 from app.strategy.level_calculator import WaveLevelQuote
@@ -1190,8 +1191,6 @@ class RankingScanService:
         ledger: StrategyLedger,
         marks: dict[str, Decimal],
     ) -> None:
-        from app.strategy.contract_size import InstrumentSpec, notional_of
-
         open_cycles = (
             await session.scalars(
                 select(StrategyCycle).where(
@@ -1209,7 +1208,9 @@ class RankingScanService:
             mark = marks.get(cycle.inst_id) or D(str(cycle.average_price))
             avg = D(str(cycle.average_price))
             qty = D(str(cycle.position_contracts))
+            cycle.mark_price = mark
             inst = await session.get(InstrumentMetadata, cycle.inst_id)
+            spec = None
             if inst is not None:
                 spec = InstrumentSpec(
                     inst_id=inst.inst_id,
@@ -1226,10 +1227,11 @@ class RankingScanService:
                 pos_notional = avg * qty
                 mark_notional = mark * qty
             notional += mark_notional
-            if is_short(cycle.direction):
-                unreal += pos_notional - mark_notional
-            else:
-                unreal += mark_notional - pos_notional
+            piece = unrealized_usdt(
+                average=avg, mark=mark, contracts=qty, spec=spec, short=is_short(cycle.direction)
+            )
+            if piece is not None:
+                unreal += piece
             margin += pos_notional / D(self.config.leverage)
         ledger.unrealized_pnl = unreal
         ledger.position_notional = notional

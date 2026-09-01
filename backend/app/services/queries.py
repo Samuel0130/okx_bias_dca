@@ -25,6 +25,7 @@ from app.ranking.engine import is_excluded_inst, is_liquid_enough, take_open_slo
 from app.strategy.contract_size import InstrumentSpec, notional_of
 from app.strategy.direction import is_short
 from app.strategy.liquidation import load_banned_inst_ids
+from app.strategy.pnl import unrealized_usdt
 from app.strategy.state_machine import CycleStatus
 
 # 没真正开过仓就关掉的周期，不算进胜率分母。
@@ -50,6 +51,66 @@ def is_successful_closed_trade(cycle: StrategyCycle) -> bool:
 
 def _cycle_net_pnl(cycle: StrategyCycle) -> Decimal:
     return D(str(cycle.realized_pnl or "0")) - D(str(cycle.total_fee or "0"))
+
+
+def _spec_from_meta(inst: InstrumentMetadata | None) -> InstrumentSpec | None:
+    if inst is None:
+        return None
+    return InstrumentSpec(
+        inst_id=inst.inst_id,
+        ct_val=D(inst.ct_val),
+        ct_mult=D(inst.ct_mult),
+        ct_type=inst.ct_type or "linear",
+        lot_sz=D(inst.lot_sz),
+        min_sz=D(inst.min_sz),
+        tick_sz=D(inst.tick_sz),
+    )
+
+
+async def _last_price_map(session: AsyncSession) -> dict[str, Decimal]:
+    """跨 15m/5m 快照取每个币最新价。只看最新一条会把热币价冲掉。"""
+    last_map: dict[str, Decimal] = {}
+    snaps = (
+        await session.scalars(
+            select(RankingSnapshot).order_by(RankingSnapshot.scanned_at.desc()).limit(8)
+        )
+    ).all()
+    for snap in snaps:
+        for item in (
+            await session.scalars(
+                select(RankingItem).where(RankingItem.snapshot_id == snap.id)
+            )
+        ).all():
+            last_map.setdefault(item.inst_id, D(str(item.last_price)))
+    return last_map
+
+
+def _cycle_unrealized(
+    row: StrategyCycle,
+    spec: InstrumentSpec | None,
+    last_map: dict[str, Decimal],
+) -> tuple[Decimal | None, Decimal | None]:
+    qty = D(str(row.position_contracts or "0"))
+    if row.average_price is None or qty <= ZERO:
+        return None, last_map.get(row.inst_id)
+    mark = None
+    stored = getattr(row, "mark_price", None)
+    if stored is not None and D(str(stored)) > ZERO:
+        mark = D(str(stored))
+    elif row.inst_id in last_map:
+        mark = last_map[row.inst_id]
+    if mark is None:
+        return None, None
+    return (
+        unrealized_usdt(
+            average=D(str(row.average_price)),
+            mark=mark,
+            contracts=qty,
+            spec=spec,
+            short=is_short(row.direction),
+        ),
+        mark,
+    )
 
 
 async def _universe_items(
@@ -216,17 +277,28 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
     current = D(str(ledger.current_equity)) if ledger else initial
     pnl = current - initial
     open_positions = 0
+    open_unreal = D(str(ledger.unrealized_pnl)) if ledger is not None else ZERO
     if ledger is not None:
-        open_positions = len(
-            (
-                await session.scalars(
-                    select(StrategyCycle).where(
-                        StrategyCycle.status == CycleStatus.OPEN.value,
-                        StrategyCycle.ledger_id == ledger.id,
-                    )
+        open_rows = (
+            await session.scalars(
+                select(StrategyCycle).where(
+                    StrategyCycle.status == CycleStatus.OPEN.value,
+                    StrategyCycle.ledger_id == ledger.id,
                 )
-            ).all()
-        )
+            )
+        ).all()
+        open_positions = len(open_rows)
+        last_map = await _last_price_map(session)
+        summed = ZERO
+        priced = False
+        for row in open_rows:
+            spec = _spec_from_meta(await session.get(InstrumentMetadata, row.inst_id))
+            piece, _mark = _cycle_unrealized(row, spec, last_map)
+            if piece is not None:
+                summed += piece
+                priced = True
+        if priced:
+            open_unreal = summed
 
     return {
         "banner": {
@@ -264,7 +336,7 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
             "pnlAmount": str(pnl),
             "pnlPct": str((pnl / initial) * D("100") if initial else ZERO),
             "realizedPnl": str(ledger.realized_pnl),
-            "unrealizedPnl": str(ledger.unrealized_pnl),
+            "unrealizedPnl": str(open_unreal),
             "totalFee": str(ledger.total_fee),
             "funding": str(ledger.total_funding),
             "liquidationFee": str(ledger.total_liquidation_fee or 0),
@@ -497,17 +569,7 @@ async def list_cycles(session: AsyncSession, profile: str = "short") -> list[dic
             .order_by(StrategyCycle.started_at.desc())
         )
     ).all()
-    last_map: dict[str, Decimal] = {}
-    snap = await session.scalar(
-        select(RankingSnapshot).order_by(RankingSnapshot.scanned_at.desc()).limit(1)
-    )
-    if snap is not None:
-        for item in (
-            await session.scalars(
-                select(RankingItem).where(RankingItem.snapshot_id == snap.id)
-            )
-        ).all():
-            last_map[item.inst_id] = D(str(item.last_price))
+    last_map = await _last_price_map(session)
     result = []
     for row in rows:
         levels = (
@@ -518,36 +580,17 @@ async def list_cycles(session: AsyncSession, profile: str = "short") -> list[dic
             )
         ).all()
         inst = await session.get(InstrumentMetadata, row.inst_id)
+        spec = _spec_from_meta(inst)
         margin = None
         notional = None
         qty = D(str(row.position_contracts or "0"))
-        if inst is not None and row.average_price is not None and qty > ZERO:
-            spec = InstrumentSpec(
-                inst_id=inst.inst_id,
-                ct_val=D(inst.ct_val),
-                ct_mult=D(inst.ct_mult),
-                ct_type=inst.ct_type or "linear",
-                lot_sz=D(inst.lot_sz),
-                min_sz=D(inst.min_sz),
-                tick_sz=D(inst.tick_sz),
-            )
+        if spec is not None and row.average_price is not None and qty > ZERO:
             notional = notional_of(qty, D(str(row.average_price)), spec)
             lever = D(str((row.config_snapshot_json or {}).get("leverage") or "10"))
             margin = notional / lever if lever > ZERO else notional
-        last_px = last_map.get(row.inst_id)
-        unrealized = None
-        if (
-            row.status != CycleStatus.CLOSED.value
-            and last_px is not None
-            and notional is not None
-            and row.average_price is not None
-            and D(str(row.average_price)) > ZERO
-        ):
-            avg = D(str(row.average_price))
-            move = (last_px - avg) / avg
-            if is_short(row.direction):
-                move = -move
-            unrealized = move * notional
+        unrealized, last_px = _cycle_unrealized(row, spec, last_map)
+        if row.status == CycleStatus.CLOSED.value:
+            unrealized = None
         result.append(
             {
                 "id": row.id,

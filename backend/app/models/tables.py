@@ -141,6 +141,7 @@ class StrategyCycle(Base):
     take_profit_mode: Mapped[str] = mapped_column(String(32), nullable=False)
     current_level: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     average_price: Mapped[Decimal | None] = mapped_column(DEC, nullable=True)
+    mark_price: Mapped[Decimal | None] = mapped_column(DEC, nullable=True)
     position_contracts: Mapped[Decimal] = mapped_column(DEC, nullable=False, default=0)
     take_profit_price: Mapped[Decimal | None] = mapped_column(DEC, nullable=True)
     trail_armed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
