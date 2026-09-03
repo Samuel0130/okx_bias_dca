@@ -20,6 +20,7 @@ from app.strategy.state_machine import CycleStatus
 MAX_FILL_MARK_DEVIATION_PCT = D("5")
 # 本地无对应仓位时的平仓入账（部署强平 / 无主仓市价平），不算交易所强平封禁。
 MANUAL_FLATTEN = "manual_flatten"
+MIN_POSITION_EPSILON = D("1e-12")
 
 
 def orphan_close_client_order_id(fill_id: str) -> str:
@@ -32,6 +33,24 @@ def parse_fill_time(raw: str | int | None) -> datetime:
         return datetime.now(timezone.utc)
     ms = int(raw)
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+
+
+def _position_epsilon(inst: InstrumentMetadata | None) -> Decimal:
+    candidates = [MIN_POSITION_EPSILON]
+    if inst is not None:
+        for raw in (inst.lot_sz, inst.min_sz):
+            try:
+                value = D(str(raw or "0"))
+            except Exception:
+                value = ZERO
+            if value > ZERO:
+                candidates.append(value / D("1000"))
+    return max(candidates)
+
+
+def _snap_position_qty(qty: Decimal, inst: InstrumentMetadata | None) -> Decimal:
+    value = D(str(qty or "0"))
+    return ZERO if abs(value) <= _position_epsilon(inst) else value
 
 
 def resolve_fill_price_for_position(
@@ -425,7 +444,7 @@ async def reduce_open_positions(
         if trade_side(cycle.direction) not in allowed:
             continue
         remaining = await _reduce_cycle(session, cycle, remaining, price, ct_val * ct_mult, reason)
-    return remaining
+    return _snap_position_qty(remaining, inst)
 
 
 def resolve_trim_price(mark_price: Decimal, fallbacks: list[Decimal | None]) -> Decimal:
@@ -752,6 +771,7 @@ async def _reduce_cycle(
     reason: str,
 ) -> Decimal:
     leftover = D(str(qty))
+    inst = await session.get(InstrumentMetadata, cycle.inst_id)
     levels = (
         await session.scalars(
             select(WaveLevel)
@@ -774,9 +794,9 @@ async def _reduce_cycle(
             closed_pnl += (avg - price) * take * unit
         else:
             closed_pnl += (price - avg) * take * unit
-        level.filled_contracts = have - take
-        leftover -= take
-        reduced += take
+        level.filled_contracts = _snap_position_qty(have - take, inst)
+        leftover = _snap_position_qty(leftover - take, inst)
+        reduced = D(str(qty)) - leftover
         if D(str(level.filled_contracts)) <= ZERO:
             level.status = "CLOSED"
             level.filled_contracts = ZERO
@@ -788,6 +808,7 @@ async def _reduce_cycle(
     ledger = await session.get(StrategyLedger, cycle.ledger_id)
     if ledger is not None:
         ledger.realized_pnl = D(str(ledger.realized_pnl)) + closed_pnl
+    cycle.position_contracts = _snap_position_qty(D(str(cycle.position_contracts)), inst)
     if D(str(cycle.position_contracts)) <= ZERO:
         cycle.status = CycleStatus.CLOSED.value
         cycle.close_reason = keep_forced_close(cycle.close_reason, reason)
@@ -817,6 +838,8 @@ async def _rebuild_cycle_position(session: AsyncSession, cycle: StrategyCycle) -
         total += qty
         weighted += qty * px
         max_lv = max(max_lv, int(level.level_number))
+    inst = await session.get(InstrumentMetadata, cycle.inst_id)
+    total = _snap_position_qty(total, inst)
     cycle.position_contracts = total
     cycle.average_price = None if total <= ZERO else weighted / total
     cycle.current_level = max_lv
@@ -866,7 +889,8 @@ async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
     if order.action in {"CLOSE", "TP"}:
         prev = D(str(cycle.position_contracts or "0"))
         take = min(prev, D(str(fill.size or "0")))
-        cycle.position_contracts = prev - take
+        inst = await session.get(InstrumentMetadata, cycle.inst_id)
+        cycle.position_contracts = _snap_position_qty(prev - take, inst)
         cycle.realized_pnl = D(str(cycle.realized_pnl)) + fill.realized_pnl
         cycle.total_fee = D(str(cycle.total_fee)) + fill.fee
         ledger = await session.get(StrategyLedger, cycle.ledger_id)
