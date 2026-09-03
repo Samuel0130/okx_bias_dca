@@ -564,7 +564,8 @@ async def rebuild_cycle_from_open_orders(session: AsyncSession, cycle: StrategyC
     close_filled = await _cycle_close_filled_qty(session, cycle.id)
     if close_filled > ZERO:
         open_filled = await _cycle_open_filled_qty(session, cycle.id)
-        local = D(str(cycle.position_contracts or "0"))
+        inst = await session.get(InstrumentMetadata, cycle.inst_id)
+        local = _snap_position_qty(D(str(cycle.position_contracts or "0")), inst)
         if close_filled >= open_filled and local <= ZERO:
             cycle.position_contracts = ZERO
             cycle.status = CycleStatus.CLOSED.value
@@ -640,7 +641,7 @@ async def _inflight_close_qty(
                 Order.cycle_id.in_(ids),
                 Order.action.in_(["CLOSE", "TP"]),
                 Order.status.in_(
-                    ["CREATED", "SUBMITTED", "LIVE", "PARTIALLY_FILLED", "FILLED"]
+                    ["CREATED", "SUBMITTED", "LIVE", "PARTIALLY_FILLED"]
                 ),
             )
         )
@@ -649,10 +650,10 @@ async def _inflight_close_qty(
     for order in orders:
         target = D(str(order.target_sz or "0"))
         filled = D(str(order.filled_sz or "0"))
-        if order.status == "FILLED":
-            total += filled if filled > ZERO else target
-        else:
-            total += target if target > ZERO else filled
+        remaining = (target - filled) if target > ZERO else ZERO
+        if remaining <= ZERO:
+            remaining = filled if target <= ZERO else ZERO
+        total += max(remaining, ZERO)
     return total
 
 
