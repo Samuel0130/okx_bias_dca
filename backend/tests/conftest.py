@@ -6,7 +6,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def demo_config():
-    return load_strategy_config(ROOT / "config" / "strategy.demo.yaml")
+    # 行为测试显式启用；提交入库的 demo 配置会因 OOS 未通过而禁开新仓。
+    return load_strategy_config(ROOT / "config" / "strategy.demo.yaml").model_copy(
+        update={"enabled": True}
+    )
 
 
 def engine_config(profile: str = "short", **overrides):
@@ -17,6 +20,7 @@ def engine_config(profile: str = "short", **overrides):
     """
     config = load_strategy_config(ROOT / "config" / "strategy.demo.yaml", profile)
     fixed = {
+        "enabled": True,
         "direction": "long_only",
         "take_profit_target_pct": "0.50",
         "take_profit_target_net_pct": "0.50",

@@ -360,6 +360,7 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
         "control": {
             "stopNewEntries": bool(control.stop_new_entries) if control else False,
             "pauseAll": bool(control.pause_all) if control else False,
+            "flattening": bool(getattr(control, "flattening", False)) if control else False,
         },
     }
 
@@ -384,6 +385,7 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
         "h2l2": ("H2/L2", "BTC/ETH 等 5m · 强趋势两段回调 H2/L2 · 1R"),
         "disc_gap": ("折扣缺口", "BTC/ETH 等 5m · 弱趋势折扣区缺口限价 · 1R"),
         "mid50": ("50%限价", "BTC/ETH 等 5m · 强趋势推进段 50% · 1R"),
+        "mid50_all": ("50%限价双向", "六币 2h · 强趋势推进段 50% · 双向 · 3R"),
         "fail_fail": ("失败再失败", "BTC/ETH 等 5m · 突破失败再失败 · 1R"),
         "inv1": ("逆1失败", "BTC/ETH 等 5m · Always-in 逆1失败 · 1R"),
         "third_fail": ("第三根未遂", "BTC/ETH 等 5m · 第二根逆势K反手 · 1R"),
@@ -394,6 +396,8 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
     }
     for profile_id in STRATEGY_PROFILES:
         ov = overlays.get(profile_id) or {}
+        if not bool(ov.get("enabled", True)):
+            continue
         default_label, default_sub = defaults.get(
             profile_id, (PROFILE_DEFAULT_LABELS.get(profile_id, profile_id), profile_id)
         )
@@ -404,7 +408,11 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
         direction = str(ov.get("direction") or "long")
         entry_mode = str(ov.get("entry_mode") or "")
         if is_structure_entry(entry_mode=entry_mode):
-            subtitle = default_sub
+            timeframe = str(ov.get("signal_timeframe") or "5m")
+            universe_count = len(ov.get("universe") or [])
+            target_r = str(ov.get("target_r") or "1")
+            direction_label = "只做多" if direction in {"long", "long_only"} else "双向"
+            subtitle = f"{universe_count}币 {timeframe} · {direction_label} · {target_r}R"
         elif pb and tp and hold is not None:
             if is_short(direction):
                 verb = "回调" if ov.get("short_on_pullback") else "反弹"

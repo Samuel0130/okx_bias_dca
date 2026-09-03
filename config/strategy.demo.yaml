@@ -40,12 +40,16 @@ hypothesis:
 # 短线 / 波差 / 回踩三套独立做多账本，共用涨幅榜，互不共用仓位记账。
 # 2026-08-22 重调：约束 07-31、08-07、08-14 三周做多都为正，
 # 再用 07-17、07-24 两周验证。当时关闭 trail 以免 15 分钟内反弹被吃掉。
-# 2026-09-01：涨幅榜九套改回移动止盈——触及固定止盈价后锁定，回撤 trail_pct 才平。
+# 2026-09-01：涨幅榜九套曾改回移动止盈。
+# 2026-09-02：按下一根 1m 成交重放后五周全部为负；严格 8 月选参也未通过 7 月验证。
+# 因此九套均 enabled=false，只管理存量、不新增周期。下方旧调参收益仅是历史记录，
+# 不再视为有效证据。
 #
 # 另加空A / 空B / 空C 三套剥头皮做空账本（各 1000 USDT），与做多并行。
 strategies:
   short:
     label: 短线
+    enabled: false
     direction: long
     # 调参三周 +38.6 / +57.7 / +32.3；验证 +11.9 / +17.9。回撤约 2%。
     ranking_limit: 3
@@ -66,6 +70,7 @@ strategies:
     max_hold_minutes: 15
   wave:
     label: 波差
+    enabled: false
     direction: long
     # 档距拉开到 4%，第二档更少在单边里被打满。
     # 调参三周 +16.7 / +28.6 / +12.8；验证 +5.7 / +8.6。
@@ -88,6 +93,7 @@ strategies:
     max_hold_minutes: 15
   pullback:
     label: 回踩
+    enabled: false
     direction: long
     # 更深回踩、止盈 2%。调参 +26.2 / +47.7 / +21.6；验证 +5.3 / +17.9。
     ranking_limit: 3
@@ -108,6 +114,7 @@ strategies:
     max_hold_minutes: 15
   scalp_a:
     label: 空A·5m
+    enabled: true
     direction: short
     # 紧剥头皮做空：反弹 1.5% / 止盈 0.8% / 止损 1.5% / 持有 5m
     ranking_limit: 3
@@ -128,6 +135,7 @@ strategies:
     max_hold_minutes: 5
   scalp_b:
     label: 空B·10m
+    enabled: false
     direction: short
     # 中剥头皮做空：反弹 2% / 止盈 1% / 止损 2% / 持有 10m
     ranking_limit: 3
@@ -148,6 +156,7 @@ strategies:
     max_hold_minutes: 10
   scalp_c:
     label: 空C·15m
+    enabled: false
     direction: short
     # 镜像参数做空：反弹 2.5% / 止盈 1.5% / 止损 3% / 持有 15m
     ranking_limit: 3
@@ -170,6 +179,7 @@ strategies:
   # 用来对照 short / wave / pullback 做多是否「反过来就赚钱」。待验证。
   short_fade:
     label: 短线空
+    enabled: false
     direction: short
     short_on_pullback: true
     ranking_limit: 3
@@ -190,6 +200,7 @@ strategies:
     max_hold_minutes: 15
   wave_fade:
     label: 波差空
+    enabled: false
     direction: short
     short_on_pullback: true
     ranking_limit: 3
@@ -211,6 +222,7 @@ strategies:
     max_hold_minutes: 15
   pullback_fade:
     label: 回踩空
+    enabled: false
     direction: short
     short_on_pullback: true
     ranking_limit: 3
@@ -232,6 +244,7 @@ strategies:
   # 结构手册十套：每套独立账本，只做 BTC/ETH/SOL/XRP/OKB/BNB，5 分钟收盘。
   # 持仓只跟止盈止损；同一账本同一币反向信号先平再开。
   _structure_defaults: &structure_defaults
+    enabled: false
     direction: both
     entry_mode: structure_signal
     signal_timeframe: 5m
@@ -264,10 +277,32 @@ strategies:
   h2l2:
     <<: *structure_defaults
     label: H2/L2
+    enabled: true
+    direction: long
+    signal_timeframe: 2h
+    universe: [ETH-USDT-SWAP, SOL-USDT-SWAP, OKB-USDT-SWAP, BNB-USDT-SWAP]
+    target_r: "1.00"
+    stop_multiplier: "2.00"
     structure_kinds: [h2, l2]
   mid50:
     <<: *structure_defaults
     label: 50%限价
+    enabled: true
+    direction: long
+    signal_timeframe: 2h
+    universe: [ETH-USDT-SWAP, SOL-USDT-SWAP, XRP-USDT-SWAP, BNB-USDT-SWAP]
+    target_r: "3.00"
+    stop_multiplier: "1.50"
+    structure_kinds: [mid50_long, mid50_short]
+  mid50_all:
+    <<: *structure_defaults
+    label: 50%限价六币
+    enabled: true
+    direction: both
+    signal_timeframe: 2h
+    universe: [BTC-USDT-SWAP, ETH-USDT-SWAP, SOL-USDT-SWAP, XRP-USDT-SWAP, OKB-USDT-SWAP, BNB-USDT-SWAP]
+    target_r: "3.00"
+    stop_multiplier: "1.50"
     structure_kinds: [mid50_long, mid50_short]
   fail_fail:
     <<: *structure_defaults

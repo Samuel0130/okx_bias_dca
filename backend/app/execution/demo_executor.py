@@ -210,6 +210,8 @@ class DemoExecutor:
         control = await session.get(ControlState, "global")
         if control is None or not control.strategy_ready:
             return False, "尚未完成对账，禁止下单"
+        if bool(getattr(control, "flattening", False)):
+            return False, "正在全平，禁止下单"
         if self.config.execution_phase == "demo_order" and not control.ws_connected:
             return False, "WebSocket 断线，暂停新增订单"
         if control.pause_all:

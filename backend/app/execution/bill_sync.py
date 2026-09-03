@@ -193,6 +193,19 @@ async def rebuild_trading_fees_from_fills(session: AsyncSession) -> None:
         )
     ).all()
     by_ledger = {ledger_id: D(str(total if total is not None else 0)) for ledger_id, total in rows}
+    # ``close-position`` 成交没有本地 client order。fill_sync 会把其精确的
+    # 分账结果写入 raw_response_json，重建手续费时也要纳入，否则下一次
+    # 对账会把刚记入的手动平仓手续费重置为 0。
+    orphan_fills = (
+        await session.scalars(select(Fill).where(Fill.order_id.is_(None)))
+    ).all()
+    for fill in orphan_fills:
+        raw = fill.raw_response_json if isinstance(fill.raw_response_json, dict) else {}
+        allocations = raw.get("_local_fee_allocations")
+        if not isinstance(allocations, dict):
+            continue
+        for ledger_id, amount in allocations.items():
+            by_ledger[str(ledger_id)] = D(str(by_ledger.get(str(ledger_id)) or 0)) + D(amount)
     for ledger in (await session.scalars(select(StrategyLedger))).all():
         target = by_ledger.get(ledger.id, ZERO)
         if D(str(ledger.total_fee or 0)) == target:

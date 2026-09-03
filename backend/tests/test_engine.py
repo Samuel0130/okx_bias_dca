@@ -70,6 +70,47 @@ def test_engine_opens_on_rank_once():
     assert any("同币已有活动周期" in i.reason for i in second)
 
 
+def test_engine_applies_entry_change_band_without_affecting_ranking_order():
+    config = demo_config().model_copy(
+        update={
+            "entry_min_change_24h_pct": "10",
+            "entry_max_change_24h_pct": "40",
+        }
+    )
+    engine = StrategyEngine(config)
+    ranked = [
+        _cand("LOW-USDT-SWAP", "9"),
+        _cand("OK-USDT-SWAP", "20"),
+        _cand("HOT-USDT-SWAP", "41"),
+    ]
+    instruments = {item.inst_id: _inst(item.inst_id) for item in ranked}
+
+    intents = engine.on_ranking(ranked, [], instruments, Decimal("1000"), False, True)
+
+    created = [item.inst_id for item in intents if item.kind == IntentKind.CREATE_CYCLE]
+    assert created == ["OK-USDT-SWAP"]
+    assert any("低于入场门槛" in item.reason for item in intents)
+    assert any("高于入场上限" in item.reason for item in intents)
+
+
+def test_disabled_strategy_manages_existing_but_does_not_create_cycles():
+    config = demo_config().model_copy(update={"enabled": False})
+    engine = StrategyEngine(config)
+    ranked = [_cand("AAA-USDT-SWAP", "20")]
+
+    intents = engine.on_ranking(
+        ranked,
+        [],
+        {"AAA-USDT-SWAP": _inst("AAA-USDT-SWAP")},
+        Decimal("1000"),
+        False,
+        True,
+    )
+
+    assert not any(item.kind == IntentKind.CREATE_CYCLE for item in intents)
+    assert any("未通过独立验证" in item.reason for item in intents)
+
+
 def test_pullback_watches_then_opens_on_dip():
     config = engine_config("pullback", pullback_pct="1.00")
     engine = StrategyEngine(config)

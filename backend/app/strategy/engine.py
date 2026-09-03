@@ -114,6 +114,14 @@ def _spec_from_instrument(inst: dict) -> InstrumentSpec:
     )
 
 
+def _decimal_text(value: Decimal) -> str:
+    """Serialize prices without float artefacts or unnecessary trailing zeroes."""
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
 class StrategyEngine:
     """实时与回放共用的策略引擎。不直接发 HTTP。"""
 
@@ -235,6 +243,10 @@ class StrategyEngine:
                     Intent(IntentKind.CLOSE_CYCLE, cycle.inst_id, reason, payload)
                 )
 
+        if not self.config.enabled:
+            return intents + [
+                Intent(IntentKind.SKIP, "*", "策略未通过独立验证，禁止新增开仓", {})
+            ]
         if stop_new_entries:
             return intents + [
                 Intent(IntentKind.SKIP, "*", "风控：停止新增开仓", {})
@@ -257,6 +269,28 @@ class StrategyEngine:
                         item.inst_id,
                         f"估算成交额低于 {min_quote} U，跳过开仓",
                         {"quote_volume_est": str(item.quote_volume_est)},
+                    )
+                )
+                continue
+            min_change = D(self.config.entry_min_change_24h_pct)
+            if min_change > ZERO and item.change_24h < min_change:
+                intents.append(
+                    Intent(
+                        IntentKind.SKIP,
+                        item.inst_id,
+                        f"24h 涨幅低于入场门槛 {min_change}%",
+                        {"change_24h": str(item.change_24h)},
+                    )
+                )
+                continue
+            max_change = D(self.config.entry_max_change_24h_pct)
+            if max_change > ZERO and item.change_24h > max_change:
+                intents.append(
+                    Intent(
+                        IntentKind.SKIP,
+                        item.inst_id,
+                        f"24h 涨幅高于入场上限 {max_change}%",
+                        {"change_24h": str(item.change_24h)},
                     )
                 )
                 continue
@@ -432,13 +466,32 @@ class StrategyEngine:
         else:
             through = True
         defer = style in {"limit", "stop"} and not through
-        fill_px = str(signal.entry) if defer else str(last)
+        signal_entry = D(str(signal.entry))
+        signal_stop = D(str(signal.stop))
+        effective_entry = signal_entry if defer else D(str(last))
+        stop_mult = D(self.config.structure_stop_multiplier)
+        target_r = D(self.config.structure_target_r)
+        if stop_mult <= ZERO:
+            stop_mult = ONE
+        if target_r <= ZERO:
+            target_r = ONE
+        effective_stop = effective_entry + (signal_stop - signal_entry) * stop_mult
+        risk = abs(effective_entry - effective_stop)
+        effective_target = (
+            effective_entry - target_r * risk
+            if is_short_sig
+            else effective_entry + target_r * risk
+        )
+        fill_px = _decimal_text(signal_entry) if defer else _decimal_text(D(str(last)))
         snap["cycle_direction"] = signal.direction
         snap["signal_kind"] = signal.kind
         snap["signal_reason"] = signal.reason
-        snap["signal_entry_price"] = str(signal.entry)
-        snap["signal_stop_price"] = str(signal.stop)
-        snap["signal_take_profit_price"] = str(signal.target)
+        snap["signal_entry_price"] = _decimal_text(signal_entry)
+        snap["signal_raw_stop_price"] = _decimal_text(signal_stop)
+        snap["signal_stop_price"] = _decimal_text(effective_stop)
+        snap["signal_take_profit_price"] = _decimal_text(effective_target)
+        snap["signal_target_r"] = _decimal_text(target_r)
+        snap["signal_stop_multiplier"] = _decimal_text(stop_mult)
         snap["signal_order_style"] = style
         return Intent(
             IntentKind.CREATE_CYCLE,
@@ -453,7 +506,9 @@ class StrategyEngine:
                 "defer_entry": defer,
                 "entry_rank": 0,
                 "entry_change_24h": "0",
-                "levels": [{"level": 1, "target_price": fill_px}],
+                # 保留信号原始字符串格式（例如测试/审计中的 101.0），而
+                # 配置快照中的风险价格使用规范化十进制，避免浮点尾数。
+                "levels": [{"level": 1, "target_price": str(signal.entry) if defer else fill_px}],
                 "target_notional": str(size.notional),
                 "target_margin": str(size.margin),
                 "contracts": str(contracts.contracts),
@@ -937,7 +992,7 @@ class StrategyEngine:
                             "trail_armed": True,
                             "trail_high": str(low),
                             "trail_stop_price": str(stop),
-                            "take_profit_price": str(tp),
+                            "take_profit_price": _decimal_text(tp),
                         },
                     )
                 )
@@ -1026,14 +1081,25 @@ class StrategyEngine:
                 if stop > ZERO:
                     risk = abs(avg - stop)
                     if risk > ZERO:
-                        tp = avg - risk if short else avg + risk
+                        try:
+                            target_r = D(
+                                snap.get(
+                                    "signal_target_r",
+                                    self.config.structure_target_r,
+                                )
+                            )
+                        except Exception:
+                            target_r = ONE
+                        if target_r <= ZERO:
+                            target_r = ONE
+                        tp = avg - target_r * risk if short else avg + target_r * risk
                         return Intent(
                             IntentKind.UPDATE_TAKE_PROFIT,
                             cycle.inst_id,
-                            "按信号 1R 重算止盈",
+                            f"按信号 {target_r}R 重算止盈",
                             {
                                 "cycle_id": cycle.cycle_id,
-                                "take_profit_price": str(tp),
+                                "take_profit_price": _decimal_text(tp),
                                 "average_price": str(avg),
                                 "mode": "signal_1r",
                                 "hypothesis": True,

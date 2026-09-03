@@ -1,24 +1,45 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config.loader import STRATEGY_PROFILES, StrategyConfig, load_strategy_config
+from app.config.loader import (
+    DEFAULT_PROFILE,
+    StrategyConfig,
+    load_all_strategy_profiles,
+    load_strategy_config,
+)
 from app.config.paths import resolve_strategy_config_path
 from app.core.db import get_session
 from app.core.settings import Settings, get_settings
 from app.market.service import isoformat_z
 from app.models.tables import ControlState
+from app.services.flatten import FlattenError, flatten_all
 from app.services.queries import dashboard_payload, list_cycles, list_equity, list_events, list_fills
 
 router = APIRouter(prefix="/api/v1")
 
 
+def _config_path(settings: Settings):
+    return resolve_strategy_config_path(settings.strategy_config_path)
+
+
+def _requested_profile(profile: str, settings: Settings) -> str:
+    profiles = load_all_strategy_profiles(_config_path(settings))
+    if profile in profiles and profiles[profile].enabled:
+        return profile
+    if DEFAULT_PROFILE in profiles and profiles[DEFAULT_PROFILE].enabled:
+        return DEFAULT_PROFILE
+    for name, config in profiles.items():
+        if config.enabled:
+            return name
+    raise HTTPException(status_code=503, detail="没有启用的策略")
+
+
 def config_dep(
-    profile: str = "short",
+    profile: str = DEFAULT_PROFILE,
     settings: Settings = Depends(get_settings),
 ) -> StrategyConfig:
-    if profile not in STRATEGY_PROFILES:
-        profile = "short"
-    config = load_strategy_config(resolve_strategy_config_path(settings.strategy_config_path), profile)
+    profile = _requested_profile(profile, settings)
+    config = load_strategy_config(_config_path(settings), profile)
     config.execution_phase = settings.execution_phase
     return config
 
@@ -73,9 +94,9 @@ async def read_config(config: StrategyConfig = Depends(config_dep)) -> dict:
 
 
 @router.get("/fills")
-async def fills(profile: str = "short", session: AsyncSession = Depends(get_session)) -> dict:
-    if profile not in STRATEGY_PROFILES:
-        profile = "short"
+async def fills(profile: str = DEFAULT_PROFILE, session: AsyncSession = Depends(get_session)) -> dict:
+    settings = get_settings()
+    profile = _requested_profile(profile, settings)
     return {"items": await list_fills(session, profile=profile)}
 
 
@@ -85,16 +106,16 @@ async def events(session: AsyncSession = Depends(get_session)) -> dict:
 
 
 @router.get("/equity")
-async def equity(profile: str = "short", session: AsyncSession = Depends(get_session)) -> dict:
-    if profile not in STRATEGY_PROFILES:
-        profile = "short"
+async def equity(profile: str = DEFAULT_PROFILE, session: AsyncSession = Depends(get_session)) -> dict:
+    settings = get_settings()
+    profile = _requested_profile(profile, settings)
     return {"items": await list_equity(session, profile=profile)}
 
 
 @router.get("/cycles")
-async def cycles(profile: str = "short", session: AsyncSession = Depends(get_session)) -> dict:
-    if profile not in STRATEGY_PROFILES:
-        profile = "short"
+async def cycles(profile: str = DEFAULT_PROFILE, session: AsyncSession = Depends(get_session)) -> dict:
+    settings = get_settings()
+    profile = _requested_profile(profile, settings)
     return {"items": await list_cycles(session, profile=profile)}
 
 
@@ -124,3 +145,32 @@ async def pause_all(
     row.pause_all = enabled
     await session.commit()
     return {"pauseAll": row.pause_all, "note": "暂停所有策略，不会自动平仓"}
+
+
+@router.post("/control/flatten")
+async def flatten(
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+    config: StrategyConfig = Depends(config_dep),
+) -> dict:
+    """撤销模拟盘全部挂单并平掉全部 SWAP 仓位。
+
+    控制闸门会在任何交易所动作前提交；只有交易所和本地复核都为零时
+    才返回 2xx。失败时保持 ``flattening/pause/stop_new_entries``，避免
+    worker 在不完整清理后继续开仓。
+    """
+    if settings.trading_env != "demo" or settings.execution_phase != "demo_order":
+        raise HTTPException(status_code=409, detail="当前运行阶段不能执行交易所全平")
+    client = None
+    try:
+        from app.exchange.okx_demo import OkxDemoClient
+
+        client = OkxDemoClient(settings)
+        return await flatten_all(session, client, config)
+    except FlattenError as exc:
+        detail: dict = {"message": str(exc)}
+        detail.update(exc.details)
+        raise HTTPException(status_code=409, detail=detail) from exc
+    finally:
+        if client is not None:
+            await client.close()

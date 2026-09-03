@@ -49,6 +49,9 @@ def test_short_profile_is_single_level():
     assert config.ranking_max_abs_change_24h_pct == "200"
     assert config.max_slippage_pct == "5.00"
     assert config.skip_after_liquidation is True
+    assert config.entry_min_change_24h_pct == "0"
+    assert config.entry_max_change_24h_pct == "0"
+    assert config.reentry_cooldown_minutes == 0
 
 
 def test_profiles_override_take_profit_and_stop_independently():
@@ -93,6 +96,22 @@ def test_ranking_profiles_enable_trail_after_first_fill():
         cfg = _profile(name)
         assert cfg.take_profit_trail_enabled is True
         assert cfg.take_profit_trail_min_levels == 1
+
+
+def test_unvalidated_ranking_profiles_do_not_open_new_cycles():
+    names = (
+        "short",
+        "wave",
+        "pullback",
+        "scalp_b",
+        "scalp_c",
+        "short_fade",
+        "wave_fade",
+        "pullback_fade",
+    )
+    assert all(_profile(name).enabled is False for name in names)
+    assert _profile("scalp_a").enabled is True
+    assert _profile("h2l2").enabled is True
 
 
 def test_long_profiles_stay_long():
@@ -159,7 +178,7 @@ def test_fade_profiles_mirror_long_pullback_as_short():
     assert wave_fade.wave_gap_pct == "4.00"
 
 
-def test_structure_profiles_use_five_minute_universe():
+def test_structure_profiles_use_configured_timeframe_and_universe():
     universe = {
         "BTC-USDT-SWAP",
         "ETH-USDT-SWAP",
@@ -177,10 +196,36 @@ def test_structure_profiles_use_five_minute_universe():
         assert cfg.margin_pct_per_level == "2.00"
         assert cfg.max_levels == 1
         assert cfg.max_hold_minutes == 0
-        assert cfg.signal_timeframe == "5m"
-        assert set(cfg.universe) == universe
+        if name in {"h2l2", "mid50", "mid50_all"}:
+            assert cfg.signal_timeframe == "2h"
+        else:
+            assert cfg.signal_timeframe == "5m"
+        expected = (
+            {"ETH-USDT-SWAP", "SOL-USDT-SWAP", "OKB-USDT-SWAP", "BNB-USDT-SWAP"}
+            if name == "h2l2"
+            else {"ETH-USDT-SWAP", "SOL-USDT-SWAP", "XRP-USDT-SWAP", "BNB-USDT-SWAP"}
+            if name == "mid50"
+            else universe
+        )
+        assert set(cfg.universe) == expected
         assert cfg.entry_mode == "structure_signal"
         assert set(structure_kinds_for(cfg)) == set(kinds)
+
+
+def test_demo_run_exposes_exactly_four_enabled_profiles():
+    from app.config.loader import enabled_profile_names
+
+    assert enabled_profile_names(ROOT / "config" / "strategy.demo.yaml") == (
+        "scalp_a",
+        "h2l2",
+        "mid50",
+        "mid50_all",
+    )
+    assert _profile("mid50").structure_target_r == "3.00"
+    assert _profile("mid50").structure_stop_multiplier == "1.50"
+    assert _profile("h2l2").structure_target_r == "1.00"
+    assert _profile("h2l2").structure_stop_multiplier == "2.00"
+    assert _profile("mid50_all").direction == "both"
 
 
 def test_live_trading_rejected_in_yaml(tmp_path):
@@ -190,3 +235,10 @@ def test_live_trading_rejected_in_yaml(tmp_path):
     path.write_text(text, encoding="utf-8")
     with pytest.raises(RuntimeError):
         load_strategy_config(path)
+
+
+def test_okx_bar_normalizes_hourly_timeframes():
+    from app.core.scheduler_time import okx_bar
+
+    assert okx_bar("2h") == "2H"
+    assert okx_bar("15m") == "15m"

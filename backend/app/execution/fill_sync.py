@@ -52,7 +52,18 @@ def resolve_fill_price_for_position(
     return fill_px, False
 
 
-async def ingest_fill(session: AsyncSession, payload: dict) -> Fill | None:
+async def ingest_fill(
+    session: AsyncSession,
+    payload: dict,
+    *,
+    unmatched_close_reason: str | None = None,
+) -> Fill | None:
+    """入账一笔交易所成交。
+
+    ``unmatched_close_reason`` 只用于没有本地订单号的平仓成交（例如手动
+    全平接口发出的 ``close-position``）。默认仍按交易所外部/强平成交处理，
+    因而不会改变原有 websocket/对账调用方的语义。
+    """
     fill_id = str(payload.get("tradeId") or payload.get("fillId") or "")
     if not fill_id:
         fill_id = "-".join(
@@ -101,18 +112,35 @@ async def ingest_fill(session: AsyncSession, payload: dict) -> Fill | None:
 
     if order is None:
         side = fill.side.lower()
+        close_reason = unmatched_close_reason or FORCED_CLOSE
+        before = await _open_cycle_snapshot(session, fill.inst_id, fill.position_side)
         remaining = fill.size
         if side == "sell" and fill.size > ZERO:
             remaining = await reduce_open_positions(
-                session, fill.inst_id, fill.size, fill.price, reason=FORCED_CLOSE, sides={"long"}
+                session,
+                fill.inst_id,
+                fill.size,
+                fill.price,
+                reason=close_reason,
+                sides={"long"},
             )
         elif side == "buy" and fill.size > ZERO:
             remaining = await reduce_open_positions(
-                session, fill.inst_id, fill.size, fill.price, reason=FORCED_CLOSE, sides={"short"}
+                session,
+                fill.inst_id,
+                fill.size,
+                fill.price,
+                reason=close_reason,
+                sides={"short"},
             )
+        await _allocate_unmatched_fill_fee(session, before, fill)
         # 本地无仓可扣：用交易所 fillPnl 记入账本，避免手动强平/无主仓平仓丢账。
         if remaining >= fill.size and fill.realized_pnl != ZERO:
-            await book_unmatched_close_fill(session, fill)
+            await book_unmatched_close_fill(
+                session,
+                fill,
+                close_reason=unmatched_close_reason or MANUAL_FLATTEN,
+            )
         return fill
 
     if payload.get("accFillSz"):
@@ -134,7 +162,12 @@ async def ingest_fill(session: AsyncSession, payload: dict) -> Fill | None:
     return fill
 
 
-async def book_unmatched_close_fill(session: AsyncSession, fill: Fill) -> StrategyCycle | None:
+async def book_unmatched_close_fill(
+    session: AsyncSession,
+    fill: Fill,
+    *,
+    close_reason: str = MANUAL_FLATTEN,
+) -> StrategyCycle | None:
     """本地无对应仓位时，把交易所平仓盈亏记成一笔已关闭周期。"""
     pnl = D(str(fill.realized_pnl or 0))
     fee = abs(D(str(fill.fee or 0)))
@@ -179,7 +212,7 @@ async def book_unmatched_close_fill(session: AsyncSession, fill: Fill) -> Strate
         take_profit_mode="net_profit",
         realized_pnl=pnl,
         total_fee=fee,
-        close_reason=MANUAL_FLATTEN,
+        close_reason=close_reason,
         started_at=when,
         closed_at=when,
         config_snapshot_json={"source": "unmatched_close_fill", "fill_id": fill.fill_id},
@@ -209,6 +242,85 @@ async def book_unmatched_close_fill(session: AsyncSession, fill: Fill) -> Strate
     ledger.total_fee = D(str(ledger.total_fee or 0)) + fee
     _recompute_ledger_equity(ledger)
     return cycle
+
+
+async def _open_cycle_snapshot(
+    session: AsyncSession,
+    inst_id: str,
+    position_side: str,
+) -> dict[str, tuple[str, Decimal]]:
+    """Capture local quantities before applying an unmatched close fill."""
+    side = str(position_side or "long").lower()
+    rows = (
+        await session.scalars(
+            select(StrategyCycle).where(
+                StrategyCycle.inst_id == inst_id,
+                StrategyCycle.status.notin_([CycleStatus.CLOSED.value]),
+            )
+        )
+    ).all()
+    return {
+        row.id: (row.ledger_id, D(str(row.position_contracts or "0")))
+        for row in rows
+        if trade_side(row.direction) == side and D(str(row.position_contracts or "0")) > ZERO
+    }
+
+
+async def _allocate_unmatched_fill_fee(
+    session: AsyncSession,
+    before: dict[str, tuple[str, Decimal]],
+    fill: Fill,
+) -> None:
+    """Allocate a fee from an order-less close across cycles it reduced.
+
+    OKX's ``close-position`` fills do not carry one of our client order IDs.
+    Without this allocation, realized PnL is updated but the trading fee is
+    silently omitted from the affected strategy ledger.
+    """
+    fee = abs(D(str(fill.fee or "0")))
+    if fee <= ZERO or not before:
+        return
+    rows = (
+        await session.scalars(
+            select(StrategyCycle).where(StrategyCycle.id.in_(list(before)))
+        )
+    ).all()
+    reduced: list[tuple[StrategyCycle, str, Decimal]] = []
+    total = ZERO
+    for row in rows:
+        _ledger_id, old_qty = before[row.id]
+        new_qty = D(str(row.position_contracts or "0"))
+        amount = old_qty - max(new_qty, ZERO)
+        if amount > ZERO:
+            reduced.append((row, _ledger_id, amount))
+            total += amount
+    if total <= ZERO:
+        return
+    ledgers: dict[str, StrategyLedger] = {}
+    allocations: dict[str, Decimal] = {}
+    for row, ledger_id, amount in reduced:
+        share = fee * amount / total
+        # Keep the final ledger total equal to the exchange fee despite
+        # Decimal quantization/SQLite numeric conversion on fractional shares.
+        if row is reduced[-1][0]:
+            share = fee - sum(allocations.values(), ZERO)
+        row.total_fee = D(str(row.total_fee or "0")) + share
+        ledger = ledgers.get(ledger_id)
+        if ledger is None:
+            ledger = await session.get(StrategyLedger, ledger_id)
+            if ledger is None:
+                continue
+            ledgers[ledger_id] = ledger
+        ledger.total_fee = D(str(ledger.total_fee or "0")) + share
+        allocations[ledger_id] = D(str(allocations.get(ledger_id) or "0")) + share
+    for ledger in ledgers.values():
+        _recompute_ledger_equity(ledger)
+    if allocations:
+        raw = dict(fill.raw_response_json or {})
+        raw["_local_fee_allocations"] = {
+            ledger_id: str(amount) for ledger_id, amount in allocations.items()
+        }
+        fill.raw_response_json = raw
 
 
 async def _resolve_ledger_for_orphan_fill(
@@ -772,6 +884,7 @@ async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
                 "time_stop",
                 "max_hold",
                 FORCED_CLOSE,
+                MANUAL_FLATTEN,
             }:
                 cycle.close_reason = "take_profit"
             cycle.closed_at = fill.fill_time

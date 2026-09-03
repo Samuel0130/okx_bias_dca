@@ -34,6 +34,11 @@ def _settings_and_profiles():
     return settings, profiles
 
 
+def _enabled_profiles(profiles):
+    """只实例化当前明确启用的账本；停用策略不会扫描、订阅或产生新周期。"""
+    return {name: config for name, config in profiles.items() if config.enabled}
+
+
 async def _set_ws(connected: bool, reason: str) -> None:
     factory = get_session_factory()
     async with factory() as session:
@@ -178,12 +183,17 @@ async def main() -> None:
     settings = get_settings()
     if settings.trading_env != "demo":
         raise RuntimeError("第一阶段禁止连接真实交易环境")
-    settings, profiles = _settings_and_profiles()
+    settings, all_profiles = _settings_and_profiles()
+    profiles = _enabled_profiles(all_profiles)
+    if not profiles:
+        raise RuntimeError("没有启用的策略")
     await create_schema()
     client = OkxDemoClient(settings)
     if any(cfg.execution_phase == "demo_order" for cfg in profiles.values()) and not settings.okx_api_key:
         raise RuntimeError("demo_order 需要模拟盘 API Key")
-    base_config = profiles["short"]
+    # mid50 是默认主策略；不要因 YAML 中 scalp_a 排在前面而把 5m
+    # 的调度参数误当成全局基准。
+    base_config = profiles.get("mid50") or next(iter(profiles.values()))
     recon = ReconciliationService(client, base_config)
     factory = get_session_factory()
     async with factory() as session:
@@ -278,14 +288,22 @@ async def main() -> None:
             replace_existing=True,
         )
 
-    struct_minutes = 5
-    for cfg in profiles.values():
-        if is_structure_entry(cfg) and cfg.signal_timeframe:
-            struct_minutes = bar_minutes(cfg.signal_timeframe, 5)
-            break
+    structure_intervals = sorted(
+        {
+            bar_minutes(cfg.signal_timeframe, 5)
+            for cfg in profiles.values()
+            if is_structure_entry(cfg) and cfg.signal_timeframe
+        }
+    )
 
-    async def structure_job() -> None:
-        await run_structure_scan(services)
+    async def structure_job(interval_minutes: int) -> None:
+        due = [
+            service
+            for service in services
+            if is_structure_entry(service.config)
+            and bar_minutes(service.config.signal_timeframe, 5) == interval_minutes
+        ]
+        await run_structure_scan(due)
         try:
             await public_ws.set_instruments(await _active_inst_ids())
         except Exception:
@@ -296,10 +314,11 @@ async def main() -> None:
                 run_date=next_scan_at(
                     datetime.now(timezone.utc),
                     base_config.execution_delay_seconds,
-                    bar_minutes=struct_minutes,
+                    bar_minutes=interval_minutes,
                 )
             ),
-            id="structure_scan",
+            args=[interval_minutes],
+            id=f"structure_scan_{interval_minutes}m",
             replace_existing=True,
         )
 
@@ -311,12 +330,18 @@ async def main() -> None:
 
     first = next_scan_at(datetime.now(timezone.utc), base_config.execution_delay_seconds)
     scheduler.add_job(ranking_job, DateTrigger(run_date=first), id="ranking_scan")
-    first_struct = next_scan_at(
-        datetime.now(timezone.utc),
-        base_config.execution_delay_seconds,
-        bar_minutes=struct_minutes,
-    )
-    scheduler.add_job(structure_job, DateTrigger(run_date=first_struct), id="structure_scan")
+    for interval_minutes in structure_intervals:
+        first_struct = next_scan_at(
+            datetime.now(timezone.utc),
+            base_config.execution_delay_seconds,
+            bar_minutes=interval_minutes,
+        )
+        scheduler.add_job(
+            structure_job,
+            DateTrigger(run_date=first_struct),
+            args=[interval_minutes],
+            id=f"structure_scan_{interval_minutes}m",
+        )
     # REST 降为兜底 + 成交同步，主路径改走公开行情 WS
     scheduler.add_job(
         price_rest_job,

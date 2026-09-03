@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -11,7 +11,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.config.loader import StrategyConfig, is_structure_entry, structure_kinds_for, structure_scan_flags
 from app.core.decimal_utils import D, ZERO
-from app.core.scheduler_time import current_closed_candle_open, same_candle_open
+from app.core.scheduler_time import current_closed_candle_open, okx_bar, same_candle_open
 from app.exchange.base import ExchangeClient
 from app.execution.demo_executor import DemoExecutor
 from app.execution.bill_sync import recompute_ledger_equity, sync_account_bills
@@ -370,6 +370,10 @@ class RankingScanService:
                 raw_hold_ids = {item.inst_id for item in live_raw}
         cycles = await self._load_active_cycles(session)
         now = utcnow()
+        cooldown_ids = await self._reentry_cooldown_inst_ids(session, ledger, now)
+        if cooldown_ids:
+            # 不向后补名次：当前选定名次仍在冷却，就留空，避免为了凑仓位改变信号定义。
+            ranked = [item for item in ranked if item.inst_id not in cooldown_ids]
         intents = self.engine.on_ranking(
             ranked[: self.config.ranking_limit],
             cycles,
@@ -391,12 +395,37 @@ class RankingScanService:
         await session.commit()
         return placed
 
+    async def _reentry_cooldown_inst_ids(
+        self,
+        session: AsyncSession,
+        ledger: StrategyLedger,
+        now: datetime,
+    ) -> set[str]:
+        minutes = max(0, int(self.config.reentry_cooldown_minutes or 0))
+        if minutes <= 0:
+            return set()
+        cutoff = now - timedelta(minutes=minutes)
+        rows = (
+            await session.scalars(
+                select(StrategyCycle.inst_id).where(
+                    StrategyCycle.ledger_id == ledger.id,
+                    StrategyCycle.closed_at.is_not(None),
+                    StrategyCycle.closed_at >= cutoff,
+                )
+            )
+        ).all()
+        return set(rows)
+
     async def process_structure_signals(self, session: AsyncSession) -> int:
         if not is_structure_entry(self.config):
             return 0
         control = await self._control(session)
         ledger = await self._ledger(session)
-        if control.pause_all or control.stop_new_entries:
+        if not self.config.enabled:
+            control.last_scan_at = utcnow()
+            await session.commit()
+            return 0
+        if control.pause_all or control.stop_new_entries or bool(getattr(control, "flattening", False)):
             control.last_scan_at = utcnow()
             await session.commit()
             return 0
@@ -416,7 +445,7 @@ class RankingScanService:
         banned = await self._liquidated_inst_ids(session, ledger)
         active = await self._load_active_cycles(session)
         active_map = {row.inst_id: row for row in active}
-        bar = self.config.signal_timeframe or "5m"
+        bar = okx_bar(self.config.signal_timeframe or "5m")
         kinds = structure_kinds_for(self.config)
         enable_h2, enable_scalp, enable_always = structure_scan_flags(kinds)
         now = utcnow()
@@ -500,6 +529,11 @@ class RankingScanService:
                 )
                 if not kinds or item.kind in kinds
             ]
+            direction = (self.config.direction or "both").strip().lower()
+            if direction in {"long", "long_only"}:
+                signals = [item for item in signals if item.direction == "long"]
+            elif direction in {"short", "short_only"}:
+                signals = [item for item in signals if item.direction == "short"]
             signal = pick_structure_signal(signals)
             if signal is None:
                 signal = self._pending_reverse.get(inst_id)

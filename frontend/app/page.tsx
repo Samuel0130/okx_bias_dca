@@ -14,25 +14,10 @@ import {
 const API = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
 
 type ProfileId =
-  | "short"
-  | "wave"
-  | "pullback"
-  | "scalp_a"
-  | "scalp_b"
-  | "scalp_c"
-  | "short_fade"
-  | "wave_fade"
-  | "pullback_fade"
-  | "disc_gap"
-  | "h2l2"
   | "mid50"
-  | "fail_fail"
-  | "inv1"
-  | "third_fail"
-  | "ema_fill"
-  | "trend_break"
-  | "struct_scalp"
-  | "wedge";
+  | "h2l2"
+  | "mid50_all"
+  | "scalp_a";
 
 type Dashboard = {
   banner: {
@@ -76,7 +61,7 @@ type Dashboard = {
     status: string;
     liquidated?: boolean;
   }>;
-  control: { stopNewEntries: boolean; pauseAll: boolean };
+  control: { stopNewEntries: boolean; pauseAll: boolean; flattening?: boolean };
   profiles?: Array<{
     id: string;
     label: string;
@@ -301,38 +286,16 @@ function clock(iso: string | null | undefined): string {
 }
 
 const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
-  short: { name: "短线", hint: "回踩 2.5% 开多 · 止盈 1.5% · 持有 15m" },
-  wave: { name: "波差", hint: "回踩 2.5% 开多 · 最多 2 档 · 持有 15m" },
-  pullback: { name: "回踩", hint: "回踩 3% 开多 · 止盈 2% · 持有 15m" },
+  mid50: { name: "50%限价", hint: "4币 · 2h · 只做多 · 3R / 1.5×止损" },
+  h2l2: { name: "H2/L2", hint: "4币 · 2h · 只做多 · 1R / 2×止损" },
+  mid50_all: { name: "50%限价六币", hint: "6币 · 2h · 双向 · 3R / 1.5×止损" },
   scalp_a: { name: "空A·5m", hint: "反弹 1.5% 开空 · 止盈 0.8% · 止损 1.5% · 持有 5m" },
-  scalp_b: { name: "空B·10m", hint: "反弹 2% 开空 · 止盈 1% · 止损 2% · 持有 10m" },
-  scalp_c: { name: "空C·15m", hint: "反弹 2.5% 开空 · 止盈 1.5% · 止损 3% · 持有 15m" },
-  short_fade: { name: "短线空", hint: "回调 2.5% 开空 · 止盈 1.5% · 持有 15m" },
-  wave_fade: { name: "波差空", hint: "回调 2.5% 开空 · 最多 2 档 · 持有 15m" },
-  pullback_fade: { name: "回踩空", hint: "回调 3% 开空 · 止盈 2% · 持有 15m" },
-  h2l2: { name: "H2/L2", hint: "BTC/ETH 等 5m · 强趋势两段回调 H2/L2 · 1R" },
-  disc_gap: { name: "折扣缺口", hint: "BTC/ETH 等 5m · 弱趋势折扣区缺口限价 · 1R" },
-  mid50: { name: "50%限价", hint: "BTC/ETH 等 5m · 强趋势推进段 50% · 1R" },
-  fail_fail: { name: "失败再失败", hint: "BTC/ETH 等 5m · 突破失败再失败 · 1R" },
-  inv1: { name: "逆1失败", hint: "BTC/ETH 等 5m · Always-in 逆1失败 · 1R" },
-  third_fail: { name: "第三根未遂", hint: "BTC/ETH 等 5m · 第二根逆势K反手 · 1R" },
-  ema_fill: { name: "EMA回补", hint: "BTC/ETH 等 5m · 首次回补 EMA20 · 1R" },
-  trend_break: { name: "顺势突破", hint: "BTC/ETH 等 5m · 趋势K极值外突破 · 1R" },
-  struct_scalp: { name: "区间剥头皮", hint: "BTC/ETH 等 5m · 震荡区间高抛低吸 · 1R" },
-  wedge: { name: "三推反转", hint: "BTC/ETH 等 5m · 宽通道三推限价 · 1R" },
 };
 
 const STRUCTURE_PROFILES = new Set<ProfileId>([
-  "disc_gap",
   "h2l2",
   "mid50",
-  "fail_fail",
-  "inv1",
-  "third_fail",
-  "ema_fill",
-  "trend_break",
-  "struct_scalp",
-  "wedge",
+  "mid50_all",
 ]);
 
 const FALLBACK_PROFILES = (Object.keys(PROFILE_META) as ProfileId[]).map((id) => ({
@@ -349,23 +312,37 @@ const FALLBACK_PROFILES = (Object.keys(PROFILE_META) as ProfileId[]).map((id) =>
   closedCount: 0,
 }));
 
+const PROFILE_ORDER: ProfileId[] = ["mid50", "h2l2", "mid50_all", "scalp_a"];
+
 export default function Page() {
   const [data, setData] = useState<Dashboard | null>(null);
   const [fills, setFills] = useState<Fill[]>([]);
   const [equity, setEquity] = useState<Array<{ time: string; equity: string }>>([]);
   const [cycles, setCycles] = useState<Cycle[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [profile, setProfile] = useState<ProfileId>("short");
+  const [profile, setProfile] = useState<ProfileId>("mid50");
+  const [flattening, setFlattening] = useState(false);
+  const [flattenMessage, setFlattenMessage] = useState<string | null>(null);
   const [bookTab, setBookTab] = useState<"open" | "closed" | "filled" | "fills">("open");
+
+  async function fetchJson<T>(url: string): Promise<T> {
+    const response = await fetch(url);
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const detail = typeof body?.detail === "string" ? body.detail : "请求失败";
+      throw new Error(detail);
+    }
+    return body as T;
+  }
 
   async function reload() {
     try {
       const q = `profile=${profile}`;
       const [d, f, e, c] = await Promise.all([
-        fetch(`${API}/api/v1/dashboard?${q}`).then((r) => r.json()),
-        fetch(`${API}/api/v1/fills?${q}`).then((r) => r.json()),
-        fetch(`${API}/api/v1/equity?${q}`).then((r) => r.json()),
-        fetch(`${API}/api/v1/cycles?${q}`).then((r) => r.json()),
+        fetchJson<Dashboard>(`${API}/api/v1/dashboard?${q}`),
+        fetchJson<{ items: Fill[] }>(`${API}/api/v1/fills?${q}`),
+        fetchJson<{ items: Array<{ time: string; equity: string }> }>(`${API}/api/v1/equity?${q}`),
+        fetchJson<{ items: Cycle[] }>(`${API}/api/v1/cycles?${q}`),
       ]);
       setData(d);
       setFills(f.items || []);
@@ -452,12 +429,66 @@ export default function Page() {
   );
 
   async function postControl(path: string) {
-    await fetch(`${API}${path}`, { method: "POST" });
-    await reload();
+    try {
+      const response = await fetch(`${API}${path}`, { method: "POST" });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(typeof body?.detail === "string" ? body.detail : "控制操作失败");
+      }
+      await reload();
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "控制操作失败");
+    }
+  }
+
+  async function resumeAll() {
+    try {
+      // 全平完成后后端会有意保持两个闸门开启；“继续运行”应一次性解除
+      // 两个闸门，否则只关闭 pause_all 仍会被 stop_new_entries 拦住。
+      for (const path of [
+        "/api/v1/control/pause-all?enabled=false",
+        "/api/v1/control/stop-new-entries?enabled=false",
+      ]) {
+        const response = await fetch(`${API}${path}`, { method: "POST" });
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          throw new Error(typeof body?.detail === "string" ? body.detail : "恢复运行失败");
+        }
+      }
+      await reload();
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : "恢复运行失败");
+    }
+  }
+
+  async function flattenAll() {
+    if (flattening) return;
+    setFlattening(true);
+    setFlattenMessage("正在撤单并平掉模拟盘全部仓位…");
+    setError(null);
+    try {
+      const response = await fetch(`${API}/api/v1/control/flatten`, { method: "POST" });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const detail = body?.detail;
+        const message = typeof detail === "string" ? detail : detail?.message || "手动全平失败";
+        throw new Error(message);
+      }
+      setFlattenMessage("已确认交易所与四个账本均无仓位；策略保持暂停。可点击“继续运行”恢复。");
+      await reload();
+    } catch (exc) {
+      // 失败时保留当前账本/仓位展示，不把前端状态假设为已清空。
+      setFlattenMessage(null);
+      setError(exc instanceof Error ? exc.message : "手动全平失败；请检查后端对账状态");
+    } finally {
+      setFlattening(false);
+    }
   }
 
   const ledger = data?.ledger;
-  const profiles = data?.profiles || FALLBACK_PROFILES;
+  const profiles = PROFILE_ORDER.map(
+    (id) => data?.profiles?.find((card) => card.id === id) || FALLBACK_PROFILES.find((card) => card.id === id)!,
+  );
   const isStructure = STRUCTURE_PROFILES.has(profile) || data?.banner.listMode === "universe";
   const limit = data?.banner.rankingLimit || 3;
   const holdLimit = data?.banner.rankingHoldLimit || 10;
@@ -484,7 +515,7 @@ export default function Page() {
             </span>
             <span className="hidden text-[12px] text-muted lg:inline">
               {isStructure
-                ? `${data?.banner.timeframe || "5m"} · ${limit || 6}个币 · ${data?.banner.leverage || 10}x`
+                ? `${data?.banner.timeframe || "2h"} · ${limit || 6}个币 · ${data?.banner.leverage || 10}x`
                 : `${data?.banner.timeframe || "15m"} · 前${limit}开仓 · 前${holdLimit}持仓 · ${data?.banner.leverage || 10}x`}
             </span>
           </div>
@@ -493,6 +524,18 @@ export default function Page() {
             <StatusDot on={Boolean(data?.banner.strategyReady)} label={data?.banner.strategyReady ? "对账就绪" : "对账中"} />
             <span className="hidden text-[11px] text-muted md:inline">扫描 {clock(data?.banner.lastScanAt)}</span>
             <span className="hidden text-[11px] text-muted xl:inline">运行 {runtime}</span>
+            <button
+              type="button"
+              disabled={flattening || Boolean(data?.control?.flattening)}
+              className={`h-7 rounded-sm px-2.5 text-[12px] font-medium ${
+                flattening || data?.control?.flattening
+                  ? "cursor-wait bg-warn/20 text-warn"
+                  : "border border-warn/60 bg-warn/10 text-warn hover:bg-warn/20"
+              }`}
+              onClick={flattenAll}
+            >
+              {flattening || data?.control?.flattening ? "全平处理中…" : "手动全平"}
+            </button>
             <button
               className="h-7 rounded-sm border border-line bg-panel-2 px-2.5 text-[12px] text-text hover:border-muted"
               onClick={() =>
@@ -510,7 +553,9 @@ export default function Page() {
                   : "border border-down/50 bg-down/10 text-down"
               }`}
               onClick={() =>
-                postControl(`/api/v1/control/pause-all?enabled=${data?.control.pauseAll ? "false" : "true"}`)
+                data?.control.pauseAll
+                  ? resumeAll()
+                  : postControl("/api/v1/control/pause-all?enabled=true")
               }
             >
               {data?.control.pauseAll ? "继续运行" : "暂停"}
@@ -524,6 +569,9 @@ export default function Page() {
       ) : null}
       {data?.banner.lastError ? (
         <div className="mx-4 mt-3 border border-down/40 bg-down/10 px-3 py-2 text-[12px] text-down">{data.banner.lastError}</div>
+      ) : null}
+      {flattenMessage ? (
+        <div className="mx-4 mt-3 border border-warn/40 bg-warn/10 px-3 py-2 text-[12px] text-warn">{flattenMessage}</div>
       ) : null}
 
       <div className="space-y-3 px-4 py-3">
@@ -601,8 +649,7 @@ export default function Page() {
         <p className="text-[11px] leading-5 text-muted">
           {isStructure ? (
             <>
-              {profileHint}。固定交易 BTC/ETH/SOL/XRP/OKB/BNB，5 分钟收盘确认。
-              止盈止损按信号 1R，持仓不按时间强平；同一币反向信号先平再开。
+              {profileHint}。按各策略配置的 2h 收盘信号确认，持仓不按时间强平；同一币反向信号先平再开。
             </>
           ) : (
             <>
@@ -670,7 +717,7 @@ export default function Page() {
             title={isStructure ? "交易品种" : "24h 涨幅榜"}
             extra={
               <span className="text-[11px] text-muted">
-                {isStructure ? "固定 6 币" : `绿=可开 · 前${limit}`}
+                {isStructure ? `${limit || 6} 币固定池` : `绿=可开 · 前${limit}`}
               </span>
             }
           >

@@ -75,11 +75,18 @@ class StrategyConfig(BaseModel):
     execution_delay_seconds: int = 3
 
     strategy_name: str = "wave_dca"
+    # False 只禁止新建周期；已有观察/持仓仍继续按原规则撤销或退出。
+    enabled: bool = True
     direction: str = "long_only"
 
     entry_mode: str = "immediate_on_rank"
     pullback_pct: str = "1.00"
     pullback_timeout_minutes: int = 0
+    # 只限制新建周期，不改变已持仓币的榜单管理。
+    entry_min_change_24h_pct: str = "0"
+    entry_max_change_24h_pct: str = "0"
+    # 同一币的上一周期关闭后，至少等待这么久才允许再次创建观察周期。
+    reentry_cooldown_minutes: int = 0
     # True：做空也按价跌回调触发（镜像做多回踩）；False：做空等反弹。
     short_on_pullback: bool = False
 
@@ -108,6 +115,11 @@ class StrategyConfig(BaseModel):
     take_profit_trail_enabled: bool = True
     take_profit_trail_pct: str = "3.33"
     take_profit_trail_min_levels: int = 1
+
+    # 结构信号的退出参数。结构扫描本身给出原始止损；线上按这些参数
+    # 缩放风险单位并计算目标，和 1h/2h 月度回放保持一致。
+    structure_target_r: str = "1.00"
+    structure_stop_multiplier: str = "1.00"
 
     stop_loss_enabled: bool = True
     stop_loss_after_last_level_pct: str = "3.33"
@@ -189,6 +201,7 @@ STRATEGY_PROFILES = (
     "disc_gap",
     "h2l2",
     "mid50",
+    "mid50_all",
     "fail_fail",
     "inv1",
     "third_fail",
@@ -197,6 +210,10 @@ STRATEGY_PROFILES = (
     "struct_scalp",
     "wedge",
 )
+
+# 生产看板/worker 的显式白名单由配置中的 ``enabled`` 决定；这个顺序仅用于
+# API 在未传 profile 时提供稳定的默认页，不会绕过 YAML 的 enabled 开关。
+DEFAULT_PROFILE = "mid50"
 STRUCTURE_ENTRY_MODES = frozenset({"structure_h2l2", "structure_scalp", "structure_signal"})
 STRUCTURE_UNIVERSE = (
     "BTC-USDT-SWAP",
@@ -236,6 +253,7 @@ STRUCTURE_PROFILE_KINDS: dict[str, tuple[str, ...]] = {
     "disc_gap": ("discount_long", "discount_short"),
     "h2l2": ("h2", "l2"),
     "mid50": ("mid50_long", "mid50_short"),
+    "mid50_all": ("mid50_long", "mid50_short"),
     "fail_fail": ("fail_fail_long", "fail_fail_short"),
     "inv1": ("inv1_long", "inv1_short"),
     "third_fail": ("third_fail_long", "third_fail_short"),
@@ -258,6 +276,7 @@ PROFILE_DEFAULT_LABELS = {
     "disc_gap": "折扣缺口",
     "h2l2": "H2/L2",
     "mid50": "50%限价",
+    "mid50_all": "50%限价双向",
     "fail_fail": "失败再失败",
     "inv1": "逆1失败",
     "third_fail": "第三根未遂",
@@ -419,6 +438,7 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
             )
         ),
         strategy_name=profile_id,
+        enabled=bool(overlay.get("enabled", True)),
         direction=str(
             overlay.get(
                 "direction",
@@ -437,12 +457,45 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
                 _nested(raw, "entry", "pullback_timeout_minutes", default=0) or 0,
             )
         ),
+        entry_min_change_24h_pct=str(
+            overlay.get(
+                "entry_min_change_24h_pct",
+                _nested(raw, "entry", "min_change_24h_pct", default="0"),
+            )
+        ),
+        entry_max_change_24h_pct=str(
+            overlay.get(
+                "entry_max_change_24h_pct",
+                _nested(raw, "entry", "max_change_24h_pct", default="0"),
+            )
+        ),
+        reentry_cooldown_minutes=max(
+            0,
+            int(
+                overlay.get(
+                    "reentry_cooldown_minutes",
+                    _nested(raw, "entry", "reentry_cooldown_minutes", default=0) or 0,
+                )
+            ),
+        ),
         short_on_pullback=bool(overlay.get("short_on_pullback", False)),
         universe=_parse_universe(overlay.get("universe")) or (
             list(STRUCTURE_UNIVERSE) if str(overlay.get("entry_mode") or "").startswith("structure") else []
         ),
         signal_timeframe=str(overlay.get("signal_timeframe") or ""),
         structure_kinds=[str(item) for item in (overlay.get("structure_kinds") or [])],
+        structure_target_r=str(
+            overlay.get(
+                "target_r",
+                _nested(raw, "structure", "target_r", default="1.00"),
+            )
+        ),
+        structure_stop_multiplier=str(
+            overlay.get(
+                "stop_multiplier",
+                _nested(raw, "structure", "stop_multiplier", default="1.00"),
+            )
+        ),
         leverage=str(_nested(raw, "account", "leverage", default=confirmed.leverage)),
         margin_mode=_nested(raw, "account", "margin_mode", default="isolated"),
         position_mode=_nested(raw, "account", "position_mode", default="long_short"),
@@ -552,6 +605,12 @@ def load_all_strategy_profiles(path: str | Path) -> dict[str, StrategyConfig]:
     return {name: load_strategy_config(path, name) for name in STRATEGY_PROFILES}
 
 
+def enabled_profile_names(path: str | Path) -> tuple[str, ...]:
+    """返回配置中允许运行/展示的策略名称，保持 YAML/worker/API 一致。"""
+    profiles = load_all_strategy_profiles(path)
+    return tuple(name for name in STRATEGY_PROFILES if profiles[name].enabled)
+
+
 def assert_decimal_fields(config: StrategyConfig) -> None:
     for field in (
         config.ledger_initial_equity_usdt,
@@ -563,6 +622,8 @@ def assert_decimal_fields(config: StrategyConfig) -> None:
         config.take_profit_trail_pct,
         config.stop_loss_after_last_level_pct,
         config.stop_loss_max_avg_drawdown_pct,
+        config.structure_target_r,
+        config.structure_stop_multiplier,
         config.ranking_min_quote_volume_usdt,
         config.ranking_max_abs_change_24h_pct,
     ):

@@ -64,6 +64,12 @@ def _ensure_columns(sync_conn) -> None:
     cycles = sync_conn.exec_driver_sql("PRAGMA table_info(strategy_cycles)").fetchall()
     cycle_names = {row[1] for row in cycles}
     if not cycles:
+        controls = sync_conn.exec_driver_sql("PRAGMA table_info(control_state)").fetchall()
+        control_names = {row[1] for row in controls}
+        if controls and "flattening" not in control_names:
+            sync_conn.exec_driver_sql(
+                "ALTER TABLE control_state ADD COLUMN flattening BOOLEAN DEFAULT 0 NOT NULL"
+            )
         return
     if "trail_armed" not in cycle_names:
         sync_conn.exec_driver_sql(
@@ -77,6 +83,12 @@ def _ensure_columns(sync_conn) -> None:
         )
     if "mark_price" not in cycle_names:
         sync_conn.exec_driver_sql("ALTER TABLE strategy_cycles ADD COLUMN mark_price NUMERIC(36, 18)")
+    controls = sync_conn.exec_driver_sql("PRAGMA table_info(control_state)").fetchall()
+    control_names = {row[1] for row in controls}
+    if controls and "flattening" not in control_names:
+        sync_conn.exec_driver_sql(
+            "ALTER TABLE control_state ADD COLUMN flattening BOOLEAN DEFAULT 0 NOT NULL"
+        )
 
 
 async def create_schema() -> None:

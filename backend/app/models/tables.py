@@ -326,6 +326,8 @@ class ControlState(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default="global")
     stop_new_entries: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     pause_all: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # 手动全平/部署清理的互斥标志。worker 在该标志期间禁止提交任何新订单。
+    flattening: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     ws_connected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     strategy_ready: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     last_scan_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

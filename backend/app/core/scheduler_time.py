@@ -13,6 +13,21 @@ def bar_minutes(timeframe: str, default: int = 5) -> int:
     return default
 
 
+def okx_bar(timeframe: str, default: str = "5m") -> str:
+    """Normalize configured timeframe to OKX's candle-bar spelling.
+
+    OKX documents hourly bars with an upper-case ``H`` (``1H``, ``2H``),
+    while configuration is intentionally human-friendly and commonly uses
+    lower-case ``h``. Minute bars remain lower-case.
+    """
+    raw = (timeframe or "").strip()
+    if len(raw) >= 2 and raw[-1].lower() == "h" and raw[:-1].isdigit():
+        return f"{int(raw[:-1])}H"
+    if len(raw) >= 2 and raw[-1].lower() == "m" and raw[:-1].isdigit():
+        return f"{int(raw[:-1])}m"
+    return default
+
+
 def next_scan_at(now: datetime, delay_seconds: int = 3, bar_minutes: int = CANDLE_MINUTES) -> datetime:
     """按 UTC K 线边界计算下一次扫描时间，避免 sleep 漂移。"""
     if bar_minutes <= 0:
