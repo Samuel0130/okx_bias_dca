@@ -280,6 +280,7 @@ strategies:
     enabled: true
     direction: long
     signal_timeframe: 2h
+    margin_pct_per_level: "20.00"
     universe: [ETH-USDT-SWAP, SOL-USDT-SWAP, OKB-USDT-SWAP, BNB-USDT-SWAP]
     target_r: "1.00"
     stop_multiplier: "2.00"
@@ -290,6 +291,7 @@ strategies:
     enabled: true
     direction: long
     signal_timeframe: 2h
+    margin_pct_per_level: "20.00"
     universe: [ETH-USDT-SWAP, SOL-USDT-SWAP, XRP-USDT-SWAP, BNB-USDT-SWAP]
     target_r: "3.00"
     stop_multiplier: "1.50"
@@ -300,6 +302,7 @@ strategies:
     enabled: true
     direction: both
     signal_timeframe: 2h
+    margin_pct_per_level: "20.00"
     universe: [BTC-USDT-SWAP, ETH-USDT-SWAP, SOL-USDT-SWAP, XRP-USDT-SWAP, OKB-USDT-SWAP, BNB-USDT-SWAP]
     target_r: "3.00"
     stop_multiplier: "1.50"

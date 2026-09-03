@@ -193,7 +193,8 @@ def test_structure_profiles_use_configured_timeframe_and_universe():
         cfg = _profile(name)
         assert cfg.ledger_initial_equity_usdt == "1000"
         assert cfg.leverage == "10"
-        assert cfg.margin_pct_per_level == "2.00"
+        expected_margin = "20.00" if name in {"h2l2", "mid50", "mid50_all"} else "2.00"
+        assert cfg.margin_pct_per_level == expected_margin
         assert cfg.max_levels == 1
         assert cfg.max_hold_minutes == 0
         if name in {"h2l2", "mid50", "mid50_all"}:
