@@ -12,7 +12,7 @@ from app.core.db import get_session
 from app.core.settings import Settings, get_settings
 from app.market.service import isoformat_z
 from app.models.tables import ControlState
-from app.services.flatten import FlattenError, flatten_all
+from app.services.flatten import FlattenError, flatten_all, flatten_instrument
 from app.services.queries import dashboard_payload, list_cycles, list_equity, list_events, list_fills
 
 router = APIRouter(prefix="/api/v1")
@@ -166,6 +166,31 @@ async def flatten(
 
         client = OkxDemoClient(settings)
         return await flatten_all(session, client, config)
+    except FlattenError as exc:
+        detail: dict = {"message": str(exc)}
+        detail.update(exc.details)
+        raise HTTPException(status_code=409, detail=detail) from exc
+    finally:
+        if client is not None:
+            await client.close()
+
+
+@router.post("/control/flatten/{inst_id}")
+async def flatten_one(
+    inst_id: str,
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+    config: StrategyConfig = Depends(config_dep),
+) -> dict:
+    """撤销并平掉单个合约的模拟盘仓位，同步清理本地对应周期。"""
+    if settings.trading_env != "demo" or settings.execution_phase != "demo_order":
+        raise HTTPException(status_code=409, detail="当前运行阶段不能执行交易所平仓")
+    client = None
+    try:
+        from app.exchange.okx_demo import OkxDemoClient
+
+        client = OkxDemoClient(settings)
+        return await flatten_instrument(session, client, config, inst_id)
     except FlattenError as exc:
         detail: dict = {"message": str(exc)}
         detail.update(exc.details)

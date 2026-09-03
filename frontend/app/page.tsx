@@ -321,8 +321,8 @@ export default function Page() {
   const [cycles, setCycles] = useState<Cycle[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [profile, setProfile] = useState<ProfileId>("mid50");
-  const [flattening, setFlattening] = useState(false);
-  const [flattenMessage, setFlattenMessage] = useState<string | null>(null);
+  const [closingInstIds, setClosingInstIds] = useState<string[]>([]);
+  const [closeMessage, setCloseMessage] = useState<string | null>(null);
   const [bookTab, setBookTab] = useState<"open" | "closed" | "filled" | "fills">("open");
 
   async function fetchJson<T>(url: string): Promise<T> {
@@ -478,27 +478,30 @@ export default function Page() {
     }
   }
 
-  async function flattenAll() {
-    if (flattening) return;
-    setFlattening(true);
-    setFlattenMessage("正在撤单并平掉模拟盘全部仓位…");
+  async function closeInstrument(instId: string) {
+    if (!instId || closingInstIds.includes(instId) || data?.control?.flattening) return;
+    const symbol = symbolOf(instId);
+    setClosingInstIds((prev) => [...prev, instId]);
+    setCloseMessage(`正在平仓 ${symbol}…`);
     setError(null);
     try {
-      const response = await fetch(`${API}/api/v1/control/flatten`, { method: "POST" });
+      const response = await fetch(
+        `${API}/api/v1/control/flatten/${encodeURIComponent(instId)}`,
+        { method: "POST" },
+      );
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
         const detail = body?.detail;
-        const message = typeof detail === "string" ? detail : detail?.message || "手动全平失败";
+        const message = typeof detail === "string" ? detail : detail?.message || `平仓 ${symbol} 失败`;
         throw new Error(message);
       }
-      setFlattenMessage("已确认交易所与四个账本均无仓位；策略保持暂停。可点击“继续运行”恢复。");
+      setCloseMessage(`已平仓 ${symbol}`);
       await reload();
     } catch (exc) {
-      // 失败时保留当前账本/仓位展示，不把前端状态假设为已清空。
-      setFlattenMessage(null);
-      setError(exc instanceof Error ? exc.message : "手动全平失败；请检查后端对账状态");
+      setCloseMessage(null);
+      setError(exc instanceof Error ? exc.message : `平仓 ${symbol} 失败；请检查后端对账状态`);
     } finally {
-      setFlattening(false);
+      setClosingInstIds((prev) => prev.filter((id) => id !== instId));
     }
   }
 
@@ -542,18 +545,6 @@ export default function Page() {
             <span className="hidden text-[11px] text-muted md:inline">扫描 {clock(data?.banner.lastScanAt)}</span>
             <span className="hidden text-[11px] text-muted xl:inline">运行 {runtime}</span>
             <button
-              type="button"
-              disabled={flattening || Boolean(data?.control?.flattening)}
-              className={`h-7 rounded-sm px-2.5 text-[12px] font-medium ${
-                flattening || data?.control?.flattening
-                  ? "cursor-wait bg-warn/20 text-warn"
-                  : "border border-warn/60 bg-warn/10 text-warn hover:bg-warn/20"
-              }`}
-              onClick={flattenAll}
-            >
-              {flattening || data?.control?.flattening ? "全平处理中…" : "手动全平"}
-            </button>
-            <button
               className="h-7 rounded-sm border border-line bg-panel-2 px-2.5 text-[12px] text-text hover:border-muted"
               onClick={() =>
                 postControl(
@@ -587,8 +578,8 @@ export default function Page() {
       {data?.banner.lastError ? (
         <div className="mx-4 mt-3 border border-down/40 bg-down/10 px-3 py-2 text-[12px] text-down">{data.banner.lastError}</div>
       ) : null}
-      {flattenMessage ? (
-        <div className="mx-4 mt-3 border border-warn/40 bg-warn/10 px-3 py-2 text-[12px] text-warn">{flattenMessage}</div>
+      {closeMessage ? (
+        <div className="mx-4 mt-3 border border-warn/40 bg-warn/10 px-3 py-2 text-[12px] text-warn">{closeMessage}</div>
       ) : null}
 
       <div className="space-y-3 px-4 py-3">
@@ -841,6 +832,9 @@ export default function Page() {
               }
               lastByInst={lastByInst}
               holding={bookTab === "open"}
+              closingInstIds={closingInstIds}
+              closeDisabled={Boolean(data?.control?.flattening)}
+              onClose={bookTab === "open" ? closeInstrument : undefined}
               emptyHint={
                 bookTab === "open"
                   ? "暂无持仓"
@@ -923,11 +917,17 @@ function CycleTable({
   lastByInst,
   holding,
   emptyHint,
+  closingInstIds = [],
+  closeDisabled = false,
+  onClose,
 }: {
   rows: Cycle[];
   lastByInst: Map<string, number>;
   holding: boolean;
   emptyHint?: string;
+  closingInstIds?: string[];
+  closeDisabled?: boolean;
+  onClose?: (instId: string) => void;
 }) {
   if (rows.length === 0) {
     return (
@@ -947,6 +947,7 @@ function CycleTable({
             <th className="py-2 text-right font-normal">保证金</th>
             <th className="py-2 text-right font-normal">{holding ? "保护" : "平仓"}</th>
             <th className="px-3 py-2 text-right font-normal">{holding ? "浮动" : "已实现"}</th>
+            {holding && onClose ? <th className="px-3 py-2 text-right font-normal">操作</th> : null}
           </tr>
         </thead>
         <tbody>
@@ -954,6 +955,7 @@ function CycleTable({
             const last = lastByInst.get(row.instId);
             const open = row.status !== "CLOSED";
             const pnl = open ? floatingUsdt(row, last) : num(row.realizedPnl);
+            const closing = closingInstIds.includes(row.instId);
             return (
               <tr key={row.id} className="border-t border-line/70 hover:bg-panel-2">
                 <td className="px-3 py-2">
@@ -981,6 +983,22 @@ function CycleTable({
                 <td className={`px-3 py-2 text-right font-mono ${pnlClass(pnl)}`}>
                   {open ? (pnl == null ? "--" : fmtMoney(pnl)) : fmtMoney(row.realizedPnl)}
                 </td>
+                {holding && onClose ? (
+                  <td className="px-3 py-2 text-right">
+                    <button
+                      type="button"
+                      disabled={closing || closeDisabled}
+                      className={`h-7 rounded-sm px-2.5 text-[12px] font-medium ${
+                        closing || closeDisabled
+                          ? "cursor-wait bg-warn/20 text-warn"
+                          : "border border-warn/60 bg-warn/10 text-warn hover:bg-warn/20"
+                      }`}
+                      onClick={() => onClose(row.instId)}
+                    >
+                      {closing ? "平仓中…" : "平仓"}
+                    </button>
+                  </td>
+                ) : null}
               </tr>
             );
           })}

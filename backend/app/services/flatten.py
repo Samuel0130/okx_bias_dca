@@ -168,12 +168,19 @@ async def _close_positions(
     return requested
 
 
+def _filter_inst(rows: list[dict[str, Any]], inst_ids: set[str] | None) -> list[dict[str, Any]]:
+    if inst_ids is None:
+        return rows
+    return [row for row in rows if str(row.get("instId") or "") in inst_ids]
+
+
 async def _exchange_flatten(
     session: AsyncSession,
     client: ExchangeClient,
     *,
     timeout_seconds: float,
     poll_seconds: float,
+    inst_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     errors: list[str] = []
@@ -183,11 +190,15 @@ async def _exchange_flatten(
     last_fill_sync = 0.0
     pending: list[dict[str, Any]] = []
     positions: list[dict[str, Any]] = []
+    scope = "指定合约" if inst_ids is not None else "全账户"
 
     while True:
         try:
-            pending = await client.get_pending_orders("SWAP")
-            positions = _positive_positions(await client.get_positions("SWAP"))
+            pending = _filter_inst(await client.get_pending_orders("SWAP"), inst_ids)
+            positions = _filter_inst(
+                _positive_positions(await client.get_positions("SWAP")),
+                inst_ids,
+            )
         except Exception as exc:
             raise FlattenError("读取交易所挂单/持仓失败", details={"error": str(exc)}) from exc
 
@@ -211,8 +222,9 @@ async def _exchange_flatten(
             break
         if time.monotonic() - started >= timeout_seconds:
             raise FlattenError(
-                "交易所全平超时，已保持暂停并禁止开仓",
+                f"交易所{scope}平仓超时",
                 details={
+                    "instIds": sorted(inst_ids) if inst_ids is not None else None,
                     "pendingOrders": len(pending),
                     "activePositions": len(positions),
                     "errors": errors[-20:],
@@ -224,14 +236,18 @@ async def _exchange_flatten(
 
     # 最后再取一次快照，避免恰在循环边界出现新挂单/成交。
     try:
-        pending = await client.get_pending_orders("SWAP")
-        positions = _positive_positions(await client.get_positions("SWAP"))
+        pending = _filter_inst(await client.get_pending_orders("SWAP"), inst_ids)
+        positions = _filter_inst(
+            _positive_positions(await client.get_positions("SWAP")),
+            inst_ids,
+        )
     except Exception as exc:
-        raise FlattenError("全平后复核交易所状态失败", details={"error": str(exc)}) from exc
+        raise FlattenError("平仓后复核交易所状态失败", details={"error": str(exc)}) from exc
     if pending or positions:
         raise FlattenError(
-            "全平复核仍发现交易所仓位或挂单",
+            f"{scope}平仓复核仍发现交易所仓位或挂单",
             details={
+                "instIds": sorted(inst_ids) if inst_ids is not None else None,
                 "pendingOrders": len(pending),
                 "activePositions": len(positions),
                 "errors": errors[-20:],
@@ -244,6 +260,7 @@ async def _exchange_flatten(
         await session.rollback()
         raise FlattenError("最后一次同步平仓成交失败", details={"error": str(exc)}) from exc
     return {
+        "instIds": sorted(inst_ids) if inst_ids is not None else None,
         "pendingOrders": 0,
         "activePositions": 0,
         "canceled": canceled,
@@ -257,8 +274,10 @@ async def _mark_local_flat(
     session: AsyncSession,
     client: ExchangeClient,
     config: StrategyConfig,
+    *,
+    inst_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    """在交易所确认零仓后清理本地周期，绝不在此前伪造 CLOSED。"""
+    """在交易所确认目标仓位已零后清理本地周期，绝不在此前伪造 CLOSED。"""
     try:
         marks = _positive_mark_map(await client.get_mark_prices("SWAP"))
     except Exception:
@@ -270,21 +289,21 @@ async def _mark_local_flat(
     except Exception:
         pass
 
-    active = (
-        await session.scalars(
-            select(StrategyCycle).where(StrategyCycle.status != CycleStatus.CLOSED.value)
-        )
-    ).all()
+    active_q = select(StrategyCycle).where(StrategyCycle.status != CycleStatus.CLOSED.value)
+    if inst_ids is not None:
+        active_q = active_q.where(StrategyCycle.inst_id.in_(sorted(inst_ids)))
+    active = (await session.scalars(active_q)).all()
     groups: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
     for cycle in active:
         qty = D(str(cycle.position_contracts or "0"))
         if qty > ZERO:
             groups[(cycle.inst_id, trade_side(cycle.direction))] += qty
 
-    # 交易所已无挂单；把本地仍标记为工作中的订单收敛为 CANCELED，之后才处理周期。
-    working = (
-        await session.scalars(select(Order).where(Order.status.in_(list(WORKING_ORDER_STATUSES))))
-    ).all()
+    # 交易所目标挂单已清；把本地仍标记为工作中的订单收敛为 CANCELED，之后才处理周期。
+    working_q = select(Order).where(Order.status.in_(list(WORKING_ORDER_STATUSES)))
+    if inst_ids is not None:
+        working_q = working_q.where(Order.inst_id.in_(sorted(inst_ids)))
+    working = (await session.scalars(working_q)).all()
     for order in working:
         order.status = "CANCELED"
 
@@ -319,11 +338,11 @@ async def _mark_local_flat(
             )
 
     now = utcnow()
-    active_after = (
-        await session.scalars(
-            select(StrategyCycle).where(StrategyCycle.status != CycleStatus.CLOSED.value)
-        )
-    ).all()
+    active_after_q = select(StrategyCycle).where(StrategyCycle.status != CycleStatus.CLOSED.value)
+    if inst_ids is not None:
+        active_after_q = active_after_q.where(StrategyCycle.inst_id.in_(sorted(inst_ids)))
+    active_after = (await session.scalars(active_after_q)).all()
+    touched_ledger_ids: set[str] = set()
     for cycle in active_after:
         if D(str(cycle.position_contracts or "0")) > ZERO:
             raise FlattenError(
@@ -335,11 +354,25 @@ async def _mark_local_flat(
         cycle.close_reason = MANUAL_FLATTEN
         cycle.closed_at = cycle.closed_at or now
         cycle.mark_price = cycle.mark_price or marks.get(cycle.inst_id)
+        touched_ledger_ids.add(cycle.ledger_id)
+    for cycle in active:
+        touched_ledger_ids.add(cycle.ledger_id)
 
-    for ledger in (await session.scalars(select(StrategyLedger))).all():
-        ledger.unrealized_pnl = ZERO
-        ledger.used_margin = ZERO
-        ledger.position_notional = ZERO
+    if inst_ids is None:
+        ledgers = (await session.scalars(select(StrategyLedger))).all()
+    elif touched_ledger_ids:
+        ledgers = (
+            await session.scalars(
+                select(StrategyLedger).where(StrategyLedger.id.in_(sorted(touched_ledger_ids)))
+            )
+        ).all()
+    else:
+        ledgers = []
+    for ledger in ledgers:
+        if inst_ids is None:
+            ledger.unrealized_pnl = ZERO
+            ledger.used_margin = ZERO
+            ledger.position_notional = ZERO
         recompute_ledger_equity(ledger)
         ledger.available_equity = ledger.current_equity
 
@@ -351,26 +384,29 @@ async def _mark_local_flat(
         await _record_event(session, "manual_flatten_warning", f"同步账单失败: {exc}", {})
     await session.flush()
 
-    remaining_orders = (
-        await session.scalars(select(Order).where(Order.status.in_(list(WORKING_ORDER_STATUSES))))
-    ).all()
-    remaining_positions = (
-        await session.scalars(
-            select(StrategyCycle).where(
-                StrategyCycle.status != CycleStatus.CLOSED.value,
-                StrategyCycle.position_contracts > ZERO,
-            )
+    remaining_orders_q = select(Order).where(Order.status.in_(list(WORKING_ORDER_STATUSES)))
+    remaining_positions_q = select(StrategyCycle).where(
+        StrategyCycle.status != CycleStatus.CLOSED.value,
+        StrategyCycle.position_contracts > ZERO,
+    )
+    if inst_ids is not None:
+        remaining_orders_q = remaining_orders_q.where(Order.inst_id.in_(sorted(inst_ids)))
+        remaining_positions_q = remaining_positions_q.where(
+            StrategyCycle.inst_id.in_(sorted(inst_ids))
         )
-    ).all()
+    remaining_orders = (await session.scalars(remaining_orders_q)).all()
+    remaining_positions = (await session.scalars(remaining_positions_q)).all()
     if remaining_orders or remaining_positions:
         raise FlattenError(
-            "本地全平复核失败",
+            "本地平仓复核失败",
             details={
+                "instIds": sorted(inst_ids) if inst_ids is not None else None,
                 "workingOrders": len(remaining_orders),
                 "activePositions": len(remaining_positions),
             },
         )
     return {
+        "instIds": sorted(inst_ids) if inst_ids is not None else None,
         "localWorkingOrders": 0,
         "localActivePositions": 0,
         "closedCycles": len(active_after),
@@ -444,3 +480,103 @@ async def flatten_all(
         await _record_event(session, "manual_flatten_failed", str(exc), {"error": str(exc)})
         await session.commit()
         raise FlattenError("手动全平失败，已保持暂停并禁止开仓", details={"error": str(exc)}) from exc
+
+
+async def flatten_instrument(
+    session: AsyncSession,
+    client: ExchangeClient,
+    config: StrategyConfig,
+    inst_id: str,
+    *,
+    timeout_seconds: float = 45.0,
+    poll_seconds: float = 0.75,
+) -> dict[str, Any]:
+    """平掉单个合约：撤该币挂单、平该币仓位，并清理对应本地周期。
+
+    与全平不同：不强制暂停策略；仅短暂置 ``flattening`` 防止 worker 抢跑下单，
+    成功后恢复原先闸门状态。
+    """
+    if config.trading_environment != "demo" or config.execution_phase != "demo_order":
+        raise FlattenError("手动平仓要求 OKX 模拟盘 demo_order 阶段")
+    target = str(inst_id or "").strip().upper()
+    if not target:
+        raise FlattenError("缺少合约代码")
+    scope = {target}
+
+    control = await _control(session)
+    prev_pause = bool(control.pause_all)
+    prev_stop = bool(control.stop_new_entries)
+    prev_ready = bool(control.strategy_ready)
+    control.flattening = True
+    control.strategy_ready = False
+    control.last_error = None
+    await session.commit()
+    await _record_event(
+        session,
+        "manual_flatten_started",
+        f"用户请求平仓 {target}",
+        {"instId": target, "scope": "instrument"},
+    )
+    await session.commit()
+
+    try:
+        exchange = await _exchange_flatten(
+            session,
+            client,
+            timeout_seconds=timeout_seconds,
+            poll_seconds=poll_seconds,
+            inst_ids=scope,
+        )
+        local = await _mark_local_flat(session, client, config, inst_ids=scope)
+        control = await _control(session)
+        control.flattening = False
+        control.pause_all = prev_pause
+        control.stop_new_entries = prev_stop
+        control.strategy_ready = prev_ready if prev_ready else True
+        control.last_error = None
+        await _record_event(
+            session,
+            "manual_flatten_completed",
+            f"已确认 {target} 交易所与本地账本均已平仓",
+            {"exchange": exchange, "local": local, "instId": target},
+        )
+        await session.commit()
+        return {
+            "status": "ok",
+            "instId": target,
+            "exchange": exchange,
+            "local": local,
+            "paused": prev_pause,
+        }
+    except FlattenError as exc:
+        await session.rollback()
+        control = await _control(session)
+        control.flattening = False
+        control.pause_all = prev_pause
+        control.stop_new_entries = prev_stop
+        control.strategy_ready = prev_ready
+        control.last_error = str(exc)
+        await _record_event(
+            session,
+            "manual_flatten_failed",
+            str(exc),
+            {**exc.details, "instId": target},
+        )
+        await session.commit()
+        raise
+    except Exception as exc:
+        await session.rollback()
+        control = await _control(session)
+        control.flattening = False
+        control.pause_all = prev_pause
+        control.stop_new_entries = prev_stop
+        control.strategy_ready = prev_ready
+        control.last_error = str(exc)
+        await _record_event(
+            session,
+            "manual_flatten_failed",
+            str(exc),
+            {"error": str(exc), "instId": target},
+        )
+        await session.commit()
+        raise FlattenError(f"手动平仓 {target} 失败", details={"error": str(exc), "instId": target}) from exc
