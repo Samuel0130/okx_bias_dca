@@ -37,7 +37,9 @@ hypothesis:
   allow_multiple_active_cycles_per_instrument: false
   direction: long_only
 
-# 短线 / 波差 / 回踩三套独立做多账本，共用涨幅榜，互不共用仓位记账。
+# 当前生产只启用 4 套：mid50 / h2l2 / mid50_all / scalp_a。
+# 其余保留在 YAML 供回测与对照，enabled=false，worker/看板不会跑。
+#
 # 2026-08-22 重调：约束 07-31、08-07、08-14 三周做多都为正，
 # 再用 07-17、07-24 两周验证。当时关闭 trail 以免 15 分钟内反弹被吃掉。
 # 2026-09-01：涨幅榜九套曾改回移动止盈。

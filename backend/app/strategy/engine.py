@@ -1093,30 +1093,20 @@ class StrategyEngine:
                         if target_r <= ZERO:
                             target_r = ONE
                         tp = avg - target_r * risk if short else avg + target_r * risk
-                        return Intent(
-                            IntentKind.UPDATE_TAKE_PROFIT,
-                            cycle.inst_id,
-                            f"按信号 {target_r}R 重算止盈",
-                            {
-                                "cycle_id": cycle.cycle_id,
-                                "take_profit_price": _decimal_text(tp),
-                                "average_price": str(avg),
-                                "mode": "signal_1r",
-                                "hypothesis": True,
-                            },
+                        return self._tp_intent_if_changed(
+                            cycle,
+                            tp,
+                            avg,
+                            reason=f"按信号 {target_r}R 重算止盈",
+                            mode="signal_1r",
                         )
                 if raw_tp:
-                    return Intent(
-                        IntentKind.UPDATE_TAKE_PROFIT,
-                        cycle.inst_id,
-                        "按信号目标价止盈",
-                        {
-                            "cycle_id": cycle.cycle_id,
-                            "take_profit_price": str(raw_tp),
-                            "average_price": str(avg),
-                            "mode": "signal_target",
-                            "hypothesis": True,
-                        },
+                    return self._tp_intent_if_changed(
+                        cycle,
+                        D(str(raw_tp)),
+                        avg,
+                        reason="按信号目标价止盈",
+                        mode="signal_target",
                     )
         level_prices = [lv.target_price for lv in cycle.levels]
         filled_level = max(cycle.filled_levels) if cycle.filled_levels else 1
@@ -1130,15 +1120,35 @@ class StrategyEngine:
             current_filled_level=filled_level,
             short=short,
         )
+        return self._tp_intent_if_changed(
+            cycle,
+            quote.price,
+            quote.average_price,
+            reason="加仓后重算止盈",
+            mode=quote.mode,
+        )
+
+    def _tp_intent_if_changed(
+        self,
+        cycle: CycleState,
+        take_profit_price: Decimal,
+        average_price: Decimal,
+        *,
+        reason: str,
+        mode: str,
+    ) -> Intent | None:
+        tp_text = _decimal_text(take_profit_price)
+        if cycle.take_profit_price is not None and _decimal_text(cycle.take_profit_price) == tp_text:
+            return None
         return Intent(
             IntentKind.UPDATE_TAKE_PROFIT,
             cycle.inst_id,
-            "加仓后重算止盈",
+            reason,
             {
                 "cycle_id": cycle.cycle_id,
-                "take_profit_price": str(quote.price),
-                "average_price": str(quote.average_price),
-                "mode": quote.mode,
+                "take_profit_price": tp_text,
+                "average_price": str(average_price),
+                "mode": mode,
                 "hypothesis": True,
             },
         )

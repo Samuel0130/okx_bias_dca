@@ -89,6 +89,17 @@ def _ensure_columns(sync_conn) -> None:
         sync_conn.exec_driver_sql(
             "ALTER TABLE control_state ADD COLUMN flattening BOOLEAN DEFAULT 0 NOT NULL"
         )
+    # 高频噪音事件：历史 update_take_profit / update_trail 曾把库撑到上百万行
+    sync_conn.exec_driver_sql(
+        "DELETE FROM strategy_events WHERE event IN ('update_take_profit', 'update_trail')"
+    )
+    for ddl in (
+        "CREATE INDEX IF NOT EXISTS ix_equity_ledger_captured ON equity_snapshots (ledger_id, captured_at)",
+        "CREATE INDEX IF NOT EXISTS ix_cycles_ledger_status ON strategy_cycles (ledger_id, status)",
+        "CREATE INDEX IF NOT EXISTS ix_cycles_ledger_started ON strategy_cycles (ledger_id, started_at)",
+        "CREATE INDEX IF NOT EXISTS ix_events_event_created ON strategy_events (event, created_at)",
+    ):
+        sync_conn.exec_driver_sql(ddl)
 
 
 async def create_schema() -> None:

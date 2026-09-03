@@ -335,16 +335,25 @@ export default function Page() {
     return body as T;
   }
 
-  async function reload() {
+  async function reloadDashboard() {
     try {
       const q = `profile=${profile}`;
-      const [d, f, e, c] = await Promise.all([
-        fetchJson<Dashboard>(`${API}/api/v1/dashboard?${q}`),
+      const d = await fetchJson<Dashboard>(`${API}/api/v1/dashboard?${q}`);
+      setData(d);
+      setError(null);
+    } catch {
+      setError("无法连接后端。请确认模拟盘 API 服务已启动。");
+    }
+  }
+
+  async function reloadDetails() {
+    try {
+      const q = `profile=${profile}`;
+      const [f, e, c] = await Promise.all([
         fetchJson<{ items: Fill[] }>(`${API}/api/v1/fills?${q}`),
         fetchJson<{ items: Array<{ time: string; equity: string }> }>(`${API}/api/v1/equity?${q}`),
         fetchJson<{ items: Cycle[] }>(`${API}/api/v1/cycles?${q}`),
       ]);
-      setData(d);
       setFills(f.items || []);
       setEquity(e.items || []);
       setCycles(c.items || []);
@@ -354,10 +363,18 @@ export default function Page() {
     }
   }
 
+  async function reload() {
+    await Promise.all([reloadDashboard(), reloadDetails()]);
+  }
+
   useEffect(() => {
     reload();
-    const id = setInterval(reload, 2000);
-    return () => clearInterval(id);
+    const dashId = setInterval(reloadDashboard, 5000);
+    const detailId = setInterval(reloadDetails, 15000);
+    return () => {
+      clearInterval(dashId);
+      clearInterval(detailId);
+    };
   }, [profile]);
 
   const runtime = useMemo(() => {

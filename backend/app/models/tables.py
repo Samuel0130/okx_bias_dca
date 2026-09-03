@@ -8,6 +8,7 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -156,6 +157,11 @@ class StrategyCycle(Base):
 
     levels: Mapped[list["WaveLevel"]] = relationship(back_populates="cycle")
 
+    __table_args__ = (
+        Index("ix_cycles_ledger_status", "ledger_id", "status"),
+        Index("ix_cycles_ledger_started", "ledger_id", "started_at"),
+    )
+
 
 class WaveLevel(Base):
     __tablename__ = "wave_levels"
@@ -277,6 +283,8 @@ class EquitySnapshot(Base):
     drawdown: Mapped[Decimal] = mapped_column(DEC, nullable=False)
     used_margin: Mapped[Decimal] = mapped_column(DEC, nullable=False)
 
+    __table_args__ = (Index("ix_equity_ledger_captured", "ledger_id", "captured_at"),)
+
 
 class AccountSnapshot(Base):
     __tablename__ = "account_snapshots"
@@ -297,6 +305,8 @@ class StrategyEvent(Base):
     cycle_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     payload_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    __table_args__ = (Index("ix_events_event_created", "event", "created_at"),)
 
 
 class SystemEvent(Base):

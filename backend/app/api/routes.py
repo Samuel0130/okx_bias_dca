@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config.loader import (
     DEFAULT_PROFILE,
     StrategyConfig,
-    load_all_strategy_profiles,
+    enabled_profile_names,
     load_strategy_config,
 )
 from app.config.paths import resolve_strategy_config_path
@@ -23,14 +23,13 @@ def _config_path(settings: Settings):
 
 
 def _requested_profile(profile: str, settings: Settings) -> str:
-    profiles = load_all_strategy_profiles(_config_path(settings))
-    if profile in profiles and profiles[profile].enabled:
+    enabled = enabled_profile_names(_config_path(settings))
+    if profile in enabled:
         return profile
-    if DEFAULT_PROFILE in profiles and profiles[DEFAULT_PROFILE].enabled:
+    if DEFAULT_PROFILE in enabled:
         return DEFAULT_PROFILE
-    for name, config in profiles.items():
-        if config.enabled:
-            return name
+    if enabled:
+        return enabled[0]
     raise HTTPException(status_code=503, detail="没有启用的策略")
 
 

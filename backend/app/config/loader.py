@@ -211,6 +211,10 @@ STRATEGY_PROFILES = (
     "wedge",
 )
 
+# path+profile+mtime -> config；避免每个 API 请求都重读 20 份 YAML overlay
+_CONFIG_CACHE: dict[tuple[str, str, float], StrategyConfig] = {}
+_ENABLED_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
+
 # 生产看板/worker 的显式白名单由配置中的 ``enabled`` 决定；这个顺序仅用于
 # API 在未传 profile 时提供稳定的默认页，不会绕过 YAML 的 enabled 开关。
 DEFAULT_PROFILE = "mid50"
@@ -332,6 +336,16 @@ def _parse_universe(raw: Any) -> list[str]:
 
 def load_strategy_config(path: str | Path, profile: str | None = None) -> StrategyConfig:
     config_path = Path(path)
+    profile_id = profile or "short"
+    try:
+        mtime = config_path.stat().st_mtime
+    except OSError:
+        mtime = -1.0
+    cache_key = (str(config_path.resolve()), profile_id, mtime)
+    cached = _CONFIG_CACHE.get(cache_key)
+    if cached is not None:
+        return cached.model_copy(deep=True)
+
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     if raw.get("exchange", {}).get("live_trading_enabled"):
         raise RuntimeError("配置禁止启用实盘")
@@ -340,7 +354,6 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
 
     confirmed = ConfirmedParams.model_validate(raw.get("confirmed") or {})
     hypothesis = HypothesisParams.model_validate(raw.get("hypothesis") or {})
-    profile_id = profile or "short"
     if profile_id not in STRATEGY_PROFILES:
         raise ValueError(f"未知策略档本: {profile_id}")
     overlay = ((raw.get("strategies") or {}).get(profile_id) or {})
@@ -599,6 +612,8 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         profile_id=profile_id,
         profile_label=profile_label,
     )
+    _CONFIG_CACHE[cache_key] = config
+    return config.model_copy(deep=True)
 
 
 def load_all_strategy_profiles(path: str | Path) -> dict[str, StrategyConfig]:
@@ -607,8 +622,19 @@ def load_all_strategy_profiles(path: str | Path) -> dict[str, StrategyConfig]:
 
 def enabled_profile_names(path: str | Path) -> tuple[str, ...]:
     """返回配置中允许运行/展示的策略名称，保持 YAML/worker/API 一致。"""
+    config_path = Path(path)
+    try:
+        mtime = config_path.stat().st_mtime
+    except OSError:
+        mtime = -1.0
+    key = str(config_path.resolve())
+    hit = _ENABLED_CACHE.get(key)
+    if hit is not None and hit[0] == mtime:
+        return hit[1]
     profiles = load_all_strategy_profiles(path)
-    return tuple(name for name in STRATEGY_PROFILES if profiles[name].enabled)
+    names = tuple(name for name in STRATEGY_PROFILES if profiles[name].enabled)
+    _ENABLED_CACHE[key] = (mtime, names)
+    return names
 
 
 def assert_decimal_fields(config: StrategyConfig) -> None:

@@ -536,13 +536,19 @@ async def list_equity(session: AsyncSession, limit: int = 500, profile: str = "s
     ledger_id = await _ledger_id(session, profile)
     if ledger_id is None:
         return []
-    rows = (
-        await session.scalars(
-            select(EquitySnapshot)
-            .where(EquitySnapshot.ledger_id == ledger_id)
-            .order_by(EquitySnapshot.captured_at.asc())
-        )
-    ).all()
+    # 只取最近一段再按 15m 桶采样，避免全表扫
+    fetch_n = max(limit * 8, 2000)
+    rows = list(
+        (
+            await session.scalars(
+                select(EquitySnapshot)
+                .where(EquitySnapshot.ledger_id == ledger_id)
+                .order_by(EquitySnapshot.captured_at.desc())
+                .limit(fetch_n)
+            )
+        ).all()
+    )
+    rows.reverse()
     sampled: dict[str, EquitySnapshot] = {}
     order: list[str] = []
     for row in rows:
@@ -566,28 +572,47 @@ async def list_equity(session: AsyncSession, limit: int = 500, profile: str = "s
     ]
 
 
-async def list_cycles(session: AsyncSession, profile: str = "short") -> list[dict]:
+async def list_cycles(
+    session: AsyncSession, profile: str = "short", limit: int = 80
+) -> list[dict]:
     ledger_id = await _ledger_id(session, profile)
     if ledger_id is None:
         return []
-    rows = (
-        await session.scalars(
-            select(StrategyCycle)
-            .where(StrategyCycle.ledger_id == ledger_id)
-            .order_by(StrategyCycle.started_at.desc())
-        )
-    ).all()
-    last_map = await _last_price_map(session)
-    result = []
-    for row in rows:
-        levels = (
+    rows = list(
+        (
             await session.scalars(
-                select(WaveLevel)
-                .where(WaveLevel.cycle_id == row.id)
-                .order_by(WaveLevel.level_number)
+                select(StrategyCycle)
+                .where(StrategyCycle.ledger_id == ledger_id)
+                .order_by(StrategyCycle.started_at.desc())
+                .limit(limit)
             )
         ).all()
-        inst = await session.get(InstrumentMetadata, row.inst_id)
+    )
+    if not rows:
+        return []
+    last_map = await _last_price_map(session)
+    cycle_ids = [row.id for row in rows]
+    inst_ids = {row.inst_id for row in rows}
+    level_rows = (
+        await session.scalars(
+            select(WaveLevel)
+            .where(WaveLevel.cycle_id.in_(cycle_ids))
+            .order_by(WaveLevel.level_number)
+        )
+    ).all()
+    levels_by_cycle: dict[str, list] = {}
+    for lv in level_rows:
+        levels_by_cycle.setdefault(lv.cycle_id, []).append(lv)
+    meta_rows = (
+        await session.scalars(
+            select(InstrumentMetadata).where(InstrumentMetadata.inst_id.in_(inst_ids))
+        )
+    ).all()
+    meta_by_id = {row.inst_id: row for row in meta_rows}
+    result = []
+    for row in rows:
+        levels = levels_by_cycle.get(row.id) or []
+        inst = meta_by_id.get(row.inst_id)
         spec = _spec_from_meta(inst)
         margin = None
         notional = None

@@ -826,6 +826,58 @@ class RankingScanService:
                     payload={},
                 )
                 return False
+        # 高频止盈/移动止损：数值未变则不写事件、不碰库
+        if intent.kind in {IntentKind.UPDATE_TAKE_PROFIT, IntentKind.UPDATE_TRAIL}:
+            cycle = await session.get(StrategyCycle, intent.payload["cycle_id"])
+            if cycle is None:
+                return False
+            if intent.kind == IntentKind.UPDATE_TAKE_PROFIT:
+                new_tp = D(intent.payload["take_profit_price"])
+                if cycle.take_profit_price is not None and D(str(cycle.take_profit_price)) == new_tp:
+                    return False
+            else:
+                new_armed = bool(intent.payload.get("trail_armed"))
+                new_high = (
+                    D(intent.payload["trail_high"]) if intent.payload.get("trail_high") else None
+                )
+                new_stop = (
+                    D(intent.payload["trail_stop_price"])
+                    if intent.payload.get("trail_stop_price")
+                    else None
+                )
+                same = (
+                    bool(cycle.trail_armed) == new_armed
+                    and (
+                        (cycle.trail_high is None and new_high is None)
+                        or (
+                            cycle.trail_high is not None
+                            and new_high is not None
+                            and D(str(cycle.trail_high)) == new_high
+                        )
+                    )
+                    and (
+                        (cycle.trail_stop_price is None and new_stop is None)
+                        or (
+                            cycle.trail_stop_price is not None
+                            and new_stop is not None
+                            and D(str(cycle.trail_stop_price)) == new_stop
+                        )
+                    )
+                )
+                if same:
+                    return False
+            # 有变化才落库；这类事件不再写入 strategy_events（历史膨胀主因）
+            if intent.kind == IntentKind.UPDATE_TAKE_PROFIT:
+                cycle.take_profit_price = D(intent.payload["take_profit_price"])
+                if intent.payload.get("average_price"):
+                    cycle.average_price = D(intent.payload["average_price"])
+            else:
+                cycle.trail_armed = bool(intent.payload.get("trail_armed"))
+                if intent.payload.get("trail_high"):
+                    cycle.trail_high = D(intent.payload["trail_high"])
+                if intent.payload.get("trail_stop_price"):
+                    cycle.trail_stop_price = D(intent.payload["trail_stop_price"])
+            return False
         await self._event(
             session,
             intent.kind.value,
@@ -982,22 +1034,6 @@ class RankingScanService:
                 ledger,
                 reason=str(intent.payload.get("close_reason") or "take_profit"),
             )
-        elif intent.kind == IntentKind.UPDATE_TAKE_PROFIT:
-            cycle = await session.get(StrategyCycle, intent.payload["cycle_id"])
-            if cycle is None:
-                return
-            cycle.take_profit_price = D(intent.payload["take_profit_price"])
-            if intent.payload.get("average_price"):
-                cycle.average_price = D(intent.payload["average_price"])
-        elif intent.kind == IntentKind.UPDATE_TRAIL:
-            cycle = await session.get(StrategyCycle, intent.payload["cycle_id"])
-            if cycle is None:
-                return
-            cycle.trail_armed = bool(intent.payload.get("trail_armed"))
-            if intent.payload.get("trail_high"):
-                cycle.trail_high = D(intent.payload["trail_high"])
-            if intent.payload.get("trail_stop_price"):
-                cycle.trail_stop_price = D(intent.payload["trail_stop_price"])
         elif intent.kind == IntentKind.DROP_WATCH:
             cycle = await session.get(StrategyCycle, intent.payload["cycle_id"])
             if cycle is not None and cycle.status in {
