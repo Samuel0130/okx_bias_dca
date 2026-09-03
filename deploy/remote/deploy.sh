@@ -44,8 +44,11 @@ check_exchange_is_idle() {
     return 1
   fi
 
+  local attempt
   local guard_status=0
-  docker exec public-backend-1 python -c '
+  for attempt in 1 2 3 4 5; do
+    guard_status=0
+    docker exec public-backend-1 python -c '
 import asyncio
 import json
 from decimal import Decimal
@@ -53,24 +56,35 @@ from decimal import Decimal
 from app.core.settings import get_settings
 from app.exchange.okx_demo import OkxDemoClient
 
-settings = get_settings()
-pending = asyncio.run(OkxDemoClient(settings).get_pending_orders("SWAP"))
-positions = asyncio.run(OkxDemoClient(settings).get_positions("SWAP"))
-active_positions = [
-    row for row in positions if abs(Decimal(str(row.get("pos") or "0"))) > 0
-]
-print(json.dumps({"pendingOrders": len(pending), "activePositions": len(active_positions)}))
-raise SystemExit(42 if pending or active_positions else 0)
+async def main() -> int:
+    client = OkxDemoClient(get_settings())
+    try:
+        pending = await client.get_pending_orders("SWAP")
+        positions = await client.get_positions("SWAP")
+    finally:
+        await client.close()
+    active_positions = [
+        row for row in positions if abs(Decimal(str(row.get("pos") or "0"))) > 0
+    ]
+    print(json.dumps({"pendingOrders": len(pending), "activePositions": len(active_positions)}))
+    return 42 if pending or active_positions else 0
+
+raise SystemExit(asyncio.run(main()))
 ' || guard_status=$?
 
-  if [[ "$guard_status" -eq 42 ]]; then
-    log "blocked reason=active_exchange_state"
-    return 42
-  fi
-  if [[ "$guard_status" -ne 0 ]]; then
-    log "guard_failed reason=okx_status_unavailable status=$guard_status"
-    return "$guard_status"
-  fi
+    if [[ "$guard_status" -eq 0 ]]; then
+      return 0
+    fi
+    if [[ "$guard_status" -eq 42 ]]; then
+      log "blocked reason=active_exchange_state attempt=$attempt"
+      return 42
+    fi
+    log "guard_retry reason=okx_status_unavailable status=$guard_status attempt=$attempt"
+    sleep $((attempt * 3))
+  done
+
+  log "guard_failed reason=okx_status_unavailable status=$guard_status"
+  return "$guard_status"
 }
 
 health_ok() {
