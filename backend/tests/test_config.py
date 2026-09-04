@@ -103,6 +103,7 @@ def test_unvalidated_ranking_profiles_do_not_open_new_cycles():
         "short",
         "wave",
         "pullback",
+        "scalp_a",
         "scalp_b",
         "scalp_c",
         "short_fade",
@@ -110,7 +111,6 @@ def test_unvalidated_ranking_profiles_do_not_open_new_cycles():
         "pullback_fade",
     )
     assert all(_profile(name).enabled is False for name in names)
-    assert _profile("scalp_a").enabled is True
     assert _profile("h2l2").enabled is True
 
 
@@ -213,11 +213,10 @@ def test_structure_profiles_use_configured_timeframe_and_universe():
         assert set(structure_kinds_for(cfg)) == set(kinds)
 
 
-def test_demo_run_exposes_exactly_four_enabled_profiles():
+def test_demo_run_exposes_exactly_three_enabled_profiles():
     from app.config.loader import enabled_profile_names
 
     assert enabled_profile_names(ROOT / "config" / "strategy.demo.yaml") == (
-        "scalp_a",
         "h2l2",
         "mid50",
         "mid50_all",

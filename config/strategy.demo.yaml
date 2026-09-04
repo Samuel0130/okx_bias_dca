@@ -37,7 +37,7 @@ hypothesis:
   allow_multiple_active_cycles_per_instrument: false
   direction: long_only
 
-# 当前生产只启用 4 套：mid50 / h2l2 / mid50_all / scalp_a。
+# 当前生产只启用 3 套：mid50 / h2l2 / mid50_all。
 # 其余保留在 YAML 供回测与对照，enabled=false，worker/看板不会跑。
 #
 # 2026-08-22 重调：约束 07-31、08-07、08-14 三周做多都为正，
@@ -116,9 +116,10 @@ strategies:
     max_hold_minutes: 15
   scalp_a:
     label: 空A·5m
-    enabled: true
+    enabled: false
     direction: short
     # 紧剥头皮做空：反弹 1.5% / 止盈 0.8% / 止损 1.5% / 持有 5m
+    # 2026-09-04：停用，生产只保留三套结构策略。
     ranking_limit: 3
     ranking_skip: 0
     entry_mode: pullback_on_rank

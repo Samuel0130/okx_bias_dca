@@ -191,8 +191,8 @@ async def main() -> None:
     client = OkxDemoClient(settings)
     if any(cfg.execution_phase == "demo_order" for cfg in profiles.values()) and not settings.okx_api_key:
         raise RuntimeError("demo_order 需要模拟盘 API Key")
-    # mid50 是默认主策略；不要因 YAML 中 scalp_a 排在前面而把 5m
-    # 的调度参数误当成全局基准。
+    # mid50 是默认主策略；不要因 YAML 中其它 profile 排在前面
+    # 而把短周期调度参数误当成全局基准。
     base_config = profiles.get("mid50") or next(iter(profiles.values()))
     recon = ReconciliationService(client, base_config)
     factory = get_session_factory()

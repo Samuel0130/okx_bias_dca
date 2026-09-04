@@ -16,8 +16,7 @@ const API = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
 type ProfileId =
   | "mid50"
   | "h2l2"
-  | "mid50_all"
-  | "scalp_a";
+  | "mid50_all";
 
 type Dashboard = {
   banner: {
@@ -289,7 +288,6 @@ const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
   mid50: { name: "50%限价", hint: "4币 · 2h · 只做多 · 3R / 1.5×止损" },
   h2l2: { name: "H2/L2", hint: "4币 · 2h · 只做多 · 1R / 2×止损" },
   mid50_all: { name: "50%限价六币", hint: "6币 · 2h · 双向 · 3R / 1.5×止损" },
-  scalp_a: { name: "空A·5m", hint: "反弹 1.5% 开空 · 止盈 0.8% · 止损 1.5% · 持有 5m" },
 };
 
 const STRUCTURE_PROFILES = new Set<ProfileId>([
@@ -312,7 +310,7 @@ const FALLBACK_PROFILES = (Object.keys(PROFILE_META) as ProfileId[]).map((id) =>
   closedCount: 0,
 }));
 
-const PROFILE_ORDER: ProfileId[] = ["mid50", "h2l2", "mid50_all", "scalp_a"];
+const PROFILE_ORDER: ProfileId[] = ["mid50", "h2l2", "mid50_all"];
 
 export default function Page() {
   const [data, setData] = useState<Dashboard | null>(null);
