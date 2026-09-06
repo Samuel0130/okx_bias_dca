@@ -80,18 +80,20 @@ async def _on_ws_message(channel: str, data: list[dict]) -> None:
 async def run_scan(services: list[RankingScanService]) -> None:
     factory = get_session_factory()
     ranking_services = [s for s in services if not is_structure_entry(s.config)]
-    if ranking_services:
+    # 结构-only 部署也要刷新 RankingSnapshot，否则看板最新价永久冻结。
+    snapshot_service = ranking_services[0] if ranking_services else (services[0] if services else None)
+    if snapshot_service is not None:
         try:
             async with factory() as session:
-                await ranking_services[0].scan(session)
+                await snapshot_service.scan(session)
         except Exception as exc:
             print(f"榜单扫描失败: {exc}", flush=True)
-        for service in ranking_services:
-            async with factory() as session:
-                try:
-                    await service.process_latest_ranking(session)
-                except Exception as exc:
-                    print(f"{service.config.profile_label}: 开仓扫描失败 {exc}", flush=True)
+    for service in ranking_services:
+        async with factory() as session:
+            try:
+                await service.process_latest_ranking(session)
+            except Exception as exc:
+                print(f"{service.config.profile_label}: 开仓扫描失败 {exc}", flush=True)
 
 
 async def run_structure_scan(services: list[RankingScanService]) -> None:

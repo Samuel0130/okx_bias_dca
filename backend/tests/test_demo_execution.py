@@ -205,6 +205,18 @@ def test_insufficient_balance_is_not_retryable():
     assert err.retryable is False
 
 
+def test_okx_upgrade_51290_is_retryable_transient():
+    from app.exchange.errors import is_transient_okx_failure
+
+    err = OkxApiError(
+        code="51290",
+        msg="Trading bot engine currently upgrading. Try again later.",
+    )
+    assert err.retryable is True
+    assert is_transient_okx_failure(err.code, err.msg) is True
+    assert is_transient_okx_failure("50001", "Service temporarily unavailable") is True
+
+
 def test_exp_time_is_in_the_future():
     value = int(request_exp_time_ms(5000, now_ms=1_000_000))
     assert value == 1_005_000

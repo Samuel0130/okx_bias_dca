@@ -145,7 +145,15 @@ class RankingScanService:
         await self._upsert_instruments(session, instruments)
         min_vol = self._min_quote_volume()
         max_chg = self._max_abs_change()
-        ordered = rank_candidates(candidates, 50, max_abs_change_24h_pct=max_chg)
+        # 多存一些 ticker 给看板；结构币池固定币也可能不在涨幅前 50。
+        ordered = rank_candidates(candidates, 300, max_abs_change_24h_pct=max_chg)
+        by_id = {item.inst_id: item for item in candidates}
+        seen = {item.inst_id for item in ordered}
+        for inst_id in self.config.universe or []:
+            extra = by_id.get(inst_id)
+            if extra is not None and inst_id not in seen:
+                ordered.append(extra)
+                seen.add(inst_id)
         liquid = [
             item
             for item in ordered

@@ -10,7 +10,7 @@ from app.config.loader import StrategyConfig
 from app.core.decimal_utils import D, ONE, ZERO, format_contract_sz
 from app.core.retry import with_backoff
 from app.exchange.base import ExchangeClient
-from app.exchange.errors import OkxApiError
+from app.exchange.errors import OkxApiError, is_transient_okx_failure
 from app.exchange.leverage import leverage_body
 from app.execution.client_order_id import make_cl_ord_id
 from app.execution.fill_sync import sync_open_order_to_cycle
@@ -70,6 +70,17 @@ class DemoExecutor:
 
     async def _halt_unfillable(self, session: AsyncSession, cycle: StrategyCycle, reason: str) -> None:
         """硬拒单后停该交易对，并释放空周期占用的名额，避免每 2 秒重试。"""
+        if is_transient_okx_failure(None, reason):
+            # 防御：临时故障不应走到这里；若误入则只记事件、不 halt。
+            await _event(
+                session,
+                "order_soft_fail",
+                cycle.inst_id,
+                cycle.id,
+                reason,
+                {"soft": True},
+            )
+            return
         guard = await session.get(InstrumentGuard, cycle.inst_id)
         if guard is None:
             session.add(InstrumentGuard(inst_id=cycle.inst_id, halted=True, reason=reason))
@@ -82,6 +93,27 @@ class DemoExecutor:
         cycle.close_reason = "exchange_rejected"
         cycle.closed_at = utcnow()
         await _event(session, "cycle_abandoned", cycle.inst_id, cycle.id, "交易所拒单，关闭空周期并暂停该交易对", {})
+
+    async def _abandon_empty_halted_cycle(
+        self, session: AsyncSession, cycle: StrategyCycle, reason: str
+    ) -> None:
+        """永久停牌时关掉空周期，避免每轮价格回调都刷 order_blocked。"""
+        if D(str(cycle.position_contracts or "0")) > ZERO:
+            await _event(session, "order_blocked", cycle.inst_id, cycle.id, reason, {})
+            return
+        if cycle.status == CycleStatus.CLOSED.value:
+            return
+        cycle.status = CycleStatus.CLOSED.value
+        cycle.close_reason = "exchange_rejected"
+        cycle.closed_at = utcnow()
+        await _event(
+            session,
+            "cycle_abandoned",
+            cycle.inst_id,
+            cycle.id,
+            "交易对已暂停，关闭空周期避免重复重试",
+            {"reason": reason},
+        )
 
     async def cancel_entry_orders(self, session: AsyncSession, cycle: StrategyCycle) -> bool:
         """撤销该周期未成交的开仓/加仓挂单。
@@ -267,8 +299,13 @@ class DemoExecutor:
             return None
         guard = await session.get(InstrumentGuard, cycle.inst_id)
         if guard and guard.halted:
-            await _event(session, "order_blocked", cycle.inst_id, cycle.id, guard.reason, {})
-            return None
+            # 维护类临时错误曾被误写成永久停牌；发现后自动解除，允许重试。
+            if is_transient_okx_failure(None, guard.reason or ""):
+                guard.halted = False
+                guard.reason = "已清除临时停牌（交易所维护/繁忙）"
+            else:
+                await self._abandon_empty_halted_cycle(session, cycle, guard.reason or "交易对已暂停")
+                return None
         # 回踩价和 DCA 档位价都是预设价位，可以挂单吃 maker 费率。
         # 立即入场的第一档语义就是「马上成交」，仍然走市价。
         as_limit = (
@@ -345,8 +382,17 @@ class DemoExecutor:
         pos_side = _cycle_pos_side(cycle)
         try:
             await self.ensure_leverage(cycle.inst_id, pos_side)
+        except OkxApiError as exc:
+            await _event(session, "leverage_failed", cycle.inst_id, cycle.id, str(exc), {})
+            # 51290 等临时维护可重试；59102 等永久失败才 halt。
+            if exc.retryable or is_transient_okx_failure(exc.code, exc.msg):
+                return None
+            await self._halt_unfillable(session, cycle, str(exc))
+            return None
         except Exception as exc:
             await _event(session, "leverage_failed", cycle.inst_id, cycle.id, str(exc), {})
+            if is_transient_okx_failure(None, str(exc)):
+                return None
             # 该币最高杠杆低于配置（如 ZAMA 59102），再试永远失败。
             # 必须 halt + 关掉空周期，否则 ERROR 占着开仓名额还不让同币再开。
             await self._halt_unfillable(session, cycle, str(exc))
@@ -398,9 +444,22 @@ class DemoExecutor:
             return order
         row = data[0] if data else {}
         if str(row.get("sCode", "0")) not in {"0", ""}:
-            order.status = "REJECTED"
+            scode = str(row.get("sCode") or "")
+            smsg = str(row.get("sMsg") or scode or "交易所拒单")
             order.raw_response_json = row
-            await self._halt_unfillable(session, cycle, str(row.get("sMsg") or row.get("sCode") or "交易所拒单"))
+            if is_transient_okx_failure(scode, smsg):
+                order.status = "FAILED"
+                await _event(
+                    session,
+                    "order_rejected",
+                    cycle.inst_id,
+                    cycle.id,
+                    smsg,
+                    {"clOrdId": cl_ord_id, "sCode": scode, "soft": True},
+                )
+                return order
+            order.status = "REJECTED"
+            await self._halt_unfillable(session, cycle, smsg)
             return order
         order.exchange_order_id = row.get("ordId") or None
         order.status = "SUBMITTED"
