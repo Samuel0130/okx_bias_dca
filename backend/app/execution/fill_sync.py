@@ -58,17 +58,40 @@ def resolve_fill_price_for_position(
     *,
     max_deviation_pct: Decimal = MAX_FILL_MARK_DEVIATION_PCT,
 ) -> tuple[Decimal, bool]:
-    """返回用于本地持仓记账的价格；偏离过大时用标记价，避免止损/强平线算错。"""
+    """返回用于本地持仓记账的价格；偏离过大时用标记价，避免止损/强平线算错。
+
+    只用 ``fillMarkPx`` 做偏离判断与替换。``fillIdxPx``（指数）常与成交价有正常基差，
+    不能当标记价，否则会把真实成交均价错写成指数价，浮动盈亏全面失真。
+    """
     fill_px = D(payload.get("fillPx") or payload.get("px") or "0")
     if fill_px <= ZERO:
         return fill_px, False
-    mark_px = D(payload.get("fillMarkPx") or payload.get("fillIdxPx") or "0")
+    mark_px = D(payload.get("fillMarkPx") or "0")
     if mark_px <= ZERO:
         return fill_px, False
     deviation = abs(fill_px - mark_px) / mark_px
     if max_deviation_pct > ZERO and deviation > pct_to_ratio(max_deviation_pct):
         return mark_px, True
     return fill_px, False
+
+
+async def _fill_size_and_avg(session: AsyncSession, order_id: str) -> tuple[Decimal, Decimal]:
+    """按真实 fill.price 加权，得到订单已成交张数与均价。"""
+    rows = (
+        await session.scalars(select(Fill).where(Fill.order_id == order_id).order_by(Fill.fill_time.asc()))
+    ).all()
+    total = ZERO
+    weighted = ZERO
+    for row in rows:
+        sz = D(str(row.size or "0"))
+        px = D(str(row.price or "0"))
+        if sz <= ZERO or px <= ZERO:
+            continue
+        total += sz
+        weighted += sz * px
+    if total <= ZERO:
+        return ZERO, ZERO
+    return total, weighted / total
 
 
 async def ingest_fill(
@@ -522,26 +545,20 @@ async def sync_open_order_to_cycle(session: AsyncSession, order: Order) -> bool:
     if cycle is None:
         return False
     px = D(str(order.avg_px or "0"))
+    fill_qty, fill_avg = await _fill_size_and_avg(session, order.id)
+    if fill_qty > ZERO:
+        filled = fill_qty
+        if fill_avg > ZERO:
+            px = fill_avg
     if px <= ZERO:
-        fill_row = await session.scalar(
-            select(Fill.price)
-            .where(Fill.order_id == order.id)
-            .order_by(Fill.fill_time.desc())
-            .limit(1)
-        )
-        if fill_row is not None:
-            px = D(str(fill_row))
-    if px <= ZERO and order.level_id:
-        level = await session.get(WaveLevel, order.level_id)
-        if level is not None:
-            px = D(str(level.target_price or cycle.anchor_price or "0"))
+        # 没有真实成交价就不要用信号目标价冒充均价，否则浮动盈亏会系统性算错。
+        return False
     if order.level_id:
         level = await session.get(WaveLevel, order.level_id)
         if level is not None:
             level.filled_contracts = filled
-            if px > ZERO:
-                level.fill_avg_price = px
-                level.trigger_price = px
+            level.fill_avg_price = px
+            level.trigger_price = px
             level.status = "FILLED"
             if level.filled_at is None:
                 level.filled_at = datetime.now(timezone.utc)
@@ -828,6 +845,23 @@ async def _rebuild_cycle_position(session: AsyncSession, cycle: StrategyCycle) -
             .order_by(WaveLevel.level_number.asc())
         )
     ).all()
+    # 有真实成交时，用 fill.price 回写档位均价，避免信号价/指数价污染浮动盈亏。
+    for level in levels:
+        order = await session.scalar(
+            select(Order).where(
+                Order.level_id == level.id,
+                Order.action.in_(["OPEN", "DCA"]),
+                Order.status.in_(["FILLED", "PARTIALLY_FILLED"]),
+            )
+        )
+        if order is None:
+            continue
+        fill_qty, fill_avg = await _fill_size_and_avg(session, order.id)
+        if fill_qty > ZERO and fill_avg > ZERO:
+            level.filled_contracts = fill_qty
+            level.fill_avg_price = fill_avg
+            if order.avg_px is None or D(str(order.avg_px or "0")) <= ZERO:
+                order.avg_px = fill_avg
     total = ZERO
     weighted = ZERO
     max_lv = 0
@@ -835,7 +869,10 @@ async def _rebuild_cycle_position(session: AsyncSession, cycle: StrategyCycle) -
         qty = D(str(level.filled_contracts or "0"))
         if qty <= ZERO:
             continue
-        px = D(str(level.fill_avg_price or level.target_price or "0"))
+        px = D(str(level.fill_avg_price or "0"))
+        if px <= ZERO:
+            # 没有真实成交均价时宁可不计入，也不要用 target_price 冒充。
+            continue
         total += qty
         weighted += qty * px
         max_lv = max(max_lv, int(level.level_number))
@@ -855,38 +892,26 @@ async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
     if order.action in {"OPEN", "DCA"} and order.level_id:
         level = await session.get(WaveLevel, order.level_id)
         if level is not None:
-            raw = fill.raw_response_json if isinstance(fill.raw_response_json, dict) else {}
-            position_px, _ = resolve_fill_price_for_position(raw)
-            if position_px <= ZERO:
-                position_px = fill.price
-            prev = D(str(cycle.position_contracts))
-            cycle.position_contracts = prev + fill.size
+            # 以该订单全部真实成交重建档位，避免 WS 先 sync 再用 fill 累加导致仓位翻倍、
+            # 以及 fillIdxPx/信号价污染均价。
+            fill_qty, fill_avg = await _fill_size_and_avg(session, order.id)
+            if fill_qty > ZERO and fill_avg > ZERO:
+                level.filled_contracts = fill_qty
+                level.fill_avg_price = fill_avg
+                level.trigger_price = fill_avg
+                level.status = "FILLED"
+                if level.filled_at is None:
+                    level.filled_at = fill.fill_time or datetime.now(timezone.utc)
+                if order.avg_px is None or D(str(order.avg_px or "0")) <= ZERO:
+                    order.avg_px = fill_avg
             cycle.total_fee = D(str(cycle.total_fee)) + fill.fee
-            if prev <= ZERO or cycle.average_price is None:
-                cycle.average_price = position_px
-            else:
-                cycle.average_price = (
-                    D(str(cycle.average_price)) * prev + position_px * fill.size
-                ) / D(str(cycle.position_contracts))
-            level.filled_contracts = D(str(level.filled_contracts)) + fill.size
-            level.trigger_price = position_px
-            level.fill_avg_price = (
-                position_px
-                if level.fill_avg_price is None
-                else (
-                    (
-                        D(str(level.fill_avg_price)) * (D(str(level.filled_contracts)) - fill.size)
-                        + position_px * fill.size
-                    )
-                    / D(str(level.filled_contracts))
-                )
-            )
+            await _rebuild_cycle_position(session, cycle)
             cycle.current_level = max(int(cycle.current_level or 0), int(level.level_number))
             if D(str(cycle.position_contracts)) > ZERO:
                 cycle.status = CycleStatus.OPEN.value
             if order.status == "FILLED":
                 level.status = "FILLED"
-                level.filled_at = fill.fill_time
+                level.filled_at = fill.fill_time or level.filled_at
     if order.action in {"CLOSE", "TP"}:
         prev = D(str(cycle.position_contracts or "0"))
         take = min(prev, D(str(fill.size or "0")))

@@ -30,13 +30,25 @@ def test_resolve_fill_price_keeps_fill_when_close_to_mark():
 
 
 def test_resolve_fill_price_falls_back_to_index():
+    # 指数价不能替代成交价；没有 fillMarkPx 时必须保留 fillPx。
     payload = {
         "fillPx": "25.643",
         "fillIdxPx": "7.335",
     }
     px, adjusted = resolve_fill_price_for_position(payload)
-    assert adjusted is True
-    assert px == D("7.335")
+    assert adjusted is False
+    assert px == D("25.643")
+
+
+def test_resolve_fill_price_ignores_index_near_fill():
+    """ETH 这类正常基差：fill≈2496、index≈2488，必须记真实成交价。"""
+    payload = {
+        "fillPx": "2496.09",
+        "fillIdxPx": "2488.4311",
+    }
+    px, adjusted = resolve_fill_price_for_position(payload)
+    assert adjusted is False
+    assert px == D("2496.09")
 
 
 @pytest.mark.asyncio
