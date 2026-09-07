@@ -156,3 +156,151 @@ async def test_close_fill_snaps_tiny_residual_position_to_zero():
         assert fresh_order is not None and fresh_order.status == "FILLED"
         assert fresh_fill is not None and fresh_fill.order_id == order.id
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_unmatched_close_does_not_double_pnl_when_open_fills_exist():
+    """手动 close-position 无 clOrdId：reduce 后 rebuild 不得按开仓成交复活仓位并双记盈亏。"""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        ledger = StrategyLedger(
+            name="h2l2",
+            initial_equity=D("1000"),
+            current_equity=D("1000"),
+            available_equity=D("1000"),
+            peak_equity=D("1000"),
+            started_at=datetime(2026, 8, 1, tzinfo=timezone.utc),
+        )
+        session.add(ledger)
+        await session.flush()
+        cycle = StrategyCycle(
+            short_id="H2DBL1",
+            ledger_id=ledger.id,
+            inst_id="ETH-USDT-SWAP",
+            direction="long",
+            status=CycleStatus.OPEN.value,
+            position_contracts=D("8"),
+            average_price=D("2495.65"),
+            anchor_price=D("2495.65"),
+            wave_gap_pct=D("0"),
+            max_levels=1,
+            calculation_mode="geometric",
+            sizing_mode="equity_margin_pct",
+            take_profit_mode="net_profit",
+            total_fee=D("0.99826"),
+            config_snapshot_json={},
+        )
+        session.add(cycle)
+        await session.flush()
+        level = WaveLevel(
+            cycle_id=cycle.id,
+            inst_id=cycle.inst_id,
+            level_number=1,
+            target_price=D("2495.65"),
+            fill_avg_price=D("2495.65"),
+            filled_contracts=D("8"),
+            status="FILLED",
+        )
+        session.add(level)
+        await session.flush()
+        open_order = Order(
+            cycle_id=cycle.id,
+            level_id=level.id,
+            inst_id=cycle.inst_id,
+            client_order_id="WDCAH2DBL1TROPEN01",
+            exchange_order_id="ex-open-1",
+            side="buy",
+            position_side="long",
+            action="OPEN",
+            ord_type="limit",
+            target_sz=D("8"),
+            filled_sz=D("8"),
+            avg_px=D("2495.65"),
+            status="FILLED",
+        )
+        session.add(open_order)
+        await session.flush()
+        session.add(
+            Fill(
+                fill_id="open-fill-1",
+                order_id=open_order.id,
+                exchange_order_id="ex-open-1",
+                client_order_id=open_order.client_order_id,
+                inst_id=cycle.inst_id,
+                side="buy",
+                position_side="long",
+                price=D("2495.65"),
+                size=D("8"),
+                fee=D("0.99826"),
+                fee_currency="USDT",
+                realized_pnl=D("0"),
+                fill_time=datetime(2026, 9, 6, 18, 0, tzinfo=timezone.utc),
+                raw_response_json={},
+            )
+        )
+        session.add(
+            InstrumentMetadata(
+                inst_id=cycle.inst_id,
+                inst_type="SWAP",
+                settle_ccy="USDT",
+                ct_val="0.1",
+                ct_mult="1",
+                lot_sz="0.01",
+                min_sz="0.01",
+                tick_sz="0.01",
+                state="live",
+            )
+        )
+        await session.commit()
+
+        # 两笔 close-position 成交（无 clOrdId），合计 fillPnl=10.208
+        await ingest_fill(
+            session,
+            {
+                "tradeId": "3382824519",
+                "ordId": "",
+                "clOrdId": "",
+                "instId": "ETH-USDT-SWAP",
+                "side": "sell",
+                "posSide": "long",
+                "fillSz": "5.75",
+                "fillPx": "2508.41",
+                "fee": "-0.721",
+                "fillPnl": "7.337",
+                "ts": str(int(datetime(2026, 9, 7, 0, 20, 29, tzinfo=timezone.utc).timestamp() * 1000)),
+            },
+            unmatched_close_reason="manual_flatten",
+        )
+        await ingest_fill(
+            session,
+            {
+                "tradeId": "3382824518",
+                "ordId": "",
+                "clOrdId": "",
+                "instId": "ETH-USDT-SWAP",
+                "side": "sell",
+                "posSide": "long",
+                "fillSz": "2.25",
+                "fillPx": "2508.41",
+                "fee": "-0.282",
+                "fillPnl": "2.871",
+                "ts": str(int(datetime(2026, 9, 7, 0, 20, 29, tzinfo=timezone.utc).timestamp() * 1000)),
+            },
+            unmatched_close_reason="manual_flatten",
+        )
+        await session.commit()
+
+        fresh = await session.get(StrategyCycle, cycle.id)
+        led = await session.get(StrategyLedger, ledger.id)
+        assert fresh is not None and led is not None
+        assert fresh.status == CycleStatus.CLOSED.value
+        assert D(str(fresh.position_contracts)) == D("0")
+        # (2508.41-2495.65)*8*0.1 = 10.208；不得接近 20.4
+        assert abs(D(str(fresh.realized_pnl)) - D("10.208")) < D("0.0001")
+        assert abs(D(str(led.realized_pnl)) - D("10.208")) < D("0.0001")
+        # 开仓费 + 两笔平仓费
+        assert abs(D(str(fresh.total_fee)) - D("2.00126")) < D("0.0001")
+    await engine.dispose()

@@ -845,8 +845,12 @@ async def _rebuild_cycle_position(session: AsyncSession, cycle: StrategyCycle) -
             .order_by(WaveLevel.level_number.asc())
         )
     ).all()
-    # 有真实成交时，用 fill.price 回写档位均价，避免信号价/指数价污染浮动盈亏。
+    # 只校正均价，绝不按历史开仓成交回填 filled_contracts。
+    # reduce 后同一 session 未 flush 时，SELECT status=FILLED 仍可能捞到已标 CLOSED
+    # 的档位；若此时把 filled_contracts 写回开仓量，仓位「复活」，盈亏会被记两次。
     for level in levels:
+        if str(level.status or "") == "CLOSED":
+            continue
         order = await session.scalar(
             select(Order).where(
                 Order.level_id == level.id,
@@ -858,7 +862,6 @@ async def _rebuild_cycle_position(session: AsyncSession, cycle: StrategyCycle) -
             continue
         fill_qty, fill_avg = await _fill_size_and_avg(session, order.id)
         if fill_qty > ZERO and fill_avg > ZERO:
-            level.filled_contracts = fill_qty
             level.fill_avg_price = fill_avg
             if order.avg_px is None or D(str(order.avg_px or "0")) <= ZERO:
                 order.avg_px = fill_avg
@@ -866,6 +869,8 @@ async def _rebuild_cycle_position(session: AsyncSession, cycle: StrategyCycle) -
     weighted = ZERO
     max_lv = 0
     for level in levels:
+        if str(level.status or "") == "CLOSED":
+            continue
         qty = D(str(level.filled_contracts or "0"))
         if qty <= ZERO:
             continue
