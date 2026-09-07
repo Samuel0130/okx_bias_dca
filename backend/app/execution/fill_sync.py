@@ -719,11 +719,6 @@ async def apply_close_order_from_exchange(
     if acc <= ZERO or state not in {"FILLED", "PARTIALLY_FILLED"}:
         return False
 
-    trade_id = str(remote.get("tradeId") or "")
-    fill_id = trade_id or f"ORDCLOSE-{order.client_order_id}-{acc}"
-    existing = await session.scalar(select(Fill).where(Fill.fill_id == fill_id))
-    if existing is not None:
-        return False
     # 同一订单若已有真实 fill 覆盖成交量，不再用订单快照重复记账。
     prior = (
         await session.scalars(select(Fill).where(Fill.order_id == order.id))
@@ -731,9 +726,20 @@ async def apply_close_order_from_exchange(
     prior_sz = sum((D(str(f.size or "0")) for f in prior), ZERO)
     if prior_sz + MIN_POSITION_EPSILON >= acc:
         return False
+    cycle = await session.get(StrategyCycle, order.cycle_id)
+    if cycle is None:
+        return False
+    # 仓位已平：说明手工修复或真实 fill 已入账，跳过快照。
+    if D(str(cycle.position_contracts or "0")) <= ZERO:
+        return False
 
     px = D(remote.get("avgPx") or remote.get("fillPx") or order.avg_px or "0")
     if px <= ZERO:
+        return False
+    # 固定用 ORDCLOSE 前缀，避免用单个 tradeId 占住真实成交 id 后，其余分笔 fill 仍继续加盈亏。
+    fill_id = f"ORDCLOSE-{order.client_order_id}"
+    existing = await session.scalar(select(Fill).where(Fill.fill_id == fill_id))
+    if existing is not None:
         return False
     fill = Fill(
         fill_id=fill_id,
@@ -1076,15 +1082,36 @@ async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
                 level.filled_at = fill.fill_time or level.filled_at
     if order.action in {"CLOSE", "TP"}:
         prev = D(str(cycle.position_contracts or "0"))
-        take = min(prev, D(str(fill.size or "0")))
+        fill_sz = D(str(fill.size or "0"))
+        take = min(prev, fill_sz)
+        # 本地已经平完时再入账同一笔平仓 fill/快照，会把止损盈亏记两遍。
+        if take <= ZERO or fill_sz <= ZERO:
+            if order.status == "FILLED" and prev <= ZERO:
+                cycle.position_contracts = ZERO
+                cycle.status = CycleStatus.CLOSED.value
+                if cycle.close_reason not in {
+                    "stop_loss",
+                    "trail_stop",
+                    "dropped_from_ranking",
+                    "time_stop",
+                    "max_hold",
+                    FORCED_CLOSE,
+                    MANUAL_FLATTEN,
+                }:
+                    cycle.close_reason = "take_profit"
+                cycle.closed_at = cycle.closed_at or fill.fill_time
+            return
+        ratio = take / fill_sz
+        booked_pnl = D(str(fill.realized_pnl or "0")) * ratio
+        booked_fee = D(str(fill.fee or "0")) * ratio
         inst = await session.get(InstrumentMetadata, cycle.inst_id)
         cycle.position_contracts = _snap_position_qty(prev - take, inst)
-        cycle.realized_pnl = D(str(cycle.realized_pnl)) + fill.realized_pnl
-        cycle.total_fee = D(str(cycle.total_fee)) + fill.fee
+        cycle.realized_pnl = D(str(cycle.realized_pnl)) + booked_pnl
+        cycle.total_fee = D(str(cycle.total_fee)) + booked_fee
         ledger = await session.get(StrategyLedger, cycle.ledger_id)
         if ledger is not None:
-            ledger.realized_pnl = D(str(ledger.realized_pnl)) + fill.realized_pnl
-            ledger.total_fee = D(str(ledger.total_fee)) + fill.fee
+            ledger.realized_pnl = D(str(ledger.realized_pnl)) + booked_pnl
+            ledger.total_fee = D(str(ledger.total_fee)) + booked_fee
         # 订单完全成交后，若本地仍剩仓位，说明平仓量不足（例如 DCA 期间加仓），保持 OPEN 继续盯。
         if order.status == "FILLED" and D(str(cycle.position_contracts)) <= ZERO:
             cycle.position_contracts = ZERO

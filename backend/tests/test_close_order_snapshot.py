@@ -149,3 +149,73 @@ async def test_apply_close_order_snapshot_books_exchange_pnl(session):
     assert abs(D(str(fresh.total_fee)) - D("1.941103")) < D("0.0001")
     assert fresh.close_reason == "stop_loss"
     assert abs(D(str(led.realized_pnl)) - D("-19.1249961685823755")) < D("0.0001")
+
+
+@pytest.mark.asyncio
+async def test_close_fills_after_flat_do_not_double_pnl(session):
+    """仓位已平后再同步平仓 fill，不得把亏损再记一遍。"""
+    from app.execution.fill_sync import ingest_fill
+    from app.models.tables import Fill
+
+    cycle, ledger, order = await _bnb_open(session, short="4BCB01", qty="260", avg="748.7")
+    # 先按交易所订单快照入账
+    assert await apply_close_order_from_exchange(
+        session,
+        order,
+        {
+            "state": "filled",
+            "ordId": "ex-4BCB01",
+            "accFillSz": "260",
+            "avgPx": "741.3",
+            "fee": "-0.96369",
+            "pnl": "-18.9790038314176245",
+            "tradeId": "1030427433",
+            "side": "sell",
+            "posSide": "long",
+            "uTime": "1788766402366",
+        },
+    )
+    await session.commit()
+    # 随后真实分笔 fill 再到达
+    await ingest_fill(
+        session,
+        {
+            "tradeId": "1030427433",
+            "ordId": "ex-4BCB01",
+            "clOrdId": order.client_order_id,
+            "instId": "BNB-USDT-SWAP",
+            "side": "sell",
+            "posSide": "long",
+            "fillSz": "217",
+            "fillPx": "741.3",
+            "fee": "-0.8043105",
+            "fillPnl": "-15.84016858237548",
+            "state": "filled",
+            "ts": "1788766402366",
+        },
+    )
+    await ingest_fill(
+        session,
+        {
+            "tradeId": "1030427432",
+            "ordId": "ex-4BCB01",
+            "clOrdId": order.client_order_id,
+            "instId": "BNB-USDT-SWAP",
+            "side": "sell",
+            "posSide": "long",
+            "fillSz": "43",
+            "fillPx": "741.3",
+            "fee": "-0.1593795",
+            "fillPnl": "-3.1388352490421445",
+            "state": "filled",
+            "ts": "1788766402366",
+        },
+    )
+    await session.commit()
+    fresh = await session.get(StrategyCycle, cycle.id)
+    led = await session.get(StrategyLedger, ledger.id)
+    assert fresh is not None and led is not None
+    assert abs(D(str(fresh.realized_pnl)) - D("-18.9790038314176245")) < D("0.0001")
+    assert abs(D(str(led.realized_pnl)) - D("-18.9790038314176245")) < D("0.0001")
+    # 开仓费 0.97 + 快照平仓费 0.96369；后来的 fill 因仓位已空不再加费
+    assert abs(D(str(fresh.total_fee)) - D("1.93369")) < D("0.0001")
