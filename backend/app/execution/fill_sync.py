@@ -640,7 +640,11 @@ async def _inflight_close_qty(
     inst_id: str,
     pos_side: str,
 ) -> Decimal:
-    """已提交但还未把本地仓减完的平仓量。这些仓位交易所可能已经是 0。"""
+    """已提交但还未把本地仓减完的平仓量。这些仓位交易所可能已经是 0。
+
+    含本地已标 FILLED、但成交回报尚未扣减仓位的平仓单：否则对账会提前
+    reconcile_qty 估盈亏，把真实止损/止盈 PnL 盖掉。
+    """
     cycles = (
         await session.scalars(
             select(StrategyCycle).where(
@@ -649,7 +653,12 @@ async def _inflight_close_qty(
             )
         )
     ).all()
-    ids = [c.id for c in cycles if trade_side(c.direction) == pos_side]
+    open_by_id = {
+        c.id: D(str(c.position_contracts or "0"))
+        for c in cycles
+        if trade_side(c.direction) == pos_side
+    }
+    ids = list(open_by_id)
     if not ids:
         return ZERO
     orders = (
@@ -658,20 +667,168 @@ async def _inflight_close_qty(
                 Order.cycle_id.in_(ids),
                 Order.action.in_(["CLOSE", "TP"]),
                 Order.status.in_(
-                    ["CREATED", "SUBMITTED", "LIVE", "PARTIALLY_FILLED"]
+                    [
+                        "CREATED",
+                        "SUBMITTED",
+                        "LIVE",
+                        "PARTIALLY_FILLED",
+                        "FILLED",
+                    ]
                 ),
             )
         )
     ).all()
     total = ZERO
     for order in orders:
+        cycle_pos = open_by_id.get(str(order.cycle_id) or "", ZERO)
+        if cycle_pos <= ZERO and order.status == "FILLED":
+            continue
         target = D(str(order.target_sz or "0"))
         filled = D(str(order.filled_sz or "0"))
-        remaining = (target - filled) if target > ZERO else ZERO
-        if remaining <= ZERO:
-            remaining = filled if target <= ZERO else ZERO
+        if order.status == "FILLED":
+            # 已成交但本地仓未扣完：整笔仍视为 in-flight，阻止错误 trim。
+            remaining = filled if filled > ZERO else target
+            remaining = min(remaining, cycle_pos) if cycle_pos > ZERO else remaining
+        else:
+            remaining = (target - filled) if target > ZERO else ZERO
+            if remaining <= ZERO:
+                remaining = filled if target <= ZERO else ZERO
         total += max(remaining, ZERO)
     return total
+
+
+async def apply_close_order_from_exchange(
+    session: AsyncSession,
+    order: Order,
+    remote: dict,
+) -> bool:
+    """成交列表缺平仓 fill 时，用 get_order 快照入账（OKX 模拟盘常见）。"""
+    if order.action not in {"CLOSE", "TP"} or not order.cycle_id:
+        return False
+    state = map_okx_state(str(remote.get("state") or ""))
+    acc = D(remote.get("accFillSz") or "0")
+    if remote.get("ordId"):
+        order.exchange_order_id = str(remote.get("ordId"))
+    if state:
+        order.status = state
+    if acc > ZERO:
+        order.filled_sz = acc
+    if remote.get("avgPx"):
+        order.avg_px = D(remote["avgPx"])
+    order.raw_response_json = remote
+    if acc <= ZERO or state not in {"FILLED", "PARTIALLY_FILLED"}:
+        return False
+
+    trade_id = str(remote.get("tradeId") or "")
+    fill_id = trade_id or f"ORDCLOSE-{order.client_order_id}-{acc}"
+    existing = await session.scalar(select(Fill).where(Fill.fill_id == fill_id))
+    if existing is not None:
+        return False
+    # 同一订单若已有真实 fill 覆盖成交量，不再用订单快照重复记账。
+    prior = (
+        await session.scalars(select(Fill).where(Fill.order_id == order.id))
+    ).all()
+    prior_sz = sum((D(str(f.size or "0")) for f in prior), ZERO)
+    if prior_sz + MIN_POSITION_EPSILON >= acc:
+        return False
+
+    px = D(remote.get("avgPx") or remote.get("fillPx") or order.avg_px or "0")
+    if px <= ZERO:
+        return False
+    fill = Fill(
+        fill_id=fill_id,
+        order_id=order.id,
+        exchange_order_id=order.exchange_order_id,
+        client_order_id=order.client_order_id,
+        inst_id=order.inst_id,
+        side=str(order.side or remote.get("side") or "").lower(),
+        position_side=str(order.position_side or remote.get("posSide") or "long").lower(),
+        price=px,
+        size=acc - prior_sz if prior_sz > ZERO else acc,
+        fee=abs(D(remote.get("fee") or "0")),
+        fee_currency=str(remote.get("feeCcy") or "USDT"),
+        realized_pnl=D(remote.get("pnl") or remote.get("fillPnl") or "0"),
+        fill_time=parse_fill_time(remote.get("uTime") or remote.get("fillTime") or remote.get("cTime")),
+        raw_response_json={"source": "exchange_order_snapshot", "order": remote},
+    )
+    if fill.size <= ZERO:
+        return False
+    # 若订单快照是整笔累计费/盈亏，且已有部分 fill，只在首次快照入账时用全额。
+    if prior_sz > ZERO:
+        fill.fee = ZERO
+        fill.realized_pnl = ZERO
+    session.add(fill)
+    await _touch_cycle(session, order, fill)
+    cycle = await session.get(StrategyCycle, order.cycle_id)
+    if cycle is not None and D(str(cycle.position_contracts or "0")) <= ZERO:
+        levels = (
+            await session.scalars(
+                select(WaveLevel).where(
+                    WaveLevel.cycle_id == cycle.id,
+                    WaveLevel.status == "FILLED",
+                )
+            )
+        ).all()
+        for level in levels:
+            level.status = "CLOSED"
+            level.filled_contracts = ZERO
+        if not cycle.close_reason:
+            cycle.close_reason = "take_profit"
+    return True
+
+
+async def sync_close_orders_from_exchange(session: AsyncSession, client: object) -> int:
+    """轮询未完成入账的平仓单，用交易所订单快照补记账。"""
+    get_order = getattr(client, "get_order", None)
+    if get_order is None:
+        return 0
+    orders = (
+        await session.scalars(
+            select(Order).where(
+                Order.action.in_(["CLOSE", "TP"]),
+                Order.status.in_(
+                    [
+                        "SUBMITTING",
+                        "SUBMITTED",
+                        "LIVE",
+                        "PARTIALLY_FILLED",
+                        "FILLED",
+                        "UNKNOWN",
+                    ]
+                ),
+            )
+        )
+    ).all()
+    applied = 0
+    for order in orders:
+        if not order.cycle_id:
+            continue
+        cycle = await session.get(StrategyCycle, order.cycle_id)
+        if cycle is None:
+            continue
+        # 已关且仓位为 0：无需再拉。
+        if (
+            cycle.status == CycleStatus.CLOSED.value
+            and D(str(cycle.position_contracts or "0")) <= ZERO
+        ):
+            continue
+        # FILLED 但仓位仍在 / 或仍在途：需要快照。
+        needs = D(str(cycle.position_contracts or "0")) > ZERO or order.status != "FILLED"
+        if not needs:
+            continue
+        try:
+            remote = await get_order(
+                order.inst_id,
+                ord_id=order.exchange_order_id,
+                cl_ord_id=order.client_order_id,
+            )
+        except Exception:
+            continue
+        if not remote:
+            continue
+        if await apply_close_order_from_exchange(session, order, remote):
+            applied += 1
+    return applied
 
 
 async def _adopt_gap_to_cycles(

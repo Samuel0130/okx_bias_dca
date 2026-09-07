@@ -5,7 +5,12 @@ from app.core.decimal_utils import D, ZERO
 from app.exchange.base import ExchangeClient
 from app.exchange.errors import OkxApiError
 from app.execution.bill_sync import sync_account_bills
-from app.execution.fill_sync import align_positions_with_exchange, ingest_fill, rebuild_cycle_from_open_orders
+from app.execution.fill_sync import (
+    align_positions_with_exchange,
+    ingest_fill,
+    rebuild_cycle_from_open_orders,
+    sync_close_orders_from_exchange,
+)
 from app.execution.order_state import map_okx_state
 from app.execution.order_state import map_okx_state
 from app.market.service import utcnow
@@ -109,6 +114,11 @@ class ReconciliationService:
 
             for fill in fills:
                 await ingest_fill(session, fill)
+
+            try:
+                await sync_close_orders_from_exchange(session, self.client)
+            except Exception as exc:
+                notes.append(f"平仓订单快照同步失败: {exc}")
 
             try:
                 positions = await self.client.get_positions("SWAP")

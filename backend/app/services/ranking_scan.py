@@ -15,7 +15,7 @@ from app.core.scheduler_time import current_closed_candle_open, okx_bar, same_ca
 from app.exchange.base import ExchangeClient
 from app.execution.demo_executor import DemoExecutor
 from app.execution.bill_sync import recompute_ledger_equity, sync_account_bills
-from app.execution.fill_sync import ingest_fill, rebuild_cycle_from_open_orders
+from app.execution.fill_sync import ingest_fill, rebuild_cycle_from_open_orders, sync_close_orders_from_exchange
 from app.execution.guards import QuoteGuard
 from app.market.service import collect_candidates, utcnow
 from app.metrics.calculator import drawdown
@@ -768,10 +768,15 @@ class RankingScanService:
         try:
             remote = await self.client.get_fills("SWAP")
         except Exception:
-            return
+            remote = []
         # 同步全部成交（含无本地订单的手动强平），由 ingest_fill 去重并记账。
         for item in remote:
             await ingest_fill(session, item)
+        # OKX 模拟盘常漏平仓 fill；用 get_order 快照补上真实 pnl/fee。
+        try:
+            await sync_close_orders_from_exchange(session, self.client)
+        except Exception:
+            return
 
     async def _retry_unfilled_entry(
         self,

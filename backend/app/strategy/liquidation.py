@@ -35,9 +35,27 @@ def remember_forced_close(ledger: StrategyLedger | None, inst_id: str) -> None:
     ledger.liquidated_inst_ids = sorted(current)
 
 
+# 策略已明确的平仓原因；对账 trim 不得覆盖成 reconcile_qty。
+_PROTECTED_CLOSE_REASONS = frozenset(
+    {
+        FORCED_CLOSE,
+        "stop_loss",
+        "take_profit",
+        "trail_stop",
+        "time_stop",
+        "max_hold",
+        "manual_flatten",
+        "dropped_from_ranking",
+        "signal_reverse",
+    }
+)
+
+
 def keep_forced_close(current: str | None, incoming: str) -> str:
     if current == FORCED_CLOSE:
         return FORCED_CLOSE
+    if incoming == "reconcile_qty" and current in _PROTECTED_CLOSE_REASONS:
+        return str(current)
     return incoming
 
 
