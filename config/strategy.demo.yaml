@@ -37,7 +37,8 @@ hypothesis:
   allow_multiple_active_cycles_per_instrument: false
   direction: long_only
 
-# 当前生产只启用 3 套：mid50 / h2l2 / mid50_all。
+# 当前生产只启用 ribbon（2h ALMA 趋势带，BTC/ETH）。
+# 会关掉 mid50 / h2l2 / mid50_all，避免和 BTC/ETH 抢同一账户仓位。
 # 其余保留在 YAML 供回测与对照，enabled=false，worker/看板不会跑。
 #
 # 2026-08-22 重调：约束 07-31、08-07、08-14 三周做多都为正，
@@ -280,7 +281,7 @@ strategies:
   h2l2:
     <<: *structure_defaults
     label: H2/L2
-    enabled: true
+    enabled: false
     direction: long
     signal_timeframe: 2h
     margin_pct_per_level: "20.00"
@@ -291,7 +292,7 @@ strategies:
   mid50:
     <<: *structure_defaults
     label: 50%限价
-    enabled: true
+    enabled: false
     direction: long
     signal_timeframe: 2h
     margin_pct_per_level: "20.00"
@@ -302,7 +303,7 @@ strategies:
   mid50_all:
     <<: *structure_defaults
     label: 50%限价六币
-    enabled: true
+    enabled: false
     direction: both
     signal_timeframe: 2h
     margin_pct_per_level: "20.00"
@@ -310,6 +311,29 @@ strategies:
     target_r: "3.00"
     stop_multiplier: "1.50"
     structure_kinds: [mid50_long, mid50_short]
+  ribbon:
+    <<: *structure_defaults
+    label: ALMA趋势带
+    enabled: true
+    direction: both
+    signal_timeframe: 2h
+    margin_pct_per_level: "20.00"
+    universe: [BTC-USDT-SWAP, ETH-USDT-SWAP]
+    target_r: "2.00"
+    stop_multiplier: "1.00"
+    structure_kinds: [ribbon_long, ribbon_short]
+    ribbon:
+      alma_len: 18
+      alma_offset: 0.75
+      alma_sigma: 6
+      dev_len: 18
+      dev_mult: 0.40
+      slope_len: 6
+      slope_min: 0.12
+      atr_len: 14
+      stop_lookback: 12
+      min_stop_atr: 0.75
+      max_stop_atr: 3.0
   fail_fail:
     <<: *structure_defaults
     label: 失败再失败

@@ -111,7 +111,10 @@ def test_unvalidated_ranking_profiles_do_not_open_new_cycles():
         "pullback_fade",
     )
     assert all(_profile(name).enabled is False for name in names)
-    assert _profile("h2l2").enabled is True
+    assert _profile("h2l2").enabled is False
+    assert _profile("mid50").enabled is False
+    assert _profile("mid50_all").enabled is False
+    assert _profile("ribbon").enabled is True
 
 
 def test_long_profiles_stay_long():
@@ -193,11 +196,11 @@ def test_structure_profiles_use_configured_timeframe_and_universe():
         cfg = _profile(name)
         assert cfg.ledger_initial_equity_usdt == "1000"
         assert cfg.leverage == "10"
-        expected_margin = "20.00" if name in {"h2l2", "mid50", "mid50_all"} else "2.00"
+        expected_margin = "20.00" if name in {"h2l2", "mid50", "mid50_all", "ribbon"} else "2.00"
         assert cfg.margin_pct_per_level == expected_margin
         assert cfg.max_levels == 1
         assert cfg.max_hold_minutes == 0
-        if name in {"h2l2", "mid50", "mid50_all"}:
+        if name in {"h2l2", "mid50", "mid50_all", "ribbon"}:
             assert cfg.signal_timeframe == "2h"
         else:
             assert cfg.signal_timeframe == "5m"
@@ -206,6 +209,8 @@ def test_structure_profiles_use_configured_timeframe_and_universe():
             if name == "h2l2"
             else {"ETH-USDT-SWAP", "SOL-USDT-SWAP", "XRP-USDT-SWAP", "BNB-USDT-SWAP"}
             if name == "mid50"
+            else {"BTC-USDT-SWAP", "ETH-USDT-SWAP"}
+            if name == "ribbon"
             else universe
         )
         assert set(cfg.universe) == expected
@@ -213,14 +218,13 @@ def test_structure_profiles_use_configured_timeframe_and_universe():
         assert set(structure_kinds_for(cfg)) == set(kinds)
 
 
-def test_demo_run_exposes_exactly_three_enabled_profiles():
+def test_demo_run_exposes_ribbon_only():
     from app.config.loader import enabled_profile_names
 
-    assert enabled_profile_names(ROOT / "config" / "strategy.demo.yaml") == (
-        "h2l2",
-        "mid50",
-        "mid50_all",
-    )
+    assert enabled_profile_names(ROOT / "config" / "strategy.demo.yaml") == ("ribbon",)
+    assert _profile("ribbon").structure_target_r == "2.00"
+    assert _profile("ribbon").structure_stop_multiplier == "1.00"
+    assert _profile("ribbon").direction == "both"
     assert _profile("mid50").structure_target_r == "3.00"
     assert _profile("mid50").structure_stop_multiplier == "1.50"
     assert _profile("h2l2").structure_target_r == "1.00"

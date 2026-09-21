@@ -202,6 +202,7 @@ STRATEGY_PROFILES = (
     "h2l2",
     "mid50",
     "mid50_all",
+    "ribbon",
     "fail_fail",
     "inv1",
     "third_fail",
@@ -217,7 +218,7 @@ _ENABLED_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
 
 # 生产看板/worker 的显式白名单由配置中的 ``enabled`` 决定；这个顺序仅用于
 # API 在未传 profile 时提供稳定的默认页，不会绕过 YAML 的 enabled 开关。
-DEFAULT_PROFILE = "mid50"
+DEFAULT_PROFILE = "ribbon"
 STRUCTURE_ENTRY_MODES = frozenset({"structure_h2l2", "structure_scalp", "structure_signal"})
 STRUCTURE_UNIVERSE = (
     "BTC-USDT-SWAP",
@@ -258,6 +259,7 @@ STRUCTURE_PROFILE_KINDS: dict[str, tuple[str, ...]] = {
     "h2l2": ("h2", "l2"),
     "mid50": ("mid50_long", "mid50_short"),
     "mid50_all": ("mid50_long", "mid50_short"),
+    "ribbon": ("ribbon_long", "ribbon_short"),
     "fail_fail": ("fail_fail_long", "fail_fail_short"),
     "inv1": ("inv1_long", "inv1_short"),
     "third_fail": ("third_fail_long", "third_fail_short"),
@@ -281,6 +283,7 @@ PROFILE_DEFAULT_LABELS = {
     "h2l2": "H2/L2",
     "mid50": "50%限价",
     "mid50_all": "50%限价双向",
+    "ribbon": "ALMA趋势带",
     "fail_fail": "失败再失败",
     "inv1": "逆1失败",
     "third_fail": "第三根未遂",

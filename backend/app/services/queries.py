@@ -386,6 +386,7 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
         "disc_gap": ("折扣缺口", "BTC/ETH 等 5m · 弱趋势折扣区缺口限价 · 1R"),
         "mid50": ("50%限价", "BTC/ETH 等 5m · 强趋势推进段 50% · 1R"),
         "mid50_all": ("50%限价双向", "六币 2h · 强趋势推进段 50% · 双向 · 3R"),
+        "ribbon": ("ALMA趋势带", "BTC/ETH · 2h ALMA 翻转 · 锁1R / 止盈2R"),
         "fail_fail": ("失败再失败", "BTC/ETH 等 5m · 突破失败再失败 · 1R"),
         "inv1": ("逆1失败", "BTC/ETH 等 5m · Always-in 逆1失败 · 1R"),
         "third_fail": ("第三根未遂", "BTC/ETH 等 5m · 第二根逆势K反手 · 1R"),

@@ -979,3 +979,32 @@ def test_structure_stop_order_defers_until_break():
     hit = engine.on_price(cycle, D("101.2"), D("101.2"), inst, Decimal("1000"))
     fills = [i for i in hit if i.kind == IntentKind.FILL_LEVEL]
     assert len(fills) == 1
+
+
+def test_ribbon_lock_stop_is_strict_and_does_not_fire_on_touch():
+    engine = StrategyEngine(load_strategy_config(ROOT / "config" / "strategy.demo.yaml", "ribbon"))
+    inst = _inst("BTC-USDT-SWAP")
+    cycle = CycleState(
+        cycle_id="r1",
+        short_id="R1",
+        inst_id="BTC-USDT-SWAP",
+        status=CycleStatus.OPEN,
+        anchor_price=D("100"),
+        levels=[WaveLevelQuote(1, D("100"))],
+        filled_levels={1},
+        lots=[_lot("100")],
+        take_profit_price=D("104"),
+        entry_rank=0,
+        entry_change_24h=D("0"),
+        direction="long",
+        config_snapshot={
+            "signal_kind": "ribbon_long",
+            "signal_stop_price": "102",
+            "signal_take_profit_price": "104",
+            "signal_locked_1r": True,
+        },
+    )
+    sit = engine.on_price(cycle, D("102"), D("102"), inst, Decimal("1000"))
+    assert not any(i.payload.get("close_reason") == "stop_loss" for i in sit)
+    cross = engine.on_price(cycle, D("101.5"), D("101.5"), inst, Decimal("1000"))
+    assert any(i.payload.get("close_reason") == "stop_loss" for i in cross)

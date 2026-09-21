@@ -13,10 +13,7 @@ import {
 
 const API = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
 
-type ProfileId =
-  | "mid50"
-  | "h2l2"
-  | "mid50_all";
+type ProfileId = "ribbon" | "mid50" | "h2l2" | "mid50_all";
 
 type Dashboard = {
   banner: {
@@ -213,6 +210,8 @@ function signalKindLabel(kind: string | null | undefined): string {
     discount_short: "折扣缺口",
     mid50_long: "50%限价",
     mid50_short: "50%限价",
+    ribbon_long: "ALMA多",
+    ribbon_short: "ALMA空",
     fail_fail_long: "失败再失败",
     fail_fail_short: "失败再失败",
     inv1_long: "逆1失败",
@@ -285,12 +284,14 @@ function clock(iso: string | null | undefined): string {
 }
 
 const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
+  ribbon: { name: "ALMA趋势带", hint: "BTC/ETH · 2h · 双向 · 锁1R / 止盈2R" },
   mid50: { name: "50%限价", hint: "4币 · 2h · 只做多 · 3R / 1.5×止损" },
   h2l2: { name: "H2/L2", hint: "4币 · 2h · 只做多 · 1R / 2×止损" },
   mid50_all: { name: "50%限价六币", hint: "6币 · 2h · 双向 · 3R / 1.5×止损" },
 };
 
 const STRUCTURE_PROFILES = new Set<ProfileId>([
+  "ribbon",
   "h2l2",
   "mid50",
   "mid50_all",
@@ -310,7 +311,7 @@ const FALLBACK_PROFILES = (Object.keys(PROFILE_META) as ProfileId[]).map((id) =>
   closedCount: 0,
 }));
 
-const PROFILE_ORDER: ProfileId[] = ["mid50", "h2l2", "mid50_all"];
+const PROFILE_ORDER: ProfileId[] = ["ribbon"];
 
 export default function Page() {
   const [data, setData] = useState<Dashboard | null>(null);
@@ -318,7 +319,7 @@ export default function Page() {
   const [equity, setEquity] = useState<Array<{ time: string; equity: string }>>([]);
   const [cycles, setCycles] = useState<Cycle[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [profile, setProfile] = useState<ProfileId>("mid50");
+  const [profile, setProfile] = useState<ProfileId>("ribbon");
   const [closingInstIds, setClosingInstIds] = useState<string[]>([]);
   const [closeMessage, setCloseMessage] = useState<string | null>(null);
   const [bookTab, setBookTab] = useState<"open" | "closed" | "filled" | "fills">("open");

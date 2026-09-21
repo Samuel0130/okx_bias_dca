@@ -936,9 +936,12 @@ class StrategyEngine:
         stop_px = self._effective_stop_price(cycle)
         if stop_px is None:
             return False
+        locked = bool((cycle.config_snapshot or {}).get("signal_locked_1r"))
         if self._short(cycle):
-            return max(market_price, mark_price) >= stop_px
-        return min(market_price, mark_price) <= stop_px
+            high = max(market_price, mark_price)
+            return high > stop_px if locked else high >= stop_px
+        low = min(market_price, mark_price)
+        return low < stop_px if locked else low <= stop_px
 
     def _take_profit_hit(self, cycle: CycleState, market_price: Decimal) -> bool:
         tp = cycle.take_profit_price

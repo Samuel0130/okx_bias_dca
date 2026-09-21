@@ -23,6 +23,7 @@ from app.models.tables import (
     ControlState,
     EquitySnapshot,
     Fill,
+    InstrumentGuard,
     InstrumentMetadata,
     Order,
     RankingItem,
@@ -55,32 +56,26 @@ from app.strategy.mnq_structure import (
 from app.strategy.contract_size import InstrumentSpec, contracts_from_notional, notional_of
 from app.strategy.pnl import unrealized_usdt
 from app.strategy.direction import is_short, trade_side
-from app.strategy.engine import CycleState, Intent, IntentKind, StrategyEngine, _spec_from_instrument
+from app.strategy.engine import (
+    CycleState,
+    Intent,
+    IntentKind,
+    StrategyEngine,
+    _decimal_text,
+    _spec_from_instrument,
+)
 from app.strategy.level_calculator import WaveLevelQuote
 from app.strategy.liquidation import FORCED_CLOSE, keep_forced_close, load_banned_inst_ids, remember_forced_close
 from app.strategy.position_sizer import quote_position_size
 from app.strategy.state_machine import CycleStatus
-from app.strategy.take_profit import PositionLot
-from app.market.service import collect_candidates, utcnow
-from app.metrics.calculator import drawdown
-from app.models.tables import (
-    ControlState,
-    EquitySnapshot,
-    Fill,
-    InstrumentMetadata,
-    Order,
-    RankingItem,
-    RankingSnapshot,
-    StrategyCycle,
-    StrategyEvent,
-    StrategyLedger,
-    WaveLevel,
+from app.strategy.take_profit import PositionLot, weighted_average_price
+from app.strategy.trend_ribbon import (
+    RIBBON_KINDS,
+    is_ribbon_kind,
+    ribbon_lock_stop,
+    ribbon_params_from_overlay,
+    scan_ribbon_last_bar,
 )
-from app.strategy.engine import CycleState, IntentKind, StrategyEngine
-from app.strategy.level_calculator import WaveLevelQuote
-from app.strategy.state_machine import CycleStatus
-from app.strategy.take_profit import PositionLot
-from app.models.tables import InstrumentGuard
 
 
 class RankingScanService:
@@ -485,14 +480,16 @@ class RankingScanService:
             try:
                 rows = await self.client.get_candles(inst_id, bar, limit=300)
             except Exception as exc:
-                print(f"{self.config.profile_label} {inst_id}: 拉 5m K 失败 {exc}", flush=True)
+                print(f"{self.config.profile_label} {inst_id}: 拉 {bar} K 失败 {exc}", flush=True)
                 continue
             o, h, l, c = confirmed_ohlc(rows)
-            if len(c) < min_bars():
+            ribbon_only = bool(kinds) and kinds <= RIBBON_KINDS
+            if len(c) < (40 if ribbon_only else min_bars()):
                 continue
             tick = float(instrument.get("tickSz") or "0.0001")
             existing = active_map.get(inst_id)
-            if existing is not None and existing.lots:
+            existing_kind = str((existing.config_snapshot or {}).get("signal_kind") or "") if existing else ""
+            if existing is not None and existing.lots and not is_ribbon_kind(existing_kind):
                 try:
                     current_stop = float((existing.config_snapshot or {}).get("signal_stop_price") or 0)
                 except Exception:
@@ -500,7 +497,7 @@ class RankingScanService:
                 new_stop = suggested_structure_stop(
                     direction=existing.direction or "long",
                     current_stop=current_stop,
-                    kind=str((existing.config_snapshot or {}).get("signal_kind") or ""),
+                    kind=existing_kind,
                     o=o,
                     h=h,
                     l=l,
@@ -523,20 +520,31 @@ class RankingScanService:
                             cycle_id=row.id,
                         )
 
-            signals = [
-                item
-                for item in scan_last_bar(
+            overlay = ((self.config.raw or {}).get("strategies") or {}).get(self.config.profile_id) or {}
+            if ribbon_only:
+                signals = scan_ribbon_last_bar(
                     o,
                     h,
                     l,
                     c,
                     tick=tick,
-                    enable_h2l2=enable_h2,
-                    enable_scalp=enable_scalp,
-                    enable_always=enable_always,
+                    params=ribbon_params_from_overlay(overlay),
                 )
-                if not kinds or item.kind in kinds
-            ]
+            else:
+                signals = [
+                    item
+                    for item in scan_last_bar(
+                        o,
+                        h,
+                        l,
+                        c,
+                        tick=tick,
+                        enable_h2l2=enable_h2,
+                        enable_scalp=enable_scalp,
+                        enable_always=enable_always,
+                    )
+                    if not kinds or item.kind in kinds
+                ]
             direction = (self.config.direction or "both").strip().lower()
             if direction in {"long", "long_only"}:
                 signals = [item for item in signals if item.direction == "long"]
@@ -745,6 +753,35 @@ class RankingScanService:
                 and row.inst_id not in banned
             ):
                 await self._retry_unfilled_entry(session, row, price, instrument, D(str(ledger.current_equity)))
+            if cycle.lots:
+                snap = dict(row.config_snapshot_json or {})
+                if is_ribbon_kind(str(snap.get("signal_kind") or "")) and not snap.get("signal_locked_1r"):
+                    try:
+                        entry_px = float(weighted_average_price(cycle.lots))
+                        stop_px = float(snap.get("signal_stop_price") or 0)
+                    except Exception:
+                        entry_px, stop_px = 0.0, 0.0
+                    lock_px = ribbon_lock_stop(
+                        direction=cycle.direction or row.direction or "long",
+                        entry=entry_px,
+                        stop=stop_px,
+                        market=float(price),
+                        mark=float(marks.get(row.inst_id, price)),
+                    )
+                    if lock_px is not None:
+                        snap["signal_stop_price"] = _decimal_text(D(str(lock_px)))
+                        snap["signal_locked_1r"] = True
+                        row.config_snapshot_json = snap
+                        flag_modified(row, "config_snapshot_json")
+                        cycle.config_snapshot = snap
+                        await self._event(
+                            session,
+                            "ribbon_lock_1r",
+                            "触及 +1R，止损上锁",
+                            {"stop": snap["signal_stop_price"]},
+                            inst_id=row.inst_id,
+                            cycle_id=row.id,
+                        )
             intents = self.engine.on_price(
                 cycle,
                 price,
