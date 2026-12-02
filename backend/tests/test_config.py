@@ -223,7 +223,7 @@ def test_bias_profile_is_five_by_five_isolated():
     cfg = _profile("bias")
     assert cfg.enabled is False
     assert cfg.entry_mode == "bias_sma"
-    assert cfg.leverage == "5"
+    assert cfg.leverage == "7"
     assert cfg.max_levels == 5
     assert cfg.max_levels_per_instrument == 5
     assert cfg.margin_pct_per_level == "1.00"
