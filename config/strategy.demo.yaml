@@ -362,6 +362,53 @@ strategies:
     <<: *structure_defaults
     label: 三推反转
     structure_kinds: [wedge_long, wedge_short]
+  # BIAS 网格研究账本：5x、每档 1% 保证金（名义 5%）、同币最多 5 档。
+  # enabled=false，worker 不会开仓。entry_mode=bias_sma 引擎不自动入场。
+  # 回测脚本 backend/scripts/research_bias_dca.py 读这一段。
+  # direction=both：2h BIAS 超卖做多、超买做空。同一币同时只持一侧（dual_hold=false）。
+  # filter_timeframe 留空：日线/8h 均线过滤在 13 个月回测里把阴跌抄底砍掉，收益更差。
+  bias:
+    label: BIAS五档
+    enabled: false
+    direction: both
+    leverage: "5"
+    entry_mode: bias_sma
+    signal_timeframe: 2h
+    universe:
+      - PEPE-USDT-SWAP
+      - AVAX-USDT-SWAP
+      - LINK-USDT-SWAP
+      - DOGE-USDT-SWAP
+      - UNI-USDT-SWAP
+      - SOL-USDT-SWAP
+      - LTC-USDT-SWAP
+      - SUI-USDT-SWAP
+      - ADA-USDT-SWAP
+      - ZEC-USDT-SWAP
+    ranking_limit: 1
+    ranking_skip: 0
+    pullback_pct: "0"
+    pullback_timeout_minutes: 0
+    take_profit_pct: "1.20"
+    trail_pct: "0"
+    stop_loss_pct: "0"
+    stop_loss_after_last_level_pct: "0"
+    wave_gap_pct: "1.50"
+    margin_pct_per_level: "1.00"
+    total_margin_pct: "5.00"
+    max_levels: 5
+    max_levels_per_instrument: 5
+    trail_min_filled_levels: 99
+    time_stop_minutes: 0
+    max_hold_minutes: 0
+    max_instrument_margin_pct: "5"
+    max_total_margin_pct: "20"
+    bias:
+      sma_len: 20
+      threshold: "2.00"
+      compound: true
+      filter_timeframe: ""
+      dual_hold: false
 
 ledger:
   initial_equity_usdt: "1000"

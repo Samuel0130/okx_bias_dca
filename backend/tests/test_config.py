@@ -1,4 +1,5 @@
 import pytest
+import yaml
 
 from app.config.loader import load_strategy_config
 from tests.conftest import ROOT, demo_config
@@ -216,6 +217,28 @@ def test_structure_profiles_use_configured_timeframe_and_universe():
         assert set(cfg.universe) == expected
         assert cfg.entry_mode == "structure_signal"
         assert set(structure_kinds_for(cfg)) == set(kinds)
+
+
+def test_bias_profile_is_five_by_five_isolated():
+    cfg = _profile("bias")
+    assert cfg.enabled is False
+    assert cfg.entry_mode == "bias_sma"
+    assert cfg.leverage == "5"
+    assert cfg.max_levels == 5
+    assert cfg.max_levels_per_instrument == 5
+    assert cfg.margin_pct_per_level == "1.00"
+    assert cfg.wave_gap_pct == "1.50"
+    assert cfg.take_profit_target_net_pct == "1.20"
+    assert cfg.max_instrument_margin_pct == "5"
+    assert cfg.max_total_margin_pct == "20"
+    assert cfg.signal_timeframe == "2h"
+    assert cfg.direction == "both"
+    raw = yaml.safe_load((ROOT / "config" / "strategy.demo.yaml").read_text(encoding="utf-8"))
+    assert raw["strategies"]["bias"]["bias"]["compound"] is True
+    assert "BTC-USDT-SWAP" not in cfg.universe
+    assert "ETH-USDT-SWAP" not in cfg.universe
+    assert "DOGE-USDT-SWAP" in cfg.universe
+    assert _profile("ribbon").leverage == "10"
 
 
 def test_demo_run_exposes_ribbon_only():
