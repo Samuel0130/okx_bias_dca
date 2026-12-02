@@ -230,14 +230,21 @@ def test_bias_profile_is_five_by_five_isolated():
     assert cfg.wave_gap_pct == "1.50"
     assert cfg.take_profit_target_net_pct == "1.20"
     assert cfg.max_instrument_margin_pct == "5"
-    assert cfg.max_total_margin_pct == "20"
+    assert cfg.max_total_margin_pct == "25"
     assert cfg.signal_timeframe == "2h"
     assert cfg.direction == "both"
+    assert cfg.ranking_limit == 5
     raw = yaml.safe_load((ROOT / "config" / "strategy.demo.yaml").read_text(encoding="utf-8"))
     assert raw["strategies"]["bias"]["bias"]["compound"] is True
+    assert cfg.universe == [
+        "SOL-USDT-SWAP",
+        "DOGE-USDT-SWAP",
+        "XRP-USDT-SWAP",
+        "ZEC-USDT-SWAP",
+        "PEPE-USDT-SWAP",
+    ]
     assert "BTC-USDT-SWAP" not in cfg.universe
     assert "ETH-USDT-SWAP" not in cfg.universe
-    assert "DOGE-USDT-SWAP" in cfg.universe
     assert _profile("ribbon").leverage == "10"
 
 

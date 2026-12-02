@@ -32,23 +32,11 @@ OUT = ROOT / "data" / "bias_dca_research.json"
 OUT_SHARED = ROOT / "data" / "bias_dca_shared.json"
 OUT_SLICE = ROOT / "data" / "bias_dca_slice100.json"
 DEFAULT_COINS = (
-    "DOGE",
     "SOL",
+    "DOGE",
     "XRP",
     "ZEC",
     "PEPE",
-    "BNB",
-    "SUI",
-    "LINK",
-    "ADA",
-    "AVAX",
-    "LTC",
-    "BCH",
-    "UNI",
-    "NEAR",
-    "WLD",
-    "HYPE",
-    "ENA",
 )
 FEE = 0.0006
 SLIP = 0.0005

@@ -365,8 +365,9 @@ strategies:
   # BIAS 网格研究账本：7x、每档 1% 保证金（名义 7%）、同币最多 5 档。
   # enabled=false，worker 不会开仓。entry_mode=bias_sma 引擎不自动入场。
   # 回测脚本 backend/scripts/research_bias_dca.py 读这一段。
+  # 币池：每月用上月 OKX USDT 永续成交额（volCcyQuote）排名，去掉 BTC/ETH，取前 5。
+  # 下列 universe 是当前快照（SOL/DOGE/XRP/ZEC/PEPE），上线后应按上月成交额重写。
   # direction=both：2h BIAS 超卖做多、超买做空。同一币同时只持一侧（dual_hold=false）。
-  # filter_timeframe 留空：日线/8h 均线过滤在 13 个月回测里把阴跌抄底砍掉，收益更差。
   bias:
     label: BIAS五档
     enabled: false
@@ -375,17 +376,12 @@ strategies:
     entry_mode: bias_sma
     signal_timeframe: 2h
     universe:
-      - PEPE-USDT-SWAP
-      - AVAX-USDT-SWAP
-      - LINK-USDT-SWAP
-      - DOGE-USDT-SWAP
-      - UNI-USDT-SWAP
       - SOL-USDT-SWAP
-      - LTC-USDT-SWAP
-      - SUI-USDT-SWAP
-      - ADA-USDT-SWAP
+      - DOGE-USDT-SWAP
+      - XRP-USDT-SWAP
       - ZEC-USDT-SWAP
-    ranking_limit: 1
+      - PEPE-USDT-SWAP
+    ranking_limit: 5
     ranking_skip: 0
     pullback_pct: "0"
     pullback_timeout_minutes: 0
@@ -402,7 +398,7 @@ strategies:
     time_stop_minutes: 0
     max_hold_minutes: 0
     max_instrument_margin_pct: "5"
-    max_total_margin_pct: "20"
+    max_total_margin_pct: "25"
     bias:
       sma_len: 20
       threshold: "2.00"
