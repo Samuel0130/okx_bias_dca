@@ -62,6 +62,10 @@ def iso(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, tz=UTC).strftime("%Y-%m-%d %H:%M")
 
 
+def month_key(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, tz=UTC).strftime("%Y-%m")
+
+
 @dataclass(frozen=True)
 class Params:
     name: str
@@ -79,6 +83,9 @@ class Params:
     filter_tf: str
     max_inst_margin: float
     max_total_margin: float
+    persist_bars: int = 0
+    max_hold_bars: int = 0
+    size_equity_cap: float = 0.0
 
 
 def load_bars(coin: str, start_ms: int, end_ms: int, bar: str = "5m") -> tuple[np.ndarray, ...]:
@@ -265,7 +272,10 @@ def simulate(
         if equity <= 1:
             return
         room = max(0.0, equity * 0.95 - used_margin())
-        notional = equity * params.capital_pct if params.compound else initial * params.capital_pct
+        size_eq = equity
+        if params.size_equity_cap > 0:
+            size_eq = min(size_eq, params.size_equity_cap)
+        notional = size_eq * params.capital_pct if params.compound else initial * params.capital_pct
         margin = notional / params.leverage
         if margin > room:
             if room <= equity * 0.01:
@@ -279,6 +289,8 @@ def simulate(
             book["avg"] = fill
             book["qty"] = extra_qty
             book["fills"] = 1
+            book["opened_i"] = None
+            book["extreme_streak"] = 0
         else:
             new_notional = book["qty"] * book["avg"] + extra_qty * fill
             book["qty"] = book["qty"] + extra_qty
@@ -297,6 +309,9 @@ def simulate(
         nonlocal liquidations
         if book["pending"] and book["side"] == 0 and equity > 1:
             open_fill(book, opened[i], book["pending"])
+            if book["side"] != 0:
+                book["opened_i"] = i
+                book["extreme_streak"] = 0
         book["pending"] = 0
         if book["side"] == 0 or book["qty"] <= 0:
             return
@@ -322,6 +337,22 @@ def simulate(
                 close_at(book, tp)
             elif book["side"] < 0 and low[i] <= tp:
                 close_at(book, tp)
+        if book["side"] == 0 or book["qty"] <= 0:
+            return
+        opened_i = book.get("opened_i")
+        if opened_i is not None and i > opened_i:
+            bval = float(bias[i])
+            extreme = (not np.isnan(bval)) and (
+                (book["side"] > 0 and bval <= -params.bias_th)
+                or (book["side"] < 0 and bval >= params.bias_th)
+            )
+            if params.persist_bars > 0:
+                book["extreme_streak"] = book.get("extreme_streak", 0) + 1 if extreme else 0
+                if book["extreme_streak"] >= params.persist_bars:
+                    close_at(book, closed[i])
+                    return
+            if params.max_hold_bars > 0 and i - opened_i >= params.max_hold_bars:
+                close_at(book, closed[i])
 
     n = len(closed)
     for i in range(n):
@@ -388,7 +419,17 @@ def simulate(
 
 
 def _empty_book() -> dict:
-    return {"side": 0, "fills": 0, "avg": 0.0, "qty": 0.0, "last_fill": 0.0, "pending": 0, "score": 0.0}
+    return {
+        "side": 0,
+        "fills": 0,
+        "avg": 0.0,
+        "qty": 0.0,
+        "last_fill": 0.0,
+        "pending": 0,
+        "score": 0.0,
+        "opened_t": 0,
+        "extreme_streak": 0,
+    }
 
 
 def simulate_shared(
@@ -396,6 +437,8 @@ def simulate_shared(
     params: Params,
     initial: float = INITIAL,
     record_curve: bool = False,
+    universe_by_month: dict[str, tuple[str, ...]] | None = None,
+    funding: dict[str, dict[int, float]] | None = None,
 ) -> dict:
     """One shared book. Isolated per coin, shared cash/margin caps."""
     states: dict[str, dict] = {}
@@ -429,11 +472,14 @@ def simulate_shared(
     peak = initial
     max_dd = 0.0
     fees = 0.0
+    funding_pnl = 0.0
+    trade_pnls: list[float] = []
     max_open_coins = 0
     max_open_fills = 0
     blocked_entries = 0
     curve_ts: list[int] = []
     curve_eq: list[float] = []
+    funding_rates = funding or {}
 
     def book_margin(book: dict) -> float:
         if book["qty"] <= 0 or book["side"] == 0:
@@ -454,13 +500,19 @@ def simulate_shared(
             total += book["side"] * (px - book["avg"]) / book["avg"] * (book["qty"] * book["avg"])
         return total
 
+    def size_equity() -> float:
+        if params.size_equity_cap > 0:
+            return min(equity, params.size_equity_cap)
+        return equity
+
     def room_for(book: dict) -> float:
         used = total_margin()
         inst = book_margin(book)
+        sized = size_equity()
         cap = min(
             equity * 0.95 - used,
-            equity * params.max_total_margin - used,
-            equity * params.max_inst_margin - inst,
+            sized * params.max_total_margin - used,
+            sized * params.max_inst_margin - inst,
         )
         return max(0.0, cap)
 
@@ -478,6 +530,7 @@ def simulate_shared(
         fees += fee
         st["pnl"] += pnl
         st["trades"] += 1
+        trade_pnls.append(pnl)
         if pnl > 0:
             st["wins"] += 1
         st["book"] = _empty_book()
@@ -488,7 +541,8 @@ def simulate_shared(
             return False
         book = st["book"]
         room = room_for(book)
-        notional = equity * params.capital_pct if params.compound else initial * params.capital_pct
+        sized = size_equity()
+        notional = sized * params.capital_pct if params.compound else initial * params.capital_pct
         margin = notional / params.leverage
         if margin > room:
             if book["side"] == 0 or room <= equity * 0.002:
@@ -504,6 +558,8 @@ def simulate_shared(
             book["avg"] = fill
             book["qty"] = extra_qty
             book["fills"] = 1
+            book["opened_t"] = 0
+            book["extreme_streak"] = 0
         else:
             new_notional = book["qty"] * book["avg"] + extra_qty * fill
             book["qty"] += extra_qty
@@ -523,7 +579,19 @@ def simulate_shared(
 
     for t in timeline:
         active = coins_at(t)
-        # pending entries at this open, stretched first
+        if funding_rates:
+            for coin in active:
+                st = states[coin]
+                book = st["book"]
+                if book["side"] == 0 or book["qty"] <= 0:
+                    continue
+                rate = funding_rates.get(st["label"], {}).get(t)
+                if rate is None:
+                    continue
+                pay = book["side"] * float(rate) * (book["qty"] * book["avg"])
+                equity -= pay
+                funding_pnl -= pay
+                st["pnl"] -= pay
         pending = []
         for coin in active:
             st = states[coin]
@@ -537,6 +605,8 @@ def simulate_shared(
             if open_fill(st, float(st["o"][i]), side):
                 if st["book"]["side"] != 0:
                     st["book"]["pending"] = 0
+                    st["book"]["opened_t"] = t
+                    st["book"]["extreme_streak"] = 0
             else:
                 st["skipped"] += 1
 
@@ -592,14 +662,39 @@ def simulate_shared(
                 close_at(st, tp)
             elif book["side"] < 0 and float(st["l"][i]) <= tp:
                 close_at(st, tp)
+            if book["side"] == 0 or book["qty"] <= 0:
+                continue
+            opened_t = int(book.get("opened_t") or 0)
+            if opened_t and opened_t < t:
+                bval = float(st["bias"][i])
+                extreme = (not np.isnan(bval)) and (
+                    (book["side"] > 0 and bval <= -params.bias_th)
+                    or (book["side"] < 0 and bval >= params.bias_th)
+                )
+                if params.persist_bars > 0:
+                    book["extreme_streak"] = (
+                        int(book.get("extreme_streak") or 0) + 1 if extreme else 0
+                    )
+                    if book["extreme_streak"] >= params.persist_bars:
+                        close_at(st, float(st["c"][i]))
+                        continue
+                if params.max_hold_bars > 0:
+                    held = (t - opened_t) // bar_ms
+                    if held >= params.max_hold_bars:
+                        close_at(st, float(st["c"][i]))
 
         if t != timeline[-1]:
             ranked = []
+            allowed = None
+            if universe_by_month is not None:
+                allowed = set(universe_by_month.get(month_key(t), ()))
             for coin in active:
                 st = states[coin]
                 book = st["book"]
                 i = st["index"][t]
                 b = float(st["bias"][i])
+                if allowed is not None and st["label"] not in allowed:
+                    continue
                 if book["side"] != 0 or np.isnan(b):
                     continue
                 long_sig = params.always_in or b <= -params.bias_th
@@ -643,6 +738,15 @@ def simulate_shared(
     trades = sum(st["trades"] for st in states.values())
     wins = sum(st["wins"] for st in states.values())
     liqs = sum(st["liqs"] for st in states.values())
+    win_pnls = [x for x in trade_pnls if x > 0]
+    loss_pnls = [x for x in trade_pnls if x <= 0]
+    win_pnl = float(sum(win_pnls))
+    loss_pnl = float(sum(loss_pnls))
+    avg_win = win_pnl / len(win_pnls) if win_pnls else 0.0
+    avg_loss = abs(loss_pnl) / len(loss_pnls) if loss_pnls else 0.0
+    profit_factor = (win_pnl / abs(loss_pnl)) if loss_pnl < 0 else (99.0 if win_pnls else 0.0)
+    payoff = (avg_win / avg_loss) if avg_loss > 0 else 0.0
+    expectancy = (float(sum(trade_pnls)) / trades) if trades else 0.0
     grouped: dict[str, dict] = {}
     for st in states.values():
         label = st["label"]
@@ -674,11 +778,20 @@ def simulate_shared(
         "trades": trades,
         "wins": wins,
         "winRate": round((wins / trades * 100) if trades else 0.0, 1),
+        "losses": len(loss_pnls),
+        "winPnl": round(win_pnl, 2),
+        "lossPnl": round(loss_pnl, 2),
+        "avgWin": round(avg_win, 4),
+        "avgLoss": round(avg_loss, 4),
+        "payoff": round(payoff, 4),
+        "profitFactor": round(profit_factor, 4),
+        "expectancy": round(expectancy, 4),
         "liquidations": liqs,
         "fees": round(fees, 2),
         "maxOpenCoins": max_open_coins,
         "maxOpenFills": max_open_fills,
         "blockedEntries": blocked_entries,
+        "fundingPnl": round(funding_pnl, 2),
         "bars": len(timeline),
         "start": iso(timeline[0]),
         "end": iso(timeline[-1]),
@@ -718,6 +831,9 @@ def params_from_yaml() -> Params:
         filter_tf=str(nested.get("filter_timeframe", "") or ""),
         max_inst_margin=float(overlay.get("max_instrument_margin_pct", 5)) / 100.0,
         max_total_margin=float(overlay.get("max_total_margin_pct", 20)) / 100.0,
+        persist_bars=int(nested.get("persist_bars", 0) or 0),
+        max_hold_bars=0,
+        size_equity_cap=0.0,
     )
 
 
