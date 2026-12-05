@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Any
 from urllib.parse import urlencode
 
@@ -24,12 +25,47 @@ _BAR = {
     "1D": "1d",
     "1d": "1d",
 }
+_BAR_MS = {
+    "1m": 60_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "1h": 3_600_000,
+    "2h": 7_200_000,
+    "4h": 14_400_000,
+    "1d": 86_400_000,
+}
 
 
 def _s(value: Any, default: str = "0") -> str:
     if value is None or value == "":
         return default
     return str(value)
+
+
+def _candles_to_okx(rows: list[dict[str, Any]] | None, interval: str, *, now_ms: int | None = None) -> list[list[str]]:
+    """Gate 返回旧→新且每根都像已收盘。OKX 形状是新→旧，未走完的 K 标记 confirm=0。"""
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    interval_ms = _BAR_MS.get(interval, _BAR_MS["2h"])
+    candles: list[list[str]] = []
+    for row in rows or []:
+        ts = int(row.get("t") or 0) * 1000
+        vol = _s(row.get("v") or row.get("sum"))
+        confirm = "0" if ts + interval_ms > now else "1"
+        candles.append(
+            [
+                str(ts),
+                _s(row.get("o")),
+                _s(row.get("h")),
+                _s(row.get("l")),
+                _s(row.get("c")),
+                vol,
+                vol,
+                _s(row.get("sum"), vol),
+                confirm,
+            ]
+        )
+    candles.sort(key=lambda item: int(item[0]), reverse=True)
+    return candles
 
 
 def _positive_s(value: Any, default: str) -> str:
@@ -175,24 +211,7 @@ class GateFuturesClient(ExchangeClient):
             "/api/v4/futures/usdt/candlesticks",
             params={"contract": to_gate_contract(inst_id), "interval": interval, "limit": str(limit)},
         )
-        candles: list[list[str]] = []
-        for row in rows or []:
-            ts = int(row.get("t") or 0) * 1000
-            vol = _s(row.get("v") or row.get("sum"))
-            candles.append(
-                [
-                    str(ts),
-                    _s(row.get("o")),
-                    _s(row.get("h")),
-                    _s(row.get("l")),
-                    _s(row.get("c")),
-                    vol,
-                    vol,
-                    _s(row.get("sum"), vol),
-                    "1",
-                ]
-            )
-        return candles
+        return _candles_to_okx(rows, interval)
 
     async def get_mark_prices(self, inst_type: str) -> list[dict[str, Any]]:
         tickers = await self.get_tickers(inst_type)

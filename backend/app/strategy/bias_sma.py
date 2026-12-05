@@ -68,6 +68,7 @@ def same_side_extreme(direction: str, bias_pct: float, threshold: float) -> bool
 
 
 def last_confirmed_bar_ts(rows: list) -> int:
+    best = 0
     for row in rows or []:
         if not row:
             continue
@@ -75,10 +76,12 @@ def last_confirmed_bar_ts(rows: list) -> int:
         if confirm == "0":
             continue
         try:
-            return int(row[0])
+            ts = int(row[0])
         except (TypeError, ValueError):
             continue
-    return 0
+        if ts > best:
+            best = ts
+    return best
 
 
 def step_persist_exit(

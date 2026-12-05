@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 from app.core.decimal_utils import D
 from app.exchange.errors import OkxApiError
-from app.exchange.gate import GateFuturesClient, _order_to_okx, _positive_s
+from app.exchange.gate import GateFuturesClient, _candles_to_okx, _order_to_okx, _positive_s
 from app.exchange.gate_sign import rest_sign
 from app.exchange.symbols import from_gate_contract, from_gate_text, gate_client_text, to_gate_contract
 from app.strategy.engine import _spec_from_instrument
@@ -82,6 +82,19 @@ def test_open_order_payload_omits_reduce_only():
     assert payload["size"] == 1
     assert "reduce_only" not in payload
     assert "auto_size" not in payload
+
+
+def test_gate_candles_newest_first_and_unclosed_unconfirmed():
+    rows = [
+        {"t": 1000, "o": "1", "h": "1", "l": "1", "c": "1", "v": "1", "sum": "1"},
+        {"t": 2000, "o": "2", "h": "2", "l": "2", "c": "2", "v": "1", "sum": "1"},
+        {"t": 3000, "o": "3", "h": "3", "l": "3", "c": "3", "v": "1", "sum": "1"},
+    ]
+    out = _candles_to_okx(rows, "1m", now_ms=3000 * 1000 + 10_000)
+    assert [int(row[0]) for row in out] == [3_000_000, 2_000_000, 1_000_000]
+    assert out[0][8] == "0"
+    assert out[1][8] == "1"
+    assert out[2][8] == "1"
 
 
 def test_reduce_only_short_close_maps_acc_fill_and_pos_side():

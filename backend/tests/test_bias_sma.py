@@ -175,3 +175,12 @@ def test_last_confirmed_bar_skips_unconfirmed():
         ["100", "1", "1", "1", "1", "0", "0", "0", "1"],
     ]
     assert last_confirmed_bar_ts(rows) == 100
+
+
+def test_last_confirmed_bar_uses_newest_when_oldest_first():
+    rows = [
+        ["100", "1", "1", "1", "1", "0", "0", "0", "1"],
+        ["200", "1", "1", "1", "1", "0", "0", "0", "1"],
+        ["300", "1", "1", "1", "1", "0", "0", "0", "0"],
+    ]
+    assert last_confirmed_bar_ts(rows) == 200
