@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 from app.core.decimal_utils import D
 from app.exchange.errors import OkxApiError
-from app.exchange.gate import GateFuturesClient, _positive_s
+from app.exchange.gate import GateFuturesClient, _order_to_okx, _positive_s
 from app.exchange.gate_sign import rest_sign
 from app.exchange.symbols import from_gate_contract, from_gate_text, gate_client_text, to_gate_contract
 from app.strategy.engine import _spec_from_instrument
@@ -82,6 +82,29 @@ def test_open_order_payload_omits_reduce_only():
     assert payload["size"] == 1
     assert "reduce_only" not in payload
     assert "auto_size" not in payload
+
+
+def test_reduce_only_short_close_maps_acc_fill_and_pos_side():
+    mapped = _order_to_okx(
+        {
+            "id": "1",
+            "text": "t-WDCAC3613CTPCLOSE01",
+            "contract": "ZEC_USDT",
+            "size": 6,
+            "left": 0,
+            "status": "finished",
+            "finish_as": "ioc",
+            "fill_price": "866.6",
+            "is_reduce_only": True,
+            "leverage": "0",
+        },
+        "ZEC-USDT-SWAP",
+    )
+    assert mapped["state"] == "filled"
+    assert mapped["accFillSz"] == "6"
+    assert mapped["avgPx"] == "866.6"
+    assert mapped["side"] == "buy"
+    assert mapped["posSide"] == "short"
 
 
 def test_invalid_argument_auto_size_is_not_retryable():

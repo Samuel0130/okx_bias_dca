@@ -1021,9 +1021,16 @@ async def rebuild_cycle_from_open_orders(session: AsyncSession, cycle: StrategyC
     close_filled = await _cycle_close_filled_qty(session, cycle.id)
     if close_filled > ZERO:
         open_filled = await _cycle_open_filled_qty(session, cycle.id)
+        booked_close = await _cycle_close_booked_qty(session, cycle.id)
         inst = await session.get(InstrumentMetadata, cycle.inst_id)
         local = _snap_position_qty(D(str(cycle.position_contracts or "0")), inst)
+        covered = (
+            (open_filled > ZERO and booked_close + MIN_POSITION_EPSILON >= open_filled)
+            or (local > ZERO and booked_close + MIN_POSITION_EPSILON >= local and close_filled >= local)
+        )
         if close_filled >= open_filled and local <= ZERO:
+            covered = True
+        if covered:
             cycle.position_contracts = ZERO
             cycle.status = CycleStatus.CLOSED.value
             if not cycle.close_reason:
@@ -1079,6 +1086,22 @@ async def _cycle_close_filled_qty(session: AsyncSession, cycle_id: str) -> Decim
         )
     ).all()
     return sum((D(str(o.filled_sz or "0")) for o in orders), ZERO)
+
+
+async def _cycle_close_booked_qty(session: AsyncSession, cycle_id: str) -> Decimal:
+    orders = (
+        await session.scalars(
+            select(Order).where(
+                Order.cycle_id == cycle_id,
+                Order.action.in_(["CLOSE", "TP"]),
+            )
+        )
+    ).all()
+    ids = [order.id for order in orders]
+    if not ids:
+        return ZERO
+    fills = (await session.scalars(select(Fill).where(Fill.order_id.in_(ids)))).all()
+    return sum((D(str(f.size or "0")) for f in fills), ZERO)
 
 
 async def _inflight_close_qty(
@@ -1153,6 +1176,8 @@ async def apply_close_order_from_exchange(
         return False
     state = map_okx_state(str(remote.get("state") or ""))
     acc = D(remote.get("accFillSz") or "0")
+    if acc <= ZERO and state == "FILLED":
+        acc = D(remote.get("sz") or order.target_sz or "0")
     if remote.get("ordId"):
         order.exchange_order_id = str(remote.get("ordId"))
     if state:
@@ -1582,12 +1607,13 @@ async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
             ledger.realized_pnl = D(str(ledger.realized_pnl)) + booked_pnl
             ledger.total_fee = D(str(ledger.total_fee)) + booked_fee
             _recompute_ledger_equity(ledger)
-        # 订单完全成交后，若本地仍剩仓位，说明平仓量不足（例如 DCA 期间加仓），保持 OPEN 继续盯。
-        if order.status == "FILLED" and D(str(cycle.position_contracts)) <= ZERO:
+        # 本地仓已经扣完就关周期。不要等订单状态变成 FILLED：Gate 快照经常缺
+        # accFillSz，订单会停在 PARTIALLY_FILLED，后面 DCA 会把已平档位加回来。
+        if D(str(cycle.position_contracts)) <= ZERO:
             cycle.position_contracts = ZERO
             cycle.status = CycleStatus.CLOSED.value
             cycle.close_reason = _close_reason_for_order(order, cycle.close_reason)
             cycle.closed_at = fill.fill_time
-        elif D(str(cycle.position_contracts)) > ZERO:
+        else:
             cycle.status = CycleStatus.OPEN.value
             cycle.closed_at = None

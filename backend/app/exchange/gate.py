@@ -428,20 +428,40 @@ def _gate_state(row: dict[str, Any]) -> str:
     return "filled" if status == "finished" else "live"
 
 
+def _order_filled_size(row: dict[str, Any], size: float) -> float:
+    left = abs(float(row.get("left") or 0))
+    filled = abs(size) - left
+    if filled > 0:
+        return filled
+    if str(row.get("status") or "") == "finished" and _gate_state(row) == "filled":
+        return abs(size)
+    return 0.0
+
+
+def _order_pos_side(row: dict[str, Any], size: float) -> str:
+    auto = str(row.get("auto_size") or "")
+    reduce_only = bool(row.get("is_reduce_only") or row.get("reduce_only"))
+    if auto == "close_short" or (reduce_only and size > 0):
+        return "short"
+    if auto == "close_long" or (reduce_only and size < 0):
+        return "long"
+    return "short" if size < 0 else "long"
+
+
 def _order_to_okx(row: dict[str, Any], inst_id: str) -> dict[str, Any]:
     size = float(row.get("size") or 0)
-    pos_side = "short" if size < 0 or str(row.get("auto_size") or "") == "close_short" else "long"
-    if str(row.get("auto_size") or "") == "close_long":
-        pos_side = "long"
-    side = "sell" if size < 0 else "buy"
+    filled = _order_filled_size(row, size)
+    fill_px = row.get("fill_price") or row.get("fillPrice")
     return {
         "instId": inst_id or from_gate_contract(str(row.get("contract") or "")),
         "ordId": _s(row.get("id"), ""),
         "clOrdId": from_gate_text(str(row.get("text") or "")),
-        "sz": str(abs(int(size))),
+        "sz": str(abs(int(round(size)))),
         "px": _s(row.get("price")),
-        "side": side,
-        "posSide": pos_side,
+        "accFillSz": str(int(round(filled))),
+        "avgPx": _s(fill_px, ""),
+        "side": "sell" if size < 0 else "buy",
+        "posSide": _order_pos_side(row, size),
         "tdMode": "cross" if _s(row.get("leverage")) in {"0", ""} else "isolated",
         "state": _gate_state(row),
         "sCode": "0",
