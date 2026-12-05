@@ -103,10 +103,10 @@ pytest
 
 ```bash
 # 在 backend/ 目录下，.venv 已激活
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8010
 ```
 
-验证：浏览器打开 `http://127.0.0.1:8000/api/v1/health`，返回 `{"status":"ok"}` 就对了。
+验证：浏览器打开 `http://127.0.0.1:8010/api/v1/health`，返回 `{"status":"ok"}` 就对了。本机 API 固定 8010，避开 strategy30 常用的 8000。
 
 ---
 
@@ -140,7 +140,7 @@ npm run dev
 
 | 终端 | 命令 | 地址 |
 |------|------|------|
-| API | `cd backend && python -m uvicorn app.main:app --host 127.0.0.1 --port 8000` | http://127.0.0.1:8000 |
+| API | `cd backend && python -m uvicorn app.main:app --host 127.0.0.1 --port 8010` | http://127.0.0.1:8010 |
 | Worker | `cd backend && python -m app.worker` | — |
 | 前端 | `cd frontend && npm run dev` | http://127.0.0.1:3000 |
 
@@ -171,7 +171,7 @@ python scripts/flatten_demo.py
 → `EXECUTION_PHASE=demo_order` 但 `OKX_API_KEY` 是空的。改成 `signal_only` 或填上真实模拟盘 Key。
 
 **前端白屏 / `无法连接后端`**
-→ 确认 API 在 `127.0.0.1:8000` 跑着（不是 `localhost:8000`，两者在某些系统上不等价）。
+→ 确认 API 在 `127.0.0.1:8010` 跑着（不是 `localhost:8010`，两者在某些系统上不等价）。
 
 ---
 
@@ -185,7 +185,7 @@ docker compose up --build
 ```
 
 - 前端：http://localhost:3000
-- 后端：http://localhost:8000/api/v1/health
+- 后端：http://localhost:8010/api/v1/health
 
 停止：
 

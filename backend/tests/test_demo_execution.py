@@ -767,3 +767,45 @@ async def test_close_cycle_uses_new_cl_ord_id_after_rejected():
         rows = (await session.scalars(select(Order).where(Order.action == "CLOSE"))).all()
         assert len(rows) == 2
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_close_cycle_reuses_failed_cl_ord_id_after_99_attempts():
+    from sqlalchemy import select
+
+    from app.execution.client_order_id import make_cl_ord_id
+    from app.execution.demo_executor import DemoExecutor
+    from app.models.tables import Base, Order
+    from tests.conftest import demo_config
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        cycle = await _close_cycle_fixture(session, position="292.9")
+        for attempt in range(1, 100):
+            session.add(
+                Order(
+                    cycle_id=cycle.id,
+                    inst_id=cycle.inst_id,
+                    client_order_id=make_cl_ord_id(cycle.short_id, "MH", "CLOSE", attempt),
+                    side="sell",
+                    action="CLOSE",
+                    status="FAILED",
+                    target_sz=D("292.9"),
+                    updated_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+                )
+            )
+        await session.flush()
+        client = _FakeCloseClient()
+        executor = DemoExecutor(client, demo_config())
+        now_ms = int(time.time() * 1000)
+        quote = QuoteGuard(last=D("0.05"), bid=D("0.049"), ask=D("0.051"), ts_ms=now_ms, trigger_price=D("0.05"))
+        order = await executor.close_cycle(session, cycle, D("292.9"), quote, close_reason="max_hold")
+        assert order is not None
+        assert order.client_order_id == make_cl_ord_id(cycle.short_id, "MH", "CLOSE", 1)
+        assert order.status == "SUBMITTED"
+        rows = (await session.scalars(select(Order).where(Order.action == "CLOSE"))).all()
+        assert len(rows) == 99
+    await engine.dispose()

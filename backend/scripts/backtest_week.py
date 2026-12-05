@@ -3,6 +3,7 @@
 涨幅榜只用已收盘的 15m K 线重建 24h 涨幅和成交额。
 扫描发生在 15m 收盘后；开平仓成交价用随后 1m 的开盘/触及价，不用当根未走完的数据。
 K 线内部做多路径：先低后高，避免同一根里先用到未来的高点再决定止损。
+信号（回踩触价、止损、移动止损、到期）本根只确认，下一根 1m 才允许成交。
 """
 from __future__ import annotations
 
@@ -26,6 +27,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.config.loader import STRATEGY_PROFILES, load_strategy_config
+
+# 涨幅榜九套（不含结构手册）。
+RANKING_PROFILES = (
+    "short",
+    "wave",
+    "pullback",
+    "scalp_a",
+    "scalp_b",
+    "scalp_c",
+    "short_fade",
+    "wave_fade",
+    "pullback_fade",
+)
 from app.core.decimal_utils import D, ONE, ZERO, pct_to_ratio
 from app.ranking.engine import (
     RankingCandidate,
@@ -57,12 +71,14 @@ CONFIG = Path(r"C:/Users/jinto/Desktop/okx_dca/config/strategy.demo.yaml")
 MIN_QUOTE = D("2000000")
 MAX_ABS_CHG = D("200")
 # 市价成交的固定不利滑点（%）。0 = 关闭。与线上「最多允许多偏」的闸门分开。
-SLIPPAGE_PCT = D(os.environ.get("BACKTEST_SLIPPAGE_PCT", "3"))
+# 旧默认 3 会直接吃掉 1.5% 止盈，回测胜率会被滑点打成 0；改为接近 taker 冲击的 0.05%。
+SLIPPAGE_PCT = D(os.environ.get("BACKTEST_SLIPPAGE_PCT", "0.05"))
 # 限价：low 严格低于挂单价时，按该概率判定排队成交（1=旧行为≈100%触价成交）。
 LIMIT_FILL_PROB = D(os.environ.get("BACKTEST_LIMIT_FILL_PROB", "1"))
 # 市价：价格触达触发价时，按该概率判定能成交（模拟 WS 延迟、闸门拦截、吃单失败等）。
 TOUCH_FILL_PROB = D(os.environ.get("BACKTEST_TOUCH_FILL_PROB", "1"))
 BAR_15 = 15 * 60 * 1000
+BAR_5 = 5 * 60 * 1000
 BAR_1 = 60 * 1000
 LIQ_PCT = D("10")  # 10x 逐仓大约 10% 穿仓
 HOLD_RANK_N = 50
@@ -166,9 +182,22 @@ def candle_path(bar: str, inst_id: str) -> Path:
     return folder / f"{inst_id.replace('/', '-')}.json"
 
 
+def bar_duration_ms(bar: str) -> int:
+    """Return the exact duration used for history pagination and coverage."""
+    value = {"1m": BAR_1, "5m": BAR_5, "15m": BAR_15}.get(bar)
+    if value is None:
+        raise ValueError(f"unsupported candle interval: {bar}")
+    return value
+
+
 def fetch_history(inst_id: str, bar: str, start_ms: int, end_ms: int) -> list[list[str]]:
     path = candle_path(bar, inst_id)
-    bar_ms = BAR_1 if bar == "1m" else BAR_15
+    # OKX supports several history-candle granularities.  Treating every
+    # non-1m bar as 15m silently truncated 5m downloads at the page guard
+    # (roughly 8,300 rows for a multi-month request), leaving the beginning
+    # of the requested window unavailable.  Keep the interval explicit so
+    # pagination and cache coverage checks use the actual bar size.
+    bar_ms = bar_duration_ms(bar)
     expected = max(1, (end_ms - start_ms) // bar_ms)
     cached: list[list[str]] = []
     if path.exists():
@@ -378,6 +407,7 @@ class LedgerSim:
     pending_entry: dict[str, Intent] = field(default_factory=dict)
     pending_close: dict[str, Intent] = field(default_factory=dict)
     cycle_outcomes: dict[str, str] = field(default_factory=dict)
+    last_cycle_closed_ms: dict[str, int] = field(default_factory=dict)
 
 
 def spec_unit(inst: dict) -> Decimal:
@@ -719,6 +749,14 @@ class WeekBacktest:
         return eq
 
     def apply_ranking(self, ledger: LedgerSim, entry: list, hold: list, all_ranked: list, last_px: dict[str, Decimal]) -> None:
+        cooldown_ms = max(0, int(ledger.config.reentry_cooldown_minutes or 0)) * 60 * 1000
+        if cooldown_ms:
+            entry = [
+                item
+                for item in entry
+                if self.scan_ms - ledger.last_cycle_closed_ms.get(item.inst_id, -cooldown_ms)
+                >= cooldown_ms
+            ]
         active = [c for c in ledger.cycles if c.status != CycleStatus.CLOSED]
         raw_hold_ids = {item.inst_id for item in all_ranked[: max(ledger.config.ranking_hold_limit, ledger.config.ranking_limit)]}
         intents = ledger.engine.on_ranking(
@@ -771,6 +809,7 @@ class WeekBacktest:
                 reason = str(intent.payload.get("reason_code") or "pullback_timeout")
                 ledger.cycle_outcomes[cycle.cycle_id] = reason
                 cycle.status = CycleStatus.CLOSED
+                ledger.last_cycle_closed_ms[cycle.inst_id] = self.scan_ms
             return
         if intent.kind == IntentKind.CLOSE_CYCLE:
             ledger.pending_close[intent.payload["cycle_id"]] = intent
@@ -800,7 +839,15 @@ class WeekBacktest:
                 return cycle
         return None
 
-    def execute_pending(self, ledger: LedgerSim, inst_id: str, px: Decimal, ts: int) -> None:
+    def execute_pending(
+        self,
+        ledger: LedgerSim,
+        inst_id: str,
+        opened: Decimal,
+        low: Decimal,
+        ts: int,
+    ) -> None:
+        """上一根确认的信号，在本根才尝试成交（更接近实盘）。"""
         for cycle_id, intent in list(ledger.pending_close.items()):
             cycle = self._cycle(ledger, cycle_id)
             if cycle is None or cycle.inst_id != inst_id:
@@ -808,7 +855,21 @@ class WeekBacktest:
             if cycle.status == CycleStatus.CLOSED:
                 ledger.pending_close.pop(cycle_id, None)
                 continue
-            self._close(ledger, cycle, px, ts, str(intent.payload.get("close_reason") or "dropped_from_ranking"))
+            # 市价止损/到期：下一根开盘成交；若开盘已跳空穿过止损价，按更差的开盘价出。
+            stop = D(
+                intent.payload.get("stop_loss_price")
+                or intent.payload.get("trail_stop_price")
+                or intent.payload.get("market_price")
+                or str(opened)
+            )
+            fill = fill_px_for_sell(opened, low, stop)
+            self._close(
+                ledger,
+                cycle,
+                fill if fill is not None else opened,
+                ts,
+                str(intent.payload.get("close_reason") or "dropped_from_ranking"),
+            )
             ledger.pending_close.pop(cycle_id, None)
         for cycle_id, intent in list(ledger.pending_entry.items()):
             cycle = self._cycle(ledger, cycle_id)
@@ -822,21 +883,47 @@ class WeekBacktest:
             if contracts <= ZERO or intent.payload.get("rejected"):
                 ledger.pending_entry.pop(cycle_id, None)
                 continue
-            fill_px = px
-            if ledger.config.entry_order_type != "limit":
-                target = D(
-                    intent.payload.get("target_price")
-                    or intent.payload.get("anchor_price")
-                    or str(px)
+            target = D(
+                intent.payload.get("target_price")
+                or intent.payload.get("anchor_price")
+                or str(opened)
+            )
+            # 回踩触价后的市价单：下一根开盘直接成交（不必再触价）。
+            # 限价单：本根仍需开盘/低点满足挂单价。
+            if ledger.config.entry_order_type == "limit":
+                hit = self._entry_fill(
+                    ledger, opened, low, target, inst_id=inst_id, ts=ts
                 )
-                if not within_entry_gate(
-                    px, target, D(ledger.config.max_slippage_pct)
-                ):
-                    # 与线上 order_blocked 相同：本根不成交，下根再试。
+                if hit is None:
                     continue
-                fill_px = adverse_buy(px)
-            self._fill(ledger, cycle, level, contracts, fill_px, ts)
+                fill_px, maker = hit
+                self._fill(ledger, cycle, level, contracts, fill_px, ts, maker)
+            else:
+                if not within_entry_gate(
+                    opened, target, D(ledger.config.max_slippage_pct)
+                ):
+                    continue
+                self._fill(ledger, cycle, level, contracts, adverse_buy(opened), ts)
             ledger.pending_entry.pop(cycle_id, None)
+
+    def _defer_close(self, ledger: LedgerSim, intent: Intent) -> None:
+        cycle_id = str(intent.payload.get("cycle_id") or "")
+        if cycle_id:
+            ledger.pending_close[cycle_id] = intent
+
+    def _defer_entry(self, ledger: LedgerSim, intent: Intent) -> None:
+        """本根只确认信号，下一根再成交。"""
+        payload = dict(intent.payload)
+        payload["touch_required"] = True
+        cycle_id = str(payload.get("cycle_id") or "")
+        if not cycle_id:
+            return
+        ledger.pending_entry[cycle_id] = Intent(
+            intent.kind,
+            intent.inst_id,
+            intent.reason,
+            payload,
+        )
 
     def _entry_fill(
         self,
@@ -925,6 +1012,7 @@ class WeekBacktest:
         cycle.status = CycleStatus.CLOSED
         cycle.lots = []
         ledger.cycle_outcomes[cycle.cycle_id] = reason
+        ledger.last_cycle_closed_ms[cycle.inst_id] = ts
         if reason == "exchange_forced_close":
             ledger.banned.add(cycle.inst_id)
         ledger.pending_entry.pop(cycle.cycle_id, None)
@@ -942,7 +1030,7 @@ class WeekBacktest:
                 self._close(ledger, cycle, crush, ts, "exchange_forced_close")
             return
         o, h, l, c = mirrored
-        self.execute_pending(ledger, inst_id, o, ts)
+        self.execute_pending(ledger, inst_id, o, l, ts)
         cycle = self._active_cycle(ledger, inst_id)
         if cycle is None:
             return
@@ -968,20 +1056,24 @@ class WeekBacktest:
             closed = False
             for intent in intents:
                 if intent.kind == IntentKind.CLOSE_CYCLE:
-                    stop = D(
-                        intent.payload.get("stop_loss_price")
-                        or intent.payload.get("trail_stop_price")
-                        or intent.payload.get("market_price")
-                        or str(px)
-                    )
-                    fill = fill_px_for_sell(o, l, stop) if cycle.lots else px
-                    self._close(
-                        ledger,
-                        cycle,
-                        fill if fill is not None else px,
-                        ts,
-                        str(intent.payload.get("close_reason") or "stop_loss"),
-                    )
+                    # 强平仍当根处理；策略止损/止盈本根只挂起，下根成交。
+                    if intent.payload.get("close_reason") == "exchange_forced_close":
+                        stop = D(
+                            intent.payload.get("stop_loss_price")
+                            or intent.payload.get("trail_stop_price")
+                            or intent.payload.get("market_price")
+                            or str(px)
+                        )
+                        fill = fill_px_for_sell(o, l, stop) if cycle.lots else px
+                        self._close(
+                            ledger,
+                            cycle,
+                            fill if fill is not None else px,
+                            ts,
+                            "exchange_forced_close",
+                        )
+                    else:
+                        self._defer_close(ledger, intent)
                     closed = True
                     break
                 if intent.kind == IntentKind.DROP_WATCH:
@@ -991,16 +1083,7 @@ class WeekBacktest:
                 if intent.kind == IntentKind.UPDATE_TRAIL:
                     self._queue_or_apply(ledger, intent)
                 if intent.kind == IntentKind.FILL_LEVEL:
-                    target = D(intent.payload.get("target_price") or str(px))
-                    hit = self._entry_fill(ledger, o, l, target, inst_id=inst_id, ts=ts)
-                    if hit is None:
-                        continue
-                    buy, maker = hit
-                    contracts = D(intent.payload.get("contracts") or "0")
-                    if contracts > ZERO and not intent.payload.get("rejected"):
-                        self._fill(
-                            ledger, cycle, int(intent.payload["level"]), contracts, buy, ts, maker
-                        )
+                    self._defer_entry(ledger, intent)
             if closed:
                 return
         if cycle.status == CycleStatus.CLOSED or not cycle.lots:
@@ -1012,14 +1095,7 @@ class WeekBacktest:
                         self._queue_or_apply(ledger, intent)
                         return
                     if intent.kind == IntentKind.FILL_LEVEL:
-                        target = D(intent.payload.get("target_price") or str(l))
-                        hit = self._entry_fill(ledger, o, l, target, inst_id=inst_id, ts=ts)
-                        if hit is None:
-                            continue
-                        buy, maker = hit
-                        contracts = D(intent.payload.get("contracts") or "0")
-                        if contracts > ZERO and not intent.payload.get("rejected"):
-                            self._fill(ledger, cycle, 1, contracts, buy, ts, maker)
+                        self._defer_entry(ledger, intent)
             return
         equity = ledger.equity0 + ledger.realized
         trail_intents = ledger.engine.on_price(cycle, h, h, inst, equity, now=now)
@@ -1027,16 +1103,13 @@ class WeekBacktest:
             if intent.kind == IntentKind.UPDATE_TRAIL:
                 self._queue_or_apply(ledger, intent)
             if intent.kind == IntentKind.CLOSE_CYCLE:
-                stop = D(intent.payload.get("trail_stop_price") or intent.payload.get("market_price") or str(h))
-                fill = fill_px_for_sell(o, l, stop)
-                if fill is not None:
-                    self._close(ledger, cycle, fill, ts, str(intent.payload.get("close_reason") or "trail_stop"))
-                    return
+                self._defer_close(ledger, intent)
+                return
         if cycle.status != CycleStatus.CLOSED:
             timed = ledger.engine.on_price(cycle, c, c, inst, equity, now=now)
             for intent in timed:
                 if intent.kind == IntentKind.CLOSE_CYCLE:
-                    self._close(ledger, cycle, c, ts + BAR_1, str(intent.payload.get("close_reason") or "time_stop"))
+                    self._defer_close(ledger, intent)
                     return
                 if intent.kind == IntentKind.UPDATE_TRAIL:
                     self._queue_or_apply(ledger, intent)
@@ -1194,8 +1267,10 @@ class WeekBacktest:
             "notes": [
                 "涨幅榜用已收盘 15m 的 close / 24h 前 close，成交额用过去 96 根 volCcy×最新价。",
                 "15m 收盘后才开仓，成交价用随后 1m 开盘或触及价，不用当根未收盘数据。",
+                "回踩触价、止损、移动止损、到期：本根只确认信号，下一根 1m 才成交。",
                 "K 线内做多先看低点再看高点。",
                 "开平仓按配置扣 taker/maker 手续费；不含资金费（funding）。",
+                "可配置 24h 涨幅入场区间与同币再入场冷却；只影响新周期，不影响持仓退出。",
                 f"入场过滤：估算成交额≥{MIN_QUOTE} USDT，且 |24h涨跌幅|≤{MAX_ABS_CHG}%。",
                 f"市价开平仓另加固定不利滑点 {SLIPPAGE_PCT}%；"
                 "相对触发价偏离超过策略 max_slippage_pct 则本根不成交（对齐线上闸门）。",
@@ -1240,20 +1315,33 @@ def resolve_window(end_text: str | None, days: float) -> tuple[int, int]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="三策略一周回测")
+    parser = argparse.ArgumentParser(description="涨幅榜策略回测")
     parser.add_argument("--end", help="窗口结束时间 UTC，格式 '2026-08-21 18:15'")
     parser.add_argument("--days", type=float, default=7.0)
+    parser.add_argument(
+        "--profiles",
+        default="ranking",
+        help="ranking=涨幅榜九套；all=全部；或逗号分隔 profile 名",
+    )
     args = parser.parse_args()
     start, end = resolve_window(args.end, args.days)
     market = load_market(start, end)
-    bt = WeekBacktest(market)
+    if args.profiles.strip() == "ranking":
+        names = RANKING_PROFILES
+    elif args.profiles.strip() == "all":
+        names = STRATEGY_PROFILES
+    else:
+        names = tuple(p.strip() for p in args.profiles.split(",") if p.strip())
+    configs = {name: load_strategy_config(CONFIG, name) for name in names}
+    bt = WeekBacktest(market, configs=configs)
     result = bt.run()
     print("\n=== 一周回测 ===", flush=True)
     print(f"{result['start']} → {result['end']}  UTC  15m根数={result['bars15']}", flush=True)
+    print("成交规则: 信号本根确认，下一根 1m 成交", flush=True)
     for row in result["profiles"]:
         print(
             f"{row['label']}: 权益 {row['equity']}  盈亏 {row['pnl']} ({row['pnlPct']}%)  "
-            f"交易 {row['trades']}  胜率 {row['winRate']}%",
+            f"交易 {row['trades']}  胜率 {row['winRate']}%  退出 {row.get('reasons')}",
             flush=True,
         )
     print(f"结果写入 {OUT}", flush=True)

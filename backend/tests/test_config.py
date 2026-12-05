@@ -115,7 +115,7 @@ def test_unvalidated_ranking_profiles_do_not_open_new_cycles():
     assert _profile("h2l2").enabled is False
     assert _profile("mid50").enabled is False
     assert _profile("mid50_all").enabled is False
-    assert _profile("ribbon").enabled is True
+    assert _profile("ribbon").enabled is False
 
 
 def test_long_profiles_stay_long():
@@ -224,6 +224,7 @@ def test_bias_profile_is_five_by_five_isolated():
     assert cfg.enabled is False
     assert cfg.entry_mode == "bias_sma"
     assert cfg.leverage == "7"
+    assert cfg.margin_mode == "isolated"
     assert cfg.max_levels == 5
     assert cfg.max_levels_per_instrument == 5
     assert cfg.margin_pct_per_level == "1.00"
@@ -234,13 +235,16 @@ def test_bias_profile_is_five_by_five_isolated():
     assert cfg.signal_timeframe == "2h"
     assert cfg.direction == "both"
     assert cfg.ranking_limit == 5
+    assert cfg.profile_label == "逐仓开仓"
     raw = yaml.safe_load((ROOT / "config" / "strategy.demo.yaml").read_text(encoding="utf-8"))
     assert raw["strategies"]["bias"]["bias"]["compound"] is True
+    assert raw["strategies"]["bias"]["bias"]["persist_bars"] == 2
+    assert raw["strategies"]["bias_cross"]["bias"]["persist_bars"] == 2
     assert cfg.universe == [
-        "SOL-USDT-SWAP",
-        "DOGE-USDT-SWAP",
-        "XRP-USDT-SWAP",
         "ZEC-USDT-SWAP",
+        "SOL-USDT-SWAP",
+        "XRP-USDT-SWAP",
+        "HYPE-USDT-SWAP",
         "PEPE-USDT-SWAP",
     ]
     assert "BTC-USDT-SWAP" not in cfg.universe
@@ -248,10 +252,24 @@ def test_bias_profile_is_five_by_five_isolated():
     assert _profile("ribbon").leverage == "10"
 
 
-def test_demo_run_exposes_ribbon_only():
+def test_bias_cross_profile_uses_cross_margin():
+    cfg = _profile("bias_cross")
+    iso = _profile("bias")
+    assert cfg.enabled is True
+    assert cfg.entry_mode == "bias_sma"
+    assert cfg.margin_mode == "cross"
+    assert cfg.profile_label == "混合开仓"
+    assert cfg.universe == iso.universe
+    assert cfg.leverage == iso.leverage
+    assert cfg.max_levels == iso.max_levels
+    assert cfg.wave_gap_pct == iso.wave_gap_pct
+    assert cfg.take_profit_target_net_pct == iso.take_profit_target_net_pct
+
+
+def test_demo_run_exposes_isolated_and_cross_bias():
     from app.config.loader import enabled_profile_names
 
-    assert enabled_profile_names(ROOT / "config" / "strategy.demo.yaml") == ("ribbon",)
+    assert enabled_profile_names(ROOT / "config" / "strategy.demo.yaml") == ("bias_cross",)
     assert _profile("ribbon").structure_target_r == "2.00"
     assert _profile("ribbon").structure_stop_multiplier == "1.00"
     assert _profile("ribbon").direction == "both"
@@ -262,9 +280,18 @@ def test_demo_run_exposes_ribbon_only():
     assert _profile("mid50_all").direction == "both"
 
 
-def test_live_trading_rejected_in_yaml(tmp_path):
+def test_live_trading_allowed_when_env_is_live(tmp_path):
     text = (ROOT / "config" / "strategy.demo.yaml").read_text(encoding="utf-8")
-    text = text.replace("live_trading_enabled: false", "live_trading_enabled: true")
+    path = tmp_path / "live.yaml"
+    path.write_text(text, encoding="utf-8")
+    config = load_strategy_config(path)
+    assert config.trading_environment == "live"
+    assert config.live_trading_enabled is True
+
+
+def test_demo_yaml_cannot_enable_live(tmp_path):
+    text = (ROOT / "config" / "strategy.demo.yaml").read_text(encoding="utf-8")
+    text = text.replace("trading_environment: live", "trading_environment: demo")
     path = tmp_path / "bad.yaml"
     path.write_text(text, encoding="utf-8")
     with pytest.raises(RuntimeError):

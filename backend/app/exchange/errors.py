@@ -61,7 +61,7 @@ class OkxApiError(Exception):
     payload: dict | None = None
 
     def __str__(self) -> str:
-        return f"OKX API 错误 {self.code}: {self.msg}"
+        return f"交易所 API 错误 {self.code}: {self.msg}"
 
     @property
     def retryable(self) -> bool:
@@ -79,5 +79,7 @@ class OkxApiError(Exception):
             "sign",
             "leverage",
             "notional",
+            "invalid_argument",
+            "auto_size",
         )
         return not any(token in lowered for token in blocked)

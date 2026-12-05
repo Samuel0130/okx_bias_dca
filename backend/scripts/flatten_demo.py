@@ -10,12 +10,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.core.settings import get_settings
-from app.exchange.okx_demo import OkxDemoClient
+from app.exchange.factory import make_exchange_client
 
 
 async def main() -> None:
     settings = get_settings()
-    client = OkxDemoClient(settings)
+    client = make_exchange_client(settings)
     try:
         pending = await client.get_pending_orders("SWAP")
         print(f"挂单 {len(pending)} 笔")

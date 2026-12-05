@@ -9,7 +9,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.config.loader import StrategyConfig, is_structure_entry, structure_kinds_for, structure_scan_flags
+from app.config.loader import (
+    StrategyConfig,
+    is_bias_entry,
+    is_structure_entry,
+    is_universe_entry,
+    structure_kinds_for,
+    structure_scan_flags,
+)
 from app.core.decimal_utils import D, ZERO
 from app.core.scheduler_time import current_closed_candle_open, okx_bar, same_candle_open
 from app.exchange.base import ExchangeClient
@@ -69,6 +76,16 @@ from app.strategy.liquidation import FORCED_CLOSE, keep_forced_close, load_banne
 from app.strategy.position_sizer import quote_position_size
 from app.strategy.state_machine import CycleStatus
 from app.strategy.take_profit import PositionLot, weighted_average_price
+from app.strategy.bias_sma import (
+    BIAS_PERSIST_CLOSE,
+    BiasParams,
+    BiasReading,
+    bias_params_from_overlay,
+    last_confirmed_bar_ts,
+    same_side_extreme,
+    scan_bias_last_bar,
+    step_persist_exit,
+)
 from app.strategy.trend_ribbon import (
     RIBBON_KINDS,
     is_ribbon_kind,
@@ -615,6 +632,215 @@ class RankingScanService:
         await session.commit()
         return placed
 
+    async def process_bias_signals(self, session: AsyncSession) -> int:
+        if not is_bias_entry(self.config):
+            return 0
+        control = await self._control(session)
+        ledger = await self._ledger(session)
+        if not self.config.enabled:
+            control.last_scan_at = utcnow()
+            await session.commit()
+            return 0
+        if control.pause_all or control.stop_new_entries or bool(getattr(control, "flattening", False)):
+            control.last_scan_at = utcnow()
+            await session.commit()
+            return 0
+        if self.config.execution_phase == "demo_order" and not control.ws_connected:
+            return 0
+        universe = list(self.config.universe)
+        if not universe:
+            return 0
+        candidates, instruments, _ = await collect_candidates(
+            self.client,
+            self.config.instrument_type,
+            self.config.settle_currency,
+        )
+        wanted = {inst_id: instruments[inst_id] for inst_id in universe if inst_id in instruments}
+        await self._upsert_instruments(session, wanted)
+        live_last = {item.inst_id: item.last for item in candidates}
+        banned = await self._liquidated_inst_ids(session, ledger)
+        active = await self._load_active_cycles(session)
+        active_map = {row.inst_id: row for row in active}
+        bar = okx_bar(self.config.signal_timeframe or "2h")
+        overlay = ((self.config.raw or {}).get("strategies") or {}).get(self.config.profile_id) or {}
+        params = bias_params_from_overlay(overlay)
+        direction_cfg = (self.config.direction or "both").strip().lower()
+        both_sides = direction_cfg not in {"long", "long_only"}
+        now = utcnow()
+        placed = 0
+        snapshot_items: list[dict] = []
+
+        for inst_id in universe:
+            instrument = wanted.get(inst_id)
+            if instrument is None:
+                print(f"{self.config.profile_label} {inst_id}: 模拟盘合约未找到，跳过", flush=True)
+                snapshot_items.append(
+                    {"instId": inst_id, "biasPct": "", "sma": "", "signal": "missing", "reason": "模拟盘合约未找到"}
+                )
+                continue
+            try:
+                rows = await self.client.get_candles(inst_id, bar, limit=max(params.sma_len + 5, 40))
+            except Exception as exc:
+                print(f"{self.config.profile_label} {inst_id}: 拉 {bar} K 失败 {exc}", flush=True)
+                snapshot_items.append(
+                    {"instId": inst_id, "biasPct": "", "sma": "", "signal": "error", "reason": str(exc)}
+                )
+                continue
+            _o, _h, _l, closes = confirmed_ohlc(rows)
+            reading = scan_bias_last_bar(closes, params=params, both_sides=both_sides)
+            last = live_last.get(inst_id)
+            if last is None or last <= ZERO:
+                last = D(str(closes[-1])) if closes else ZERO
+            if reading is None:
+                snapshot_items.append(
+                    {
+                        "instId": inst_id,
+                        "last": str(last) if last else "",
+                        "biasPct": "",
+                        "sma": "",
+                        "signal": "warmup",
+                        "reason": f"等待 SMA{params.sma_len}",
+                    }
+                )
+                continue
+            snapshot_items.append(
+                {
+                    "instId": inst_id,
+                    "last": str(last) if last else "",
+                    "close": str(reading.close),
+                    "biasPct": f"{reading.bias_pct:.4f}",
+                    "sma": f"{reading.sma:.8g}",
+                    "signal": reading.direction or "flat",
+                    "kind": reading.kind,
+                    "reason": reading.reason,
+                }
+            )
+            if inst_id in banned:
+                continue
+            bar_ts = last_confirmed_bar_ts(rows)
+            existing = active_map.get(inst_id)
+            if existing is not None:
+                closed = await self._bias_persist_maybe_close(
+                    session,
+                    ledger,
+                    wanted,
+                    now,
+                    existing,
+                    reading,
+                    params,
+                    last,
+                    bar_ts,
+                )
+                if not closed:
+                    continue
+                active_map.pop(inst_id, None)
+            if reading.direction is None:
+                continue
+            if direction_cfg in {"long", "long_only"} and reading.direction != "long":
+                continue
+            if direction_cfg in {"short", "short_only"} and reading.direction != "short":
+                continue
+            if last is None or last <= ZERO:
+                continue
+            try:
+                intent = self.engine.create_bias_cycle(
+                    inst_id,
+                    last,
+                    instrument,
+                    D(str(ledger.current_equity)),
+                    direction=reading.direction,
+                    kind=reading.kind,
+                    reason=reading.reason,
+                    bias_pct=D(f"{reading.bias_pct:.6f}"),
+                    sma=D(f"{reading.sma:.10f}"),
+                    opened_bar_ts=bar_ts,
+                )
+                created = await self._apply_intent(session, intent, ledger, wanted, now)
+            except Exception as exc:
+                print(f"{self.config.profile_label} {inst_id}: 开仓失败 {exc}", flush=True)
+                continue
+            if created:
+                placed += 1
+
+        await self._event(
+            session,
+            "bias_snapshot",
+            reason=f"{self.config.profile_label} 2h BIAS 扫描",
+            payload={
+                "items": snapshot_items,
+                "placed": placed,
+                "profileId": self.config.profile_id,
+                "marginMode": self.config.margin_mode,
+            },
+        )
+        control.last_scan_at = now
+        await session.commit()
+        return placed
+
+    async def _bias_persist_maybe_close(
+        self,
+        session: AsyncSession,
+        ledger: StrategyLedger,
+        instruments: dict[str, dict],
+        now: datetime,
+        existing: CycleState,
+        reading: BiasReading,
+        params: BiasParams,
+        last: Decimal,
+        bar_ts: int,
+    ) -> bool:
+        if params.persist_bars <= 0 or reading is None:
+            return False
+        if existing.status != CycleStatus.OPEN or not existing.lots:
+            return False
+        if last is None or last <= ZERO:
+            return False
+        snap = dict(existing.config_snapshot or {})
+        streak, last_seen, should_exit = step_persist_exit(
+            bar_ts=bar_ts,
+            opened_bar_ts=int(snap.get("bias_opened_bar_ts") or 0),
+            last_bar_ts=int(snap.get("bias_persist_last_bar_ts") or 0),
+            streak=int(snap.get("bias_persist_streak") or 0),
+            extreme=same_side_extreme(
+                existing.direction, float(reading.bias_pct), params.threshold
+            ),
+            persist_bars=params.persist_bars,
+        )
+        row = await session.get(StrategyCycle, existing.cycle_id)
+        if row is not None and (
+            streak != int(snap.get("bias_persist_streak") or 0)
+            or last_seen != int(snap.get("bias_persist_last_bar_ts") or 0)
+        ):
+            stored = dict(row.config_snapshot_json or {})
+            stored["bias_persist_streak"] = streak
+            stored["bias_persist_last_bar_ts"] = last_seen
+            stored["bias_pct"] = f"{reading.bias_pct:.6f}"
+            row.config_snapshot_json = stored
+            flag_modified(row, "config_snapshot_json")
+            existing.config_snapshot = stored
+        if not should_exit:
+            return False
+        await self._apply_intent(
+            session,
+            Intent(
+                IntentKind.CLOSE_CYCLE,
+                existing.inst_id,
+                f"同向极端 BIAS 持续 {params.persist_bars} 根 2h",
+                {
+                    "cycle_id": existing.cycle_id,
+                    "market_price": str(last),
+                    "close_reason": BIAS_PERSIST_CLOSE,
+                },
+            ),
+            ledger,
+            instruments,
+            now,
+            fill_price=last,
+        )
+        await session.flush()
+        closed = await session.get(StrategyCycle, existing.cycle_id)
+        return closed is None or closed.status == CycleStatus.CLOSED.value
+
     async def apply_prices(
         self,
         session: AsyncSession,
@@ -636,7 +862,7 @@ class RankingScanService:
                 "instId": row.inst_id,
                 "ctVal": row.ct_val,
                 "ctMult": row.ct_mult,
-                "ctType": row.ct_type,
+                "ctType": row.ct_type or "linear",
                 "lotSz": row.lot_sz,
                 "minSz": row.min_sz,
                 "tickSz": row.tick_sz,
@@ -677,7 +903,7 @@ class RankingScanService:
             )
             in_liquid_hold = rank is not None and rank <= hold_n
             in_raw_hold = raw_rank is not None and raw_rank <= hold_n
-            left_hold = (not is_structure_entry(self.config)) and (
+            left_hold = (not is_universe_entry(self.config)) and (
                 is_excluded_inst(row.inst_id)
                 or (bool(raw_ranks) and not in_liquid_hold and not (has_pos and in_raw_hold))
             )
@@ -1480,7 +1706,7 @@ class RankingScanService:
             entry_change_24h=D(str(row.entry_change_24h or "0")),
             in_ranking=(
                 True
-                if is_structure_entry(self.config)
+                if is_universe_entry(self.config)
                 else (ranks.get(row.inst_id, 999) <= self.config.ranking_limit if ranks else True)
             ),
             blocked_levels=blocked,
@@ -1515,7 +1741,7 @@ class RankingScanService:
                 settle_ccy=item.get("settleCcy") or "",
                 ct_val=item.get("ctVal") or "0",
                 ct_mult=item.get("ctMult") or "1",
-                ct_type=item.get("ctType") or "",
+                ct_type=item.get("ctType") or "linear",
                 lot_sz=item.get("lotSz") or "1",
                 min_sz=item.get("minSz") or "1",
                 tick_sz=item.get("tickSz") or "0.0001",

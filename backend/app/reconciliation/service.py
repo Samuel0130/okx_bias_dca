@@ -7,16 +7,18 @@ from app.exchange.errors import OkxApiError
 from app.execution.bill_sync import sync_account_bills
 from app.execution.fill_sync import (
     align_positions_with_exchange,
+    has_recent_local_entry,
     ingest_fill,
+    margin_modes_for_cycles,
+    position_open_age_seconds,
     rebuild_cycle_from_open_orders,
+    should_skip_unknown_flatten,
     sync_close_orders_from_exchange,
 )
-from app.execution.order_state import map_okx_state
 from app.execution.order_state import map_okx_state
 from app.market.service import utcnow
 from app.models.tables import (
     ControlState,
-    InstrumentGuard,
     Order,
     Position,
     ReconciliationRun,
@@ -112,8 +114,49 @@ class ReconciliationService:
                                 f"撤销已关闭周期挂单失败 {oid or cl}: {exc.code} {exc.msg}"
                             )
 
+            # 市价单成交后会离开 pending，WS 成交又可能漏。对账时把 SUBMITTED 开仓单拉成交易所状态。
+            for order in local_orders:
+                if order.action not in {"OPEN", "DCA"}:
+                    continue
+                if str(order.status or "") not in {
+                    "SUBMITTED",
+                    "SUBMITTING",
+                    "LIVE",
+                    "UNKNOWN",
+                    "PARTIALLY_FILLED",
+                }:
+                    continue
+                try:
+                    remote = await self.client.get_order(
+                        order.inst_id,
+                        ord_id=order.exchange_order_id or None,
+                        cl_ord_id=order.client_order_id or None,
+                    )
+                except Exception as exc:
+                    notes.append(f"开仓单快照失败 {order.client_order_id}: {exc}")
+                    continue
+                if not remote:
+                    continue
+                order.status = map_okx_state(str(remote.get("state") or order.status))
+                order.exchange_order_id = remote.get("ordId") or order.exchange_order_id
+                if remote.get("accFillSz") not in (None, ""):
+                    order.filled_sz = D(remote["accFillSz"])
+                if remote.get("avgPx") not in (None, ""):
+                    order.avg_px = D(remote["avgPx"])
+
+            # 先按开仓单恢复本地仓，只入账对得上本地订单的成交。
+            # 历史/流浪 close-position 必须等无主仓判定之后再入账，否则会先把
+            # 刚开的仓扣成 0，下一步再当成无主仓市价平掉。
+            active_cycles = (
+                await session.scalars(
+                    select(StrategyCycle).where(StrategyCycle.status.notin_(["CLOSED"]))
+                )
+            ).all()
+            for cycle in active_cycles:
+                await rebuild_cycle_from_open_orders(session, cycle)
+
             for fill in fills:
-                await ingest_fill(session, fill)
+                await ingest_fill(session, fill, matched_only=True)
 
             try:
                 await sync_close_orders_from_exchange(session, self.client)
@@ -135,31 +178,45 @@ class ReconciliationService:
             active_cycles = [c for c in active_cycles if c.status != CycleStatus.CLOSED.value]
             await align_positions_with_exchange(session, positions, active_cycles)
 
-            by_key: dict[tuple[str, str], list[StrategyCycle]] = {}
+            modes = await margin_modes_for_cycles(session, active_cycles)
+            by_key: dict[tuple[str, str, str], list[StrategyCycle]] = {}
             for cycle in active_cycles:
-                key = (cycle.inst_id, trade_side(cycle.direction))
+                key = (
+                    cycle.inst_id,
+                    trade_side(cycle.direction),
+                    modes.get(cycle.id, "isolated"),
+                )
                 by_key.setdefault(key, []).append(cycle)
 
             leftover_unknown: list[str] = []
             flattened: list[str] = []
+            universe = set(self.config.universe or [])
             for pos in positions:
                 qty = D(pos.get("pos") or "0")
                 if qty == ZERO:
                     continue
                 inst_id = str(pos.get("instId") or "")
                 pos_side = str(pos.get("posSide") or "long")
-                key = (inst_id, pos_side)
+                mgn_mode = str(pos.get("mgnMode") or "isolated").strip().lower() or "isolated"
+                key = (inst_id, pos_side, mgn_mode)
                 cycles = by_key.get(key, [])
                 local = sum(D(str(c.position_contracts or "0")) for c in cycles)
-                if local > ZERO:
+                recent = await has_recent_local_entry(
+                    session, inst_id, pos_side, mgn_mode, any_margin_mode=True
+                )
+                skip = should_skip_unknown_flatten(
+                    inst_id=inst_id,
+                    local_qty=local,
+                    has_cycles=bool(cycles),
+                    recent_entry=recent,
+                    universe=universe,
+                    position_age_seconds=position_open_age_seconds(pos),
+                )
+                if skip:
+                    notes.append(f"跳过无主仓 {inst_id} {pos_side} {mgn_mode} ({skip})")
                     continue
-                if cycles:
-                    continue
-                # 真正无主仓：无活动周期或对齐后仍无本地记账
-                inst_id = str(pos.get("instId") or "")
-                pos_side = str(pos.get("posSide") or "long")
-                mgn_mode = str(pos.get("mgnMode") or self.config.margin_mode)
-                qty = D(pos.get("pos") or "0")
+                # 不对账自动市价平。自动 close-position 会把正在跑的模拟仓打掉。
+                notes.append(f"记录无主仓 {inst_id} {pos_side} {mgn_mode} {qty}（不对账市价平）")
                 existing_unrec = await session.scalar(
                     select(Position).where(Position.inst_id == inst_id, Position.recognized.is_(False))
                 )
@@ -179,54 +236,18 @@ class ReconciliationService:
                     )
                 else:
                     existing_unrec.contracts = qty
-                try:
-                    await self.client.close_position(inst_id, mgn_mode, pos_side)
-                    flattened.append(inst_id)
-                    notes.append(f"已市价平未知仓 {inst_id} {pos_side} {qty}")
-                    session.add(
-                        StrategyEvent(
-                            event="unrecognized_position_flattened",
-                            inst_id=inst_id,
-                            reason="对账发现无主仓位，市价平掉避免继续亏损",
-                            payload_json=pos,
-                        )
+                session.add(
+                    StrategyEvent(
+                        event="unrecognized_position",
+                        inst_id=inst_id,
+                        reason="对账发现无主仓位，仅记录，不对账市价平",
+                        payload_json=pos,
                     )
-                    guard = await session.get(InstrumentGuard, inst_id)
-                    if guard is not None and "外部仓位" in (guard.reason or ""):
-                        guard.halted = False
-                        guard.reason = "未知仓已市价平掉"
-                    # 平仓成交立刻入账，避免无本地订单号时丢盈亏。
-                    try:
-                        close_fills = await self.client.get_fills("SWAP")
-                        for fill in close_fills:
-                            if str(fill.get("instId") or "") == inst_id:
-                                await ingest_fill(session, fill)
-                    except Exception as fill_exc:
-                        notes.append(f"平仓后同步成交失败 {inst_id}: {fill_exc}")
-                except OkxApiError as exc:
-                    leftover_unknown.append(inst_id)
-                    notes.append(f"平未知仓失败 {inst_id}: {exc.code} {exc.msg}")
-                    guard = await session.get(InstrumentGuard, inst_id)
-                    if guard is None:
-                        session.add(
-                            InstrumentGuard(
-                                inst_id=inst_id,
-                                halted=True,
-                                reason="发现本地无法识别的外部仓位，平仓失败，已暂停该交易对",
-                            )
-                        )
-                    else:
-                        guard.halted = True
-                        guard.reason = "发现本地无法识别的外部仓位，平仓失败，已暂停该交易对"
-                    session.add(
-                        StrategyEvent(
-                            event="unrecognized_position",
-                            inst_id=inst_id,
-                            reason="未知仓位平仓失败，暂停该交易对",
-                            payload_json={"pos": pos, "error": str(exc)},
-                        )
-                    )
+                )
             unknown = leftover_unknown
+
+            for fill in fills:
+                await ingest_fill(session, fill)
 
             await sync_account_bills(session, self.client, force=True)
 

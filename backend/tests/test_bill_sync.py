@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.decimal_utils import D
-from app.execution.bill_sync import ingest_bill, split_by_weights
+from app.execution.bill_sync import apply_unallocated_funding_bills, ingest_bill, split_by_weights
 from app.models.tables import Base, StrategyCycle, StrategyLedger
 from app.strategy.state_machine import CycleStatus
 
@@ -132,3 +132,55 @@ async def test_duplicate_bill_is_ignored(session):
     assert await ingest_bill(session, payload) is False
     await session.refresh(wave)
     assert D(str(wave.total_funding)) == D("-1")
+
+
+@pytest.mark.asyncio
+async def test_gate_fund_bill_is_applied(session):
+    wave = await _ledger(session, "bias_cross")
+    await _cycle(session, wave, "DOGE-USDT-SWAP", "250")
+    created = await ingest_bill(
+        session,
+        {
+            "billId": "15",
+            "type": "fund",
+            "subType": "fund",
+            "instId": "DOGE-USDT-SWAP",
+            "pnl": "-0.00417990875",
+            "fee": "0",
+            "sz": "0",
+            "ts": BILL_TS,
+        },
+    )
+    assert created is True
+    await session.refresh(wave)
+    assert abs(D(str(wave.total_funding)) - D("-0.00417990875")) < D("0.0000001")
+    assert D(str(wave.current_equity)) < D("1000")
+
+
+@pytest.mark.asyncio
+async def test_unallocated_gate_fund_bills_are_backfilled(session):
+    from app.models.tables import AccountBill
+
+    wave = await _ledger(session, "bias_cross")
+    await _cycle(session, wave, "SOL-USDT-SWAP", "2")
+    session.add(
+        AccountBill(
+            bill_id="16",
+            inst_id="SOL-USDT-SWAP",
+            bill_type="fund",
+            sub_type="fund",
+            pnl=D("-0.002138747"),
+            fee=D("0"),
+            size=D("0"),
+            bill_time=datetime(2026, 12, 4, tzinfo=timezone.utc),
+            allocated_json={},
+            raw_response_json={},
+        )
+    )
+    await session.flush()
+    applied = await apply_unallocated_funding_bills(session)
+    assert applied == 1
+    await session.refresh(wave)
+    assert abs(D(str(wave.total_funding)) - D("-0.002138747")) < D("0.0000001")
+    again = await apply_unallocated_funding_bills(session)
+    assert again == 0

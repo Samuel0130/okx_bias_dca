@@ -15,3 +15,25 @@ def make_cl_ord_id(cycle_short_id: str, level: str, action: str, attempt: int) -
 
 def display_cl_ord_id(cycle_short_id: str, level: str, action: str, attempt: int) -> str:
     return f"WDCA-{cycle_short_id}-{level}-{action}-{attempt:02d}"
+
+
+_CLOSE_REASON_TAGS = (
+    ("SLCLOSE", "stop_loss"),
+    ("TRCLOSE", "trail_stop"),
+    ("RKCLOSE", "dropped_from_ranking"),
+    ("TSCLOSE", "time_stop"),
+    ("MHCLOSE", "max_hold"),
+    ("BPCLOSE", "bias_persist"),
+    ("TPCLOSE", "take_profit"),
+)
+
+
+def close_reason_from_client_order_id(cl_ord_id: str | None) -> str | None:
+    """从 WDCA…TPCLOSE01 / SLCLOSE01 读出策略出场原因。"""
+    raw = (cl_ord_id or "").upper()
+    if not raw:
+        return None
+    for tag, reason in _CLOSE_REASON_TAGS:
+        if tag in raw:
+            return reason
+    return None

@@ -7,6 +7,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from app.core.decimal_utils import D
+from app.market.okx_monthly_universe import load_monthly_universe, monthly_universe_path
 
 CONFIRMED_KEYS = {
     "timeframe",
@@ -56,7 +57,7 @@ class StrategyConfig(BaseModel):
 
     app_name: str = "okx-wave-dca"
     timezone: str = "UTC"
-    trading_environment: Literal["demo"] = "demo"
+    trading_environment: Literal["demo", "live"] = "demo"
     simulated_trading: bool = True
     live_trading_enabled: bool = False
 
@@ -210,15 +211,18 @@ STRATEGY_PROFILES = (
     "trend_break",
     "struct_scalp",
     "wedge",
+    "bias",
+    "bias_cross",
 )
 
-# path+profile+mtime -> config；避免每个 API 请求都重读 20 份 YAML overlay
-_CONFIG_CACHE: dict[tuple[str, str, float], StrategyConfig] = {}
+# path+profile+yaml_mtime+monthly_mtime -> config；避免每个 API 请求都重读 20 份 YAML overlay
+_CONFIG_CACHE: dict[tuple[str, str, float, float], StrategyConfig] = {}
 _ENABLED_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
 
 # 生产看板/worker 的显式白名单由配置中的 ``enabled`` 决定；这个顺序仅用于
 # API 在未传 profile 时提供稳定的默认页，不会绕过 YAML 的 enabled 开关。
-DEFAULT_PROFILE = "ribbon"
+DEFAULT_PROFILE = "bias_cross"
+BIAS_ENTRY_MODES = frozenset({"bias_sma"})
 STRUCTURE_ENTRY_MODES = frozenset({"structure_h2l2", "structure_scalp", "structure_signal"})
 STRUCTURE_UNIVERSE = (
     "BTC-USDT-SWAP",
@@ -291,12 +295,23 @@ PROFILE_DEFAULT_LABELS = {
     "trend_break": "顺势突破",
     "struct_scalp": "区间剥头皮",
     "wedge": "三推反转",
+    "bias": "逐仓开仓",
+    "bias_cross": "混合开仓",
 }
 
 
 def is_structure_entry(config: StrategyConfig | None = None, entry_mode: str | None = None) -> bool:
     mode = entry_mode if entry_mode is not None else (config.entry_mode if config else "")
     return mode in STRUCTURE_ENTRY_MODES or str(mode).startswith("structure")
+
+
+def is_bias_entry(config: StrategyConfig | None = None, entry_mode: str | None = None) -> bool:
+    mode = entry_mode if entry_mode is not None else (config.entry_mode if config else "")
+    return mode in BIAS_ENTRY_MODES
+
+
+def is_universe_entry(config: StrategyConfig | None = None, entry_mode: str | None = None) -> bool:
+    return is_structure_entry(config, entry_mode) or is_bias_entry(config, entry_mode)
 
 
 def structure_kinds_for(config: StrategyConfig) -> frozenset[str]:
@@ -318,6 +333,15 @@ def structure_scan_flags(kinds: frozenset[str]) -> tuple[bool, bool, bool]:
         bool(kinds & SCALP_SETUP_KINDS),
         bool(kinds & ALWAYS_IN_KINDS),
     )
+
+
+def _bias_or_yaml_universe(profile_id: str, yaml_universe: list[str]) -> list[str]:
+    if profile_id not in {"bias", "bias_cross"}:
+        return yaml_universe
+    monthly = load_monthly_universe()
+    if monthly is None or len(monthly.universe) < 1:
+        return yaml_universe
+    return list(monthly.universe)
 
 
 def _parse_universe(raw: Any) -> list[str]:
@@ -344,16 +368,25 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         mtime = config_path.stat().st_mtime
     except OSError:
         mtime = -1.0
-    cache_key = (str(config_path.resolve()), profile_id, mtime)
+    try:
+        monthly_mtime = monthly_universe_path().stat().st_mtime
+    except OSError:
+        monthly_mtime = -1.0
+    cache_key = (str(config_path.resolve()), profile_id, mtime, monthly_mtime)
     cached = _CONFIG_CACHE.get(cache_key)
     if cached is not None:
         return cached.model_copy(deep=True)
 
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-    if raw.get("exchange", {}).get("live_trading_enabled"):
-        raise RuntimeError("配置禁止启用实盘")
-    if raw.get("exchange", {}).get("trading_environment") != "demo":
-        raise RuntimeError("配置必须锁定 trading_environment=demo")
+    exchange = raw.get("exchange") or {}
+    trading_environment = str(exchange.get("trading_environment") or "demo")
+    live_trading_enabled = bool(exchange.get("live_trading_enabled"))
+    if trading_environment not in {"demo", "live"}:
+        raise RuntimeError(f"非法 trading_environment={trading_environment}")
+    if trading_environment == "live" and not live_trading_enabled:
+        raise RuntimeError("实盘配置必须 live_trading_enabled=true")
+    if trading_environment == "demo" and live_trading_enabled:
+        raise RuntimeError("测试网配置不能 live_trading_enabled=true")
 
     confirmed = ConfirmedParams.model_validate(raw.get("confirmed") or {})
     hypothesis = HypothesisParams.model_validate(raw.get("hypothesis") or {})
@@ -423,9 +456,9 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         hypothesis=hypothesis,
         app_name=_nested(raw, "app", "name", default="okx-wave-dca"),
         timezone=_nested(raw, "app", "timezone", default="UTC"),
-        trading_environment="demo",
-        simulated_trading=True,
-        live_trading_enabled=False,
+        trading_environment=trading_environment,  # type: ignore[arg-type]
+        simulated_trading=not live_trading_enabled,
+        live_trading_enabled=live_trading_enabled,
         ledger_initial_equity_usdt=str(
             _nested(raw, "ledger", "initial_equity_usdt", default=confirmed.ledger_initial_equity)
         ),
@@ -495,8 +528,14 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
             ),
         ),
         short_on_pullback=bool(overlay.get("short_on_pullback", False)),
-        universe=_parse_universe(overlay.get("universe")) or (
-            list(STRUCTURE_UNIVERSE) if str(overlay.get("entry_mode") or "").startswith("structure") else []
+        universe=_bias_or_yaml_universe(
+            profile_id,
+            _parse_universe(overlay.get("universe"))
+            or (
+                list(STRUCTURE_UNIVERSE)
+                if str(overlay.get("entry_mode") or "").startswith("structure")
+                else []
+            ),
         ),
         signal_timeframe=str(overlay.get("signal_timeframe") or ""),
         structure_kinds=[str(item) for item in (overlay.get("structure_kinds") or [])],
@@ -512,8 +551,12 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
                 _nested(raw, "structure", "stop_multiplier", default="1.00"),
             )
         ),
-        leverage=str(_nested(raw, "account", "leverage", default=confirmed.leverage)),
-        margin_mode=_nested(raw, "account", "margin_mode", default="isolated"),
+        leverage=str(
+            overlay.get("leverage", _nested(raw, "account", "leverage", default=confirmed.leverage))
+        ),
+        margin_mode=str(
+            overlay.get("margin_mode", _nested(raw, "account", "margin_mode", default="isolated"))
+        ),
         position_mode=_nested(raw, "account", "position_mode", default="long_short"),
         wave_gap_pct=wave_gap,
         max_levels=max_levels,
@@ -602,9 +645,17 @@ def load_strategy_config(path: str | Path, profile: str | None = None) -> Strate
         retry_jitter=bool(_nested(raw, "retry", "jitter", default=True)),
         max_active_instruments=int(_nested(raw, "risk", "max_active_instruments", default=0)),
         max_levels_per_instrument=max_levels_per_instrument,
-        max_total_margin_pct=str(_nested(raw, "risk", "max_total_margin_pct", default="100")),
+        max_total_margin_pct=str(
+            overlay.get(
+                "max_total_margin_pct",
+                _nested(raw, "risk", "max_total_margin_pct", default="100"),
+            )
+        ),
         max_instrument_margin_pct=str(
-            _nested(raw, "risk", "max_instrument_margin_pct", default="40")
+            overlay.get(
+                "max_instrument_margin_pct",
+                _nested(raw, "risk", "max_instrument_margin_pct", default="40"),
+            )
         ),
         emergency_close_enabled=bool(
             _nested(raw, "risk", "emergency_close_enabled", default=False)

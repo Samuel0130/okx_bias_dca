@@ -309,12 +309,19 @@ def scan_last_bar(
     enable_scalp: bool,
     enable_always: bool = False,
     params: StructureParams | None = None,
-) -> list[StructureSignal]:
-    """Return signals that fire on the last confirmed bar."""
+    collect_series: bool = False,
+) -> list[StructureSignal] | list[list[StructureSignal]]:
+    """Return signals that fire on the last confirmed bar.
+
+    ``collect_series`` is used by the offline research runner.  When enabled,
+    the same state machine is walked once and a list of signals is returned
+    for every bar, which avoids repeatedly rescanning an ever-growing prefix.
+    The default remains the live-scan API (a flat list for the final bar).
+    """
     p = params or StructureParams()
     n = len(c)
     if n < min_bars(p) or tick <= 0:
-        return []
+        return ([[] for _ in range(n)] if collect_series else [])
     ema = _ema(c, p.ema_length)
     atr = _atr(h, l, c, p.atr_length)
     bull_bar = [c[i] > o[i] for i in range(n)]
@@ -349,6 +356,9 @@ def scan_last_bar(
     last_range_short: int | None = None
 
     last_signals: list[StructureSignal] = []
+    series_signals: list[list[StructureSignal]] | None = (
+        [[] for _ in range(n)] if collect_series else None
+    )
 
     def cooldown_ok(last: int | None, bar: int, wait: int) -> bool:
         return last is None or bar - last >= wait
@@ -368,9 +378,16 @@ def scan_last_bar(
         return ema[idx] > ema[sidx], ema[idx] < ema[sidx]
 
     for i in range(n):
+        emitted_before = len(last_signals)
         if atr[i] <= 0:
+            if series_signals is not None:
+                series_signals[i] = []
             continue
-        last_bar = i == n - 1
+        # Do not emit signals during the indicator warm-up portion when
+        # collecting a historical series.  The ordinary live call only ever
+        # evaluates its final (already warmed-up) bar.
+        ready = i >= min_bars(p) - 1
+        last_bar = i == n - 1 or (collect_series and ready)
         slope_i = i - p.ema_slope_bars
         bull_trend = c[i] > ema[i] and slope_i >= 0 and ema[i] > ema[slope_i]
         bear_trend = c[i] < ema[i] and slope_i >= 0 and ema[i] < ema[slope_i]
@@ -890,7 +907,41 @@ def scan_last_bar(
         strong_bull_prev = strong_bull
         strong_bear_prev = strong_bear
 
-    return last_signals
+        if series_signals is not None:
+            series_signals[i] = last_signals[emitted_before:]
+
+    return series_signals if series_signals is not None else last_signals
+
+
+def scan_series(
+    o: list[float],
+    h: list[float],
+    l: list[float],
+    c: list[float],
+    *,
+    tick: float,
+    enable_h2l2: bool,
+    enable_scalp: bool,
+    enable_always: bool = False,
+    params: StructureParams | None = None,
+) -> list[list[StructureSignal]]:
+    """Walk the structure state machine once and return per-bar signals."""
+    result = scan_last_bar(
+        o,
+        h,
+        l,
+        c,
+        tick=tick,
+        enable_h2l2=enable_h2l2,
+        enable_scalp=enable_scalp,
+        enable_always=enable_always,
+        params=params,
+        collect_series=True,
+    )
+    # ``collect_series=True`` makes this branch deterministic; keep the
+    # assertion local so callers get a simple, strongly shaped result.
+    assert isinstance(result, list)
+    return result  # type: ignore[return-value]
 
 
 def confirmed_ohlc(rows: list) -> tuple[list[float], list[float], list[float], list[float]]:

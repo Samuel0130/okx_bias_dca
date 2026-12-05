@@ -3,7 +3,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config.loader import STRATEGY_PROFILES, StrategyConfig, is_structure_entry
+from app.config.loader import STRATEGY_PROFILES, StrategyConfig, is_bias_entry, is_structure_entry, is_universe_entry
 from app.core.scheduler_time import current_closed_candle_open
 from app.core.decimal_utils import D, ZERO
 from app.market.service import isoformat_z
@@ -24,6 +24,7 @@ from app.models.tables import (
 from app.ranking.engine import is_excluded_inst, is_liquid_enough, take_open_slots
 from app.strategy.contract_size import InstrumentSpec, notional_of
 from app.strategy.direction import is_short
+from app.strategy.take_profit import effective_stop_price, estimated_liq_price
 from app.strategy.liquidation import load_banned_inst_ids
 from app.strategy.pnl import unrealized_usdt
 from app.strategy.state_machine import CycleStatus
@@ -37,7 +38,15 @@ _ABANDONED_CLOSE_REASONS = {
 }
 
 
+def _is_orphan_flatten(cycle) -> bool:
+    snap = getattr(cycle, "config_snapshot_json", None) or {}
+    return isinstance(snap, dict) and snap.get("source") == "unmatched_close_fill"
+
+
 def is_successful_closed_trade(cycle: StrategyCycle) -> bool:
+    # 对账平掉的无主仓（旧策略残留 ETH 等）不算本策略成交。
+    if _is_orphan_flatten(cycle):
+        return False
     if (cycle.close_reason or "") in _ABANDONED_CLOSE_REASONS:
         return False
     if cycle.average_price is not None:
@@ -145,17 +154,47 @@ async def _universe_items(
             session, ledger, enabled=config.skip_after_liquidation
         )
     scanned = isoformat_z(snapshot.scanned_at) if snapshot else None
+    bias_by_inst: dict[str, dict] = {}
+    if is_bias_entry(config):
+        bias_events = (
+            await session.scalars(
+                select(StrategyEvent)
+                .where(StrategyEvent.event == "bias_snapshot")
+                .order_by(StrategyEvent.created_at.desc())
+                .limit(12)
+            )
+        ).all()
+        exact = next(
+            (
+                row
+                for row in bias_events
+                if str((row.payload_json or {}).get("profileId") or "") == config.profile_id
+            ),
+            None,
+        )
+        untagged = next(
+            (row for row in bias_events if not (row.payload_json or {}).get("profileId")),
+            None,
+        )
+        bias_event = exact or untagged
+        if bias_event is not None:
+            for item in (bias_event.payload_json or {}).get("items") or []:
+                inst = str(item.get("instId") or "")
+                if inst:
+                    bias_by_inst[inst] = item
     items = []
     for idx, inst_id in enumerate(universe, start=1):
         row = row_by_inst.get(inst_id)
         cycle = cycle_map.get(inst_id)
         banned = inst_id in liquidated
+        bias = bias_by_inst.get(inst_id) or {}
+        last = str(row.last_price) if row is not None else str(bias.get("last") or "")
         items.append(
             {
                 "rank": idx,
                 "instId": inst_id,
                 "change24h": str(row.change_24h) if row is not None else "",
-                "last": str(row.last_price) if row is not None else "",
+                "last": last,
                 "quoteVolumeEst": str(row.quote_volume_est) if row is not None else "",
                 "selectedAt": scanned,
                 "selected": not banned,
@@ -163,6 +202,10 @@ async def _universe_items(
                 "hasPosition": bool(cycle and D(str(cycle.position_contracts)) > ZERO),
                 "currentLevel": cycle.current_level if cycle else 0,
                 "status": cycle.status if cycle else "WATCHING",
+                "biasPct": str(bias.get("biasPct") or ""),
+                "sma": str(bias.get("sma") or ""),
+                "signal": str(bias.get("signal") or ""),
+                "signalReason": str(bias.get("reason") or ""),
             }
         )
     return items
@@ -177,8 +220,9 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
         select(RankingSnapshot).order_by(RankingSnapshot.scanned_at.desc()).limit(1)
     )
     structure = is_structure_entry(config)
+    universe_book = is_universe_entry(config)
     items = []
-    if structure:
+    if universe_book:
         items = await _universe_items(session, config, ledger, snapshot)
     elif snapshot is not None:
         rows = (
@@ -302,21 +346,28 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
 
     return {
         "banner": {
-            "title": "结构策略·收益跟踪" if structure else "涨幅榜策略·收益跟踪",
-            "timeframe": (config.signal_timeframe or config.confirmed.timeframe) if structure else config.confirmed.timeframe,
-            "listMode": "universe" if structure else "ranking",
-            "rankingLimit": len(config.universe) if structure else config.confirmed.ranking_limit,
-            "rankingHoldLimit": len(config.universe) if structure else config.ranking_hold_limit,
-            "leverage": config.confirmed.leverage,
-            "ledgerInitial": config.confirmed.ledger_initial_equity,
-            "waveGapPct": config.confirmed.wave_gap_pct,
+            "title": (
+                ("混合开仓·收益跟踪" if config.margin_mode == "cross" else "逐仓开仓·收益跟踪")
+                if is_bias_entry(config)
+                else "结构策略·收益跟踪"
+                if structure
+                else "涨幅榜策略·收益跟踪"
+            ),
+            "timeframe": (config.signal_timeframe or config.confirmed.timeframe) if universe_book else config.confirmed.timeframe,
+            "listMode": "universe" if universe_book else "ranking",
+            "rankingLimit": len(config.universe) if universe_book else config.confirmed.ranking_limit,
+            "rankingHoldLimit": len(config.universe) if universe_book else config.ranking_hold_limit,
+            "leverage": config.leverage,
+            "marginMode": config.margin_mode,
+            "ledgerInitial": config.ledger_initial_equity_usdt,
+            "waveGapPct": config.wave_gap_pct,
             "stopLossPct": config.stop_loss_after_last_level_pct,
             "avgDrawdownPct": config.stop_loss_max_avg_drawdown_pct,
             "trailPct": config.take_profit_trail_pct,
             "trailEnabled": config.take_profit_trail_enabled,
             "trailMinLevels": config.take_profit_trail_min_levels,
-            "tradingEnvLabel": "OKX 模拟盘",
-            "tradingEnv": "demo",
+            "tradingEnvLabel": "Gate 实盘" if config.live_trading_enabled else "Gate 测试网",
+            "tradingEnv": config.trading_environment,
             "wsConnected": bool(control.ws_connected) if control else False,
             "lastScanAt": isoformat_z(control.last_scan_at) if control else None,
             "executionPhase": config.execution_phase,
@@ -387,6 +438,8 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
         "mid50": ("50%限价", "BTC/ETH 等 5m · 强趋势推进段 50% · 1R"),
         "mid50_all": ("50%限价双向", "六币 2h · 强趋势推进段 50% · 双向 · 3R"),
         "ribbon": ("ALMA趋势带", "BTC/ETH · 2h ALMA 翻转 · 锁1R / 止盈2R"),
+        "bias": ("逐仓开仓", "逐仓 · 5币 2h BIAS±2% · 7x · 5档1.5% · 止盈1.2%"),
+        "bias_cross": ("混合开仓", "混合 · 5币 2h BIAS±2% · 7x · 5档1.5% · 止盈1.2%"),
         "fail_fail": ("失败再失败", "BTC/ETH 等 5m · 突破失败再失败 · 1R"),
         "inv1": ("逆1失败", "BTC/ETH 等 5m · Always-in 逆1失败 · 1R"),
         "third_fail": ("第三根未遂", "BTC/ETH 等 5m · 第二根逆势K反手 · 1R"),
@@ -408,7 +461,15 @@ async def profile_cards(session: AsyncSession, config: StrategyConfig) -> list[d
         hold = ov.get("max_hold_minutes")
         direction = str(ov.get("direction") or "long")
         entry_mode = str(ov.get("entry_mode") or "")
-        if is_structure_entry(entry_mode=entry_mode):
+        if is_bias_entry(entry_mode=entry_mode):
+            nested = ov.get("bias") or {}
+            th = str(nested.get("threshold") or "2.00")
+            lev = str(ov.get("leverage") or "7")
+            levels = str(ov.get("max_levels") or "5")
+            gap = str(ov.get("wave_gap_pct") or "1.50")
+            mode_label = "混合" if str(ov.get("margin_mode") or "isolated") == "cross" else "逐仓"
+            subtitle = f"{mode_label} · {len(ov.get('universe') or [])}币 2h · BIAS±{th}% · {lev}x · {levels}档{gap}% · 止盈 {tp}%"
+        elif is_structure_entry(entry_mode=entry_mode):
             timeframe = str(ov.get("signal_timeframe") or "5m")
             universe_count = len(ov.get("universe") or [])
             target_r = str(ov.get("target_r") or "1")
@@ -488,8 +549,8 @@ async def list_fills(session: AsyncSession, limit: int = 200, profile: str = "sh
     if ledger_id is None:
         return []
     rows = (
-        await session.scalars(
-            select(Fill)
+        await session.execute(
+            select(Fill, StrategyCycle.config_snapshot_json)
             .join(Order, Fill.order_id == Order.id)
             .join(StrategyCycle, Order.cycle_id == StrategyCycle.id)
             .where(StrategyCycle.ledger_id == ledger_id)
@@ -497,21 +558,25 @@ async def list_fills(session: AsyncSession, limit: int = 200, profile: str = "sh
             .limit(limit)
         )
     ).all()
-    return [
-        {
-            "fillId": row.fill_id,
-            "time": isoformat_z(row.fill_time),
-            "instId": row.inst_id,
-            "side": row.side,
-            "price": str(row.price),
-            "size": str(row.size),
-            "fee": str(row.fee),
-            "realizedPnl": str(row.realized_pnl),
-            "clientOrderId": row.client_order_id,
-            "exchangeOrderId": row.exchange_order_id,
-        }
-        for row in rows
-    ]
+    out = []
+    for row, snap in rows:
+        if isinstance(snap, dict) and snap.get("source") == "unmatched_close_fill":
+            continue
+        out.append(
+            {
+                "fillId": row.fill_id,
+                "time": isoformat_z(row.fill_time),
+                "instId": row.inst_id,
+                "side": row.side,
+                "price": str(row.price),
+                "size": str(row.size),
+                "fee": str(row.fee),
+                "realizedPnl": str(row.realized_pnl),
+                "clientOrderId": row.client_order_id,
+                "exchangeOrderId": row.exchange_order_id,
+            }
+        )
+    return out
 
 
 async def list_events(session: AsyncSession, limit: int = 200) -> list[dict]:
@@ -589,6 +654,7 @@ async def list_cycles(
             )
         ).all()
     )
+    rows = [row for row in rows if not _is_orphan_flatten(row)]
     if not rows:
         return []
     last_map = await _last_price_map(session)
@@ -625,6 +691,23 @@ async def list_cycles(
         unrealized, last_px = _cycle_unrealized(row, spec, last_map)
         if row.status == CycleStatus.CLOSED.value:
             unrealized = None
+        snap = row.config_snapshot_json or {}
+        avg = None if row.average_price is None else D(str(row.average_price))
+        short = is_short(row.direction or "long")
+        lever = D(str(snap.get("leverage") or "10"))
+        stop_px = effective_stop_price(
+            snapshot=snap,
+            average_price=avg,
+            max_levels=int(row.max_levels or 0),
+            filled_levels=[
+                (lv.level_number, D(str(lv.fill_avg_price or lv.target_price)))
+                for lv in levels
+                if lv.status == "FILLED"
+            ],
+            short=short,
+            leverage=lever,
+        )
+        liq_px = estimated_liq_price(avg, lever, short=short) if avg is not None else None
         result.append(
             {
                 "id": row.id,
@@ -638,10 +721,13 @@ async def list_cycles(
                 "lastPrice": None if last_px is None else str(last_px),
                 "unrealizedPnl": None if unrealized is None else str(unrealized),
                 "takeProfitPrice": None if row.take_profit_price is None else str(row.take_profit_price),
+                "stopLossPrice": None if stop_px is None else str(stop_px),
+                "liqPrice": None if liq_px is None else str(liq_px),
                 "trailArmed": bool(row.trail_armed),
                 "trailHigh": None if row.trail_high is None else str(row.trail_high),
                 "trailStopPrice": None if row.trail_stop_price is None else str(row.trail_stop_price),
                 "currentLevel": row.current_level,
+                "maxLevels": row.max_levels,
                 "positionContracts": str(row.position_contracts),
                 "margin": None if margin is None else str(margin),
                 "notional": None if notional is None else str(notional),

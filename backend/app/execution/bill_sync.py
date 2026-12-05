@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -14,6 +15,11 @@ from app.models.tables import AccountBill, Fill, Order, StrategyCycle, StrategyL
 
 _LAST_SYNC_MONO = 0.0
 _SYNC_INTERVAL_SEC = 30.0
+_FUNDING_TYPES = frozenset({"8", "fund"})
+_PNL_TYPES = frozenset({"2", "pnl"})
+_LIQ_TYPES = frozenset({"5"})
+# 平仓成交入账后，Gate account_book 的 pnl 可能晚几秒才出来。
+_CLOSE_BILL_SLACK = timedelta(minutes=5)
 
 
 def split_by_weights(amount: Decimal, weights: dict[str, Decimal]) -> dict[str, Decimal]:
@@ -81,14 +87,19 @@ async def ingest_bill(session: AsyncSession, payload: dict[str, Any]) -> bool:
     )
     session.add(bill)
     allocated: dict[str, Decimal] = {}
-    if bill_type == "8":
+    if bill_type in _FUNDING_TYPES:
         allocated = await _allocate(session, inst_id, bill_time, pnl)
         await _apply_to_ledgers(session, allocated, funding=True)
-    elif bill_type == "5":
+    elif bill_type in _LIQ_TYPES:
         cost = abs(fee)
         if cost > ZERO:
             allocated = await _allocate(session, inst_id, bill_time, cost)
             await _apply_to_ledgers(session, allocated, funding=False)
+    elif bill_type in _PNL_TYPES:
+        allocated = await _allocate(session, inst_id, bill_time, pnl)
+        if not allocated:
+            allocated = await _allocate_any_ledger(session, inst_id, bill_time, pnl)
+        # 账本 realized 由 rebuild_realized_pnl_from_bills 按账单 SET，避免和成交重算双计。
     bill.allocated_json = {key: str(value) for key, value in allocated.items()}
     await session.flush()
     return True
@@ -131,7 +142,8 @@ async def _allocate(
         ledger = await session.get(StrategyLedger, cycle.ledger_id)
         if ledger is not None:
             started = _aware(ledger.started_at)
-            if started is not None and bill_time < started:
+            billed = _aware(bill_time)
+            if started is not None and billed is not None and billed < started:
                 continue
         if not _cycle_covers(cycle, bill_time):
             continue
@@ -146,11 +158,45 @@ async def _allocate(
 def _cycle_covers(cycle: StrategyCycle, bill_time: datetime) -> bool:
     started = _aware(cycle.started_at)
     closed = _aware(cycle.closed_at)
-    if started is not None and started > bill_time:
+    billed = _aware(bill_time)
+    if billed is None:
+        return True
+    if started is not None and started > billed:
         return False
-    if closed is not None and closed < bill_time:
+    if closed is not None and closed + _CLOSE_BILL_SLACK < billed:
         return False
     return True
+
+
+async def _allocate_any_ledger(
+    session: AsyncSession,
+    inst_id: str,
+    bill_time: datetime,
+    amount: Decimal,
+) -> dict[str, Decimal]:
+    """关仓后账单对不上周期时，记到该币有过仓、且账本已启动的账本上。"""
+    if amount == ZERO:
+        return {}
+    billed = _aware(bill_time)
+    weights: dict[str, Decimal] = {}
+    cycles = (await session.scalars(select(StrategyCycle))).all()
+    for cycle in cycles:
+        if inst_id and cycle.inst_id != inst_id:
+            continue
+        ledger = await session.get(StrategyLedger, cycle.ledger_id)
+        if ledger is None:
+            continue
+        started = _aware(ledger.started_at)
+        if started is not None and billed is not None and billed < started:
+            continue
+        weights[cycle.ledger_id] = D(str(weights.get(cycle.ledger_id) or 0)) + ONE
+    if not weights:
+        for ledger in (await session.scalars(select(StrategyLedger))).all():
+            started = _aware(ledger.started_at)
+            if started is not None and billed is not None and billed < started:
+                continue
+            weights[ledger.id] = ONE
+    return split_by_weights(amount, weights)
 
 
 async def sync_account_bills(session: AsyncSession, client: Any, *, force: bool = False) -> int:
@@ -180,6 +226,90 @@ async def sync_account_bills(session: AsyncSession, client: Any, *, force: bool 
             if not after or len(rows) < 100:
                 break
     await rebuild_trading_fees_from_fills(session)
+    from app.execution.fill_sync import rebuild_realized_pnl_from_fills
+
+    await apply_unallocated_funding_bills(session)
+    await rebuild_realized_pnl_from_fills(session)
+    await apply_unallocated_pnl_bills(session)
+    await rebuild_realized_pnl_from_bills(session)
+    return applied
+
+
+async def apply_unallocated_pnl_bills(session: AsyncSession) -> int:
+    bills = (
+        await session.scalars(select(AccountBill).where(AccountBill.bill_type.in_(tuple(_PNL_TYPES))))
+    ).all()
+    applied = 0
+    for bill in bills:
+        allocated = bill.allocated_json if isinstance(bill.allocated_json, dict) else {}
+        if allocated:
+            continue
+        amount = D(str(bill.pnl or 0))
+        if amount == ZERO:
+            continue
+        parts = await _allocate(session, bill.inst_id, bill.bill_time, amount)
+        if not parts:
+            parts = await _allocate_any_ledger(session, bill.inst_id, bill.bill_time, amount)
+        if not parts:
+            continue
+        bill.allocated_json = {key: str(value) for key, value in parts.items()}
+        applied += 1
+    if applied:
+        await session.flush()
+    return applied
+
+
+async def rebuild_realized_pnl_from_bills(session: AsyncSession) -> bool:
+    """有交易所 pnl 账单时，账本已实现以账单为准，不再用均价估算。"""
+    bills = (
+        await session.scalars(select(AccountBill).where(AccountBill.bill_type.in_(tuple(_PNL_TYPES))))
+    ).all()
+    if not bills:
+        return False
+    by_ledger: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    allocated_any = False
+    for bill in bills:
+        allocated = bill.allocated_json if isinstance(bill.allocated_json, dict) else {}
+        if not allocated:
+            continue
+        allocated_any = True
+        for ledger_id, amount in allocated.items():
+            by_ledger[str(ledger_id)] += D(amount)
+    if not allocated_any:
+        return False
+    for ledger in (await session.scalars(select(StrategyLedger))).all():
+        target = by_ledger.get(ledger.id, ZERO)
+        if D(str(ledger.realized_pnl or 0)) == target:
+            continue
+        ledger.realized_pnl = target
+        recompute_ledger_equity(ledger)
+    await session.flush()
+    return True
+
+
+async def apply_unallocated_funding_bills(session: AsyncSession) -> int:
+    """Gate account_book 的 fund 与 OKX type=8 一样要进账本。"""
+    bills = (
+        await session.scalars(
+            select(AccountBill).where(AccountBill.bill_type.in_(tuple(_FUNDING_TYPES)))
+        )
+    ).all()
+    applied = 0
+    for bill in bills:
+        allocated = bill.allocated_json if isinstance(bill.allocated_json, dict) else {}
+        if allocated:
+            continue
+        amount = D(str(bill.pnl or 0))
+        if amount == ZERO:
+            continue
+        parts = await _allocate(session, bill.inst_id, bill.bill_time, amount)
+        if not parts:
+            continue
+        await _apply_to_ledgers(session, parts, funding=True)
+        bill.allocated_json = {key: str(value) for key, value in parts.items()}
+        applied += 1
+    if applied:
+        await session.flush()
     return applied
 
 

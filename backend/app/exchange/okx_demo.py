@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlencode
 
@@ -8,7 +9,13 @@ import httpx
 from app.core.settings import Settings
 from app.exchange.base import ExchangeClient
 from app.exchange.errors import ORDER_MISSING_CODES, OkxApiError
-from app.exchange.signing import assert_demo_rest_base, compact_json, rest_timestamp, sign
+from app.exchange.signing import (
+    assert_demo_rest_base,
+    compact_json,
+    rest_timestamp,
+    set_server_time_offset,
+    sign,
+)
 
 
 class OkxDemoClient(ExchangeClient):
@@ -24,6 +31,21 @@ class OkxDemoClient(ExchangeClient):
         assert_demo_rest_base(settings.okx_rest_base_url)
         self._settings = settings
         self._client = client
+        self._time_offset = timedelta(0)
+        self._time_synced = False
+
+    async def _sync_server_time(self) -> None:
+        if self._time_synced:
+            return
+        data = await self._request("GET", "/api/v5/public/time", private=False)
+        raw = (data[0] or {}).get("ts") if data else None
+        if not raw:
+            self._time_synced = True
+            return
+        server = datetime.fromtimestamp(int(raw) / 1000, timezone.utc)
+        self._time_offset = server - datetime.now(timezone.utc)
+        set_server_time_offset(self._time_offset)
+        self._time_synced = True
 
     def _headers(self, method: str, request_path: str, body: str = "", private: bool = False) -> dict[str, str]:
         headers = {
@@ -33,7 +55,7 @@ class OkxDemoClient(ExchangeClient):
         if private:
             if not self._settings.okx_api_key:
                 raise RuntimeError("demo_order 需要模拟盘 API Key")
-            timestamp = rest_timestamp()
+            timestamp = rest_timestamp(datetime.now(timezone.utc) + self._time_offset)
             headers.update(
                 {
                     "OK-ACCESS-KEY": self._settings.okx_api_key,
@@ -52,7 +74,7 @@ class OkxDemoClient(ExchangeClient):
 
     async def _http(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=10.0)
+            self._client = httpx.AsyncClient(timeout=20.0, trust_env=False)
         return self._client
 
     async def _request(
@@ -63,11 +85,15 @@ class OkxDemoClient(ExchangeClient):
         json_body: dict[str, Any] | None = None,
         private: bool = False,
     ) -> Any:
+        if private:
+            await self._sync_server_time()
         query = f"?{urlencode(params)}" if params else ""
         request_path = f"{path}{query}"
         body = compact_json(json_body) if json_body is not None else ""
         url = f"{self._settings.okx_rest_base_url}{request_path}"
         headers = self._headers(method, request_path, body, private=private)
+        if private and method.upper() == "POST":
+            print(f"OKX POST {path} {body}", flush=True)
         http = await self._http()
         try:
             response = await http.request(

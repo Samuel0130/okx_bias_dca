@@ -52,10 +52,10 @@ async def health(
     return {
         "ok": True,
         "tradingEnv": settings.trading_env,
-        "simulatedTrading": settings.okx_simulated_trading,
+        "simulatedTrading": settings.simulated_trading_header,
         "liveTradingEnabled": settings.enable_live_trading,
         "executionPhase": settings.execution_phase,
-        "label": "OKX 模拟盘",
+        "label": settings.venue_label,
         "strategyReady": bool(control.strategy_ready) if control else False,
         "wsConnected": bool(control.ws_connected) if control else False,
         "lastReconcileAt": isoformat_z(control.last_reconcile_at) if control else None,
@@ -69,10 +69,10 @@ async def reconcile_now(
     settings: Settings = Depends(get_settings),
     config: StrategyConfig = Depends(config_dep),
 ) -> dict:
-    from app.exchange.okx_demo import OkxDemoClient
+    from app.exchange.factory import make_exchange_client
     from app.reconciliation.service import ReconciliationService
 
-    client = OkxDemoClient(settings)
+    client = make_exchange_client(settings)
     service = ReconciliationService(client, config)
     run = await service.run(session)
     await client.close()
@@ -158,13 +158,13 @@ async def flatten(
     才返回 2xx。失败时保持 ``flattening/pause/stop_new_entries``，避免
     worker 在不完整清理后继续开仓。
     """
-    if settings.trading_env != "demo" or settings.execution_phase != "demo_order":
+    if settings.execution_phase != "demo_order":
         raise HTTPException(status_code=409, detail="当前运行阶段不能执行交易所全平")
     client = None
     try:
-        from app.exchange.okx_demo import OkxDemoClient
+        from app.exchange.factory import make_exchange_client
 
-        client = OkxDemoClient(settings)
+        client = make_exchange_client(settings)
         return await flatten_all(session, client, config)
     except FlattenError as exc:
         detail: dict = {"message": str(exc)}
@@ -183,13 +183,13 @@ async def flatten_one(
     config: StrategyConfig = Depends(config_dep),
 ) -> dict:
     """撤销并平掉单个合约的模拟盘仓位，同步清理本地对应周期。"""
-    if settings.trading_env != "demo" or settings.execution_phase != "demo_order":
+    if settings.execution_phase != "demo_order":
         raise HTTPException(status_code=409, detail="当前运行阶段不能执行交易所平仓")
     client = None
     try:
-        from app.exchange.okx_demo import OkxDemoClient
+        from app.exchange.factory import make_exchange_client
 
-        client = OkxDemoClient(settings)
+        client = make_exchange_client(settings)
         return await flatten_instrument(session, client, config, inst_id)
     except FlattenError as exc:
         detail: dict = {"message": str(exc)}

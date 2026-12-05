@@ -19,6 +19,14 @@ def test_abandoned_closes_are_not_successful_trades():
     assert is_successful_closed_trade(_cycle(close_reason="pullback_timeout")) is False
     assert is_successful_closed_trade(_cycle(close_reason="dropped_from_ranking_no_position")) is False
     assert is_successful_closed_trade(_cycle(close_reason="switch_to_demo_order")) is False
+    assert is_successful_closed_trade(
+        _cycle(
+            close_reason="manual_flatten",
+            average_price=D("1666"),
+            realized_pnl="-2.3",
+            config_snapshot_json={"source": "unmatched_close_fill"},
+        )
+    ) is False
 
 
 def test_filled_close_counts_as_successful_trade():

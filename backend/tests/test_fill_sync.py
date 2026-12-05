@@ -1,10 +1,10 @@
-from app.core.decimal_utils import D
+from app.core.decimal_utils import D, ZERO
 import pytest
 from datetime import datetime, timezone
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.execution.fill_sync import ingest_fill, resolve_fill_price_for_position
+from app.execution.fill_sync import ingest_fill, rebuild_realized_pnl_from_fills, resolve_fill_price_for_position
 from app.models.tables import Base, Fill, InstrumentMetadata, Order, StrategyCycle, StrategyLedger, WaveLevel
 from app.strategy.state_machine import CycleStatus
 
@@ -303,4 +303,254 @@ async def test_unmatched_close_does_not_double_pnl_when_open_fills_exist():
         assert abs(D(str(led.realized_pnl)) - D("10.208")) < D("0.0001")
         # 开仓费 + 两笔平仓费
         assert abs(D(str(fresh.total_fee)) - D("2.00126")) < D("0.0001")
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_gate_close_fill_without_pnl_uses_average():
+    """Gate my_trades 没有 fillPnl：止盈必须用均价算出已实现，不能记成 0。"""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        ledger = StrategyLedger(
+            name="bias_cross",
+            initial_equity=D("1000"),
+            current_equity=D("1000"),
+            available_equity=D("1000"),
+            peak_equity=D("1000"),
+            started_at=datetime(2026, 12, 3, tzinfo=timezone.utc),
+        )
+        session.add(ledger)
+        await session.flush()
+        cycle = StrategyCycle(
+            short_id="C0BEFD",
+            ledger_id=ledger.id,
+            inst_id="DOGE-USDT-SWAP",
+            direction="long",
+            status=CycleStatus.OPEN.value,
+            position_contracts=D("250"),
+            average_price=D("0.05559"),
+            anchor_price=D("0.05559"),
+            wave_gap_pct=D("1.5"),
+            max_levels=2,
+            calculation_mode="geometric",
+            sizing_mode="equity_margin_pct",
+            take_profit_mode="net_profit",
+            config_snapshot_json={},
+        )
+        session.add(cycle)
+        await session.flush()
+        order = Order(
+            cycle_id=cycle.id,
+            inst_id=cycle.inst_id,
+            client_order_id="WDCAC0BEFDTPCLOSE01",
+            exchange_order_id="56013526880546573",
+            side="sell",
+            position_side="long",
+            action="CLOSE",
+            ord_type="market",
+            target_sz=D("250"),
+            filled_sz=D("0"),
+            status="FILLED",
+        )
+        session.add(order)
+        session.add(
+            InstrumentMetadata(
+                inst_id=cycle.inst_id,
+                inst_type="SWAP",
+                settle_ccy="USDT",
+                ct_val="10",
+                ct_mult="1",
+                ct_type="linear",
+                lot_sz="1",
+                min_sz="1",
+                tick_sz="0.00001",
+                state="live",
+            )
+        )
+        await session.commit()
+        ts = str(int(datetime(2026, 12, 4, 13, 30, 13, tzinfo=timezone.utc).timestamp() * 1000))
+        await ingest_fill(
+            session,
+            {
+                "tradeId": "238631139",
+                "ordId": "56013526880546573",
+                "clOrdId": "WDCAC0BEFDTPCLOSE01",
+                "instId": "DOGE-USDT-SWAP",
+                "side": "sell",
+                "posSide": "long",
+                "fillSz": "159",
+                "fillPx": "0.05637",
+                "fee": "0.043021584",
+                "state": "filled",
+                "ts": ts,
+            },
+        )
+        await ingest_fill(
+            session,
+            {
+                "tradeId": "238631140",
+                "ordId": "56013526880546573",
+                "clOrdId": "WDCAC0BEFDTPCLOSE01",
+                "instId": "DOGE-USDT-SWAP",
+                "side": "sell",
+                "posSide": "long",
+                "fillSz": "91",
+                "fillPx": "0.05636",
+                "fee": "0.024618048",
+                "state": "filled",
+                "ts": ts,
+            },
+        )
+        await session.commit()
+        fresh = await session.get(StrategyCycle, cycle.id)
+        led = await session.get(StrategyLedger, ledger.id)
+        assert fresh is not None and led is not None
+        assert fresh.status == CycleStatus.CLOSED.value
+        # Gate 账单：1.2402 + 0.7007 = 1.9409
+        assert abs(D(str(fresh.realized_pnl)) - D("1.9409")) < D("0.0001")
+        assert abs(D(str(led.realized_pnl)) - D("1.9409")) < D("0.0001")
+        assert D(str(fresh.realized_pnl)) - D(str(fresh.total_fee)) > ZERO
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_realized_pnl_backfills_zero_close():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        ledger = StrategyLedger(
+            name="bias_cross",
+            initial_equity=D("1000"),
+            current_equity=D("999"),
+            available_equity=D("999"),
+            peak_equity=D("1000"),
+            realized_pnl=D("0"),
+            total_fee=D("0.13"),
+            started_at=datetime(2026, 12, 3, tzinfo=timezone.utc),
+        )
+        session.add(ledger)
+        await session.flush()
+        cycle = StrategyCycle(
+            short_id="C0BEFD",
+            ledger_id=ledger.id,
+            inst_id="DOGE-USDT-SWAP",
+            direction="long",
+            status=CycleStatus.CLOSED.value,
+            position_contracts=D("0"),
+            average_price=D("0.05559"),
+            anchor_price=D("0.05559"),
+            wave_gap_pct=D("1.5"),
+            max_levels=2,
+            calculation_mode="geometric",
+            sizing_mode="equity_margin_pct",
+            take_profit_mode="net_profit",
+            realized_pnl=D("0"),
+            total_fee=D("0.134347632"),
+            close_reason="take_profit",
+            closed_at=datetime(2026, 12, 4, 13, 30, 13, tzinfo=timezone.utc),
+            config_snapshot_json={},
+        )
+        session.add(cycle)
+        await session.flush()
+        open_order = Order(
+            cycle_id=cycle.id,
+            inst_id=cycle.inst_id,
+            client_order_id="WDCAC0BEFDL01OPEN01",
+            side="buy",
+            position_side="long",
+            action="OPEN",
+            ord_type="market",
+            status="FILLED",
+            target_sz=D("125"),
+            filled_sz=D("125"),
+        )
+        close_order = Order(
+            cycle_id=cycle.id,
+            inst_id=cycle.inst_id,
+            client_order_id="WDCAC0BEFDTPCLOSE01",
+            side="sell",
+            position_side="long",
+            action="CLOSE",
+            ord_type="market",
+            status="FILLED",
+            target_sz=D("250"),
+            filled_sz=D("250"),
+        )
+        session.add_all([open_order, close_order])
+        await session.flush()
+        session.add(
+            Fill(
+                fill_id="238542218",
+                order_id=open_order.id,
+                inst_id=cycle.inst_id,
+                side="buy",
+                position_side="long",
+                price=D("0.05599"),
+                size=D("125"),
+                fee=D("0.033594"),
+                fee_currency="USDT",
+                realized_pnl=D("0"),
+                fill_time=datetime(2026, 12, 3, 21, 0, tzinfo=timezone.utc),
+            )
+        )
+        session.add(
+            Fill(
+                fill_id="238631139",
+                order_id=close_order.id,
+                inst_id=cycle.inst_id,
+                side="sell",
+                position_side="long",
+                price=D("0.05637"),
+                size=D("159"),
+                fee=D("0.043021584"),
+                fee_currency="USDT",
+                realized_pnl=D("0"),
+                fill_time=datetime(2026, 12, 4, 13, 30, 13, tzinfo=timezone.utc),
+            )
+        )
+        session.add(
+            Fill(
+                fill_id="238631140",
+                order_id=close_order.id,
+                inst_id=cycle.inst_id,
+                side="sell",
+                position_side="long",
+                price=D("0.05636"),
+                size=D("91"),
+                fee=D("0.024618048"),
+                fee_currency="USDT",
+                realized_pnl=D("0"),
+                fill_time=datetime(2026, 12, 4, 13, 30, 13, tzinfo=timezone.utc),
+            )
+        )
+        session.add(
+            InstrumentMetadata(
+                inst_id=cycle.inst_id,
+                inst_type="SWAP",
+                settle_ccy="USDT",
+                ct_val="10",
+                ct_mult="1",
+                ct_type="linear",
+                lot_sz="1",
+                min_sz="1",
+                tick_sz="0.00001",
+                state="live",
+            )
+        )
+        await session.commit()
+        changed = await rebuild_realized_pnl_from_fills(session)
+        await session.commit()
+        assert changed == 1
+        fresh = await session.get(StrategyCycle, cycle.id)
+        led = await session.get(StrategyLedger, ledger.id)
+        assert fresh is not None and led is not None
+        assert abs(D(str(fresh.realized_pnl)) - D("1.9409")) < D("0.0001")
+        assert abs(D(str(led.realized_pnl)) - D("1.9409")) < D("0.0001")
+        again = await rebuild_realized_pnl_from_fills(session)
+        assert again == 0
     await engine.dispose()

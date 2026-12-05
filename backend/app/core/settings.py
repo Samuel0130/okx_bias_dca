@@ -1,9 +1,18 @@
-"""环境与运行时设置。第一阶段强制锁定 OKX 模拟盘。"""
+"""环境与运行时设置。demo=Gate 测试网，live=Gate 实盘。"""
 
 from functools import lru_cache
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.exchange.gate_sign import (
+    assert_allowed_rest_base,
+    assert_allowed_ws,
+    is_live_rest,
+    is_live_ws,
+    is_testnet_rest,
+    is_testnet_ws,
+)
 
 
 class Settings(BaseSettings):
@@ -15,8 +24,7 @@ class Settings(BaseSettings):
     )
 
     app_env: str = Field(default="development")
-    trading_env: str = Field(default="demo")
-    okx_simulated_trading: str = Field(default="1")
+    trading_env: str = Field(default="live")
     enable_live_trading: bool = Field(default=False)
     execution_phase: str = Field(default="signal_only")
 
@@ -25,14 +33,10 @@ class Settings(BaseSettings):
     )
     redis_url: str = Field(default="redis://localhost:6379/0")
 
-    okx_api_key: str = Field(default="")
-    okx_api_secret: str = Field(default="")
-    okx_api_passphrase: str = Field(default="")
-
-    okx_rest_base_url: str = Field(default="https://openapi.okx.com")
-    okx_ws_public_url: str = Field(default="wss://wspap.okx.com:8443/ws/v5/public")
-    okx_ws_private_url: str = Field(default="wss://wspap.okx.com:8443/ws/v5/private")
-    okx_ws_business_url: str = Field(default="wss://wspap.okx.com:8443/ws/v5/business")
+    gate_api_key: str = Field(default="")
+    gate_api_secret: str = Field(default="")
+    gate_rest_base_url: str = Field(default="https://api.gateio.ws")
+    gate_ws_url: str = Field(default="wss://fx-ws.gateio.ws/v4/ws/usdt")
 
     strategy_config_path: str = Field(default="../config/strategy.demo.yaml")
     backend_cors_origins: str = Field(default="http://localhost:3000,http://127.0.0.1:3000")
@@ -40,24 +44,10 @@ class Settings(BaseSettings):
 
     @field_validator("trading_env")
     @classmethod
-    def _demo_only(cls, value: str) -> str:
-        if value != "demo":
-            raise RuntimeError("第一阶段禁止连接真实交易环境")
+    def _env(cls, value: str) -> str:
+        if value not in {"demo", "live"}:
+            raise RuntimeError(f"非法 TRADING_ENV={value}，允许: demo, live")
         return value
-
-    @field_validator("enable_live_trading")
-    @classmethod
-    def _no_live(cls, value: bool) -> bool:
-        if value:
-            raise RuntimeError("第一阶段禁止启用实盘交易")
-        return value
-
-    @field_validator("okx_simulated_trading")
-    @classmethod
-    def _simulated_header(cls, value: str) -> str:
-        if str(value) != "1":
-            raise RuntimeError("第一阶段必须设置 OKX_SIMULATED_TRADING=1")
-        return str(value)
 
     @field_validator("execution_phase")
     @classmethod
@@ -68,17 +58,23 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _lock_demo_endpoints(self) -> "Settings":
-        forbidden_ws = (
-            "wss://ws.okx.com",
-            "wss://wsaws.okx.com",
-        )
-        for url in (self.okx_ws_public_url, self.okx_ws_private_url, self.okx_ws_business_url):
-            lowered = url.lower()
-            if any(lowered.startswith(prefix) for prefix in forbidden_ws):
-                raise RuntimeError(f"禁止使用实盘 WebSocket 地址: {url}")
-            if "wspap.okx.com" not in lowered:
-                raise RuntimeError(f"第一阶段 WebSocket 必须使用模拟盘 wspap.okx.com: {url}")
+    def _lock_endpoints(self) -> "Settings":
+        assert_allowed_rest_base(self.gate_rest_base_url)
+        assert_allowed_ws(self.gate_ws_url)
+        if self.trading_env == "live":
+            if not self.enable_live_trading:
+                raise RuntimeError("实盘需要 ENABLE_LIVE_TRADING=true")
+            if not is_live_rest(self.gate_rest_base_url):
+                raise RuntimeError(f"实盘必须使用 Gate 正式站 REST: {self.gate_rest_base_url}")
+            if not is_live_ws(self.gate_ws_url):
+                raise RuntimeError(f"实盘必须使用 Gate 正式站 WebSocket: {self.gate_ws_url}")
+        else:
+            if self.enable_live_trading:
+                raise RuntimeError("测试网不能开 ENABLE_LIVE_TRADING")
+            if not is_testnet_rest(self.gate_rest_base_url):
+                raise RuntimeError(f"测试网必须使用 Gate 测试网 REST: {self.gate_rest_base_url}")
+            if not is_testnet_ws(self.gate_ws_url):
+                raise RuntimeError(f"测试网必须使用 Gate 测试网 WebSocket: {self.gate_ws_url}")
         return self
 
     @property
@@ -87,12 +83,13 @@ class Settings(BaseSettings):
 
     @property
     def simulated_trading_header(self) -> str:
-        return "1"
+        return "0" if self.enable_live_trading else "1"
+
+    @property
+    def venue_label(self) -> str:
+        return "Gate 实盘" if self.trading_env == "live" else "Gate 测试网"
 
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    settings = Settings()
-    if settings.trading_env != "demo":
-        raise RuntimeError("第一阶段禁止连接真实交易环境")
-    return settings
+    return Settings()

@@ -30,11 +30,17 @@ class UnsupportedContractTypeError(ValueError):
     pass
 
 
-def notional_of(contracts: Decimal, price: Decimal, spec: InstrumentSpec) -> Decimal:
-    if spec.ct_type != "linear":
+def _require_linear(spec: InstrumentSpec) -> None:
+    # Gate USDT 永续没有 OKX 的 ctType；空值按线性合约处理。
+    ct_type = (spec.ct_type or "linear").strip().lower()
+    if ct_type != "linear":
         raise UnsupportedContractTypeError(
             f"{spec.inst_id} ctType={spec.ct_type}，第一阶段仅支持 USDT 线性永续"
         )
+
+
+def notional_of(contracts: Decimal, price: Decimal, spec: InstrumentSpec) -> Decimal:
+    _require_linear(spec)
     return contracts * spec.ct_val * spec.ct_mult * price
 
 
@@ -52,10 +58,7 @@ def contracts_from_notional(
             rejected=True,
             reason="价格或名义金额非正",
         )
-    if spec.ct_type != "linear":
-        raise UnsupportedContractTypeError(
-            f"{spec.inst_id} ctType={spec.ct_type}，第一阶段仅支持 USDT 线性永续"
-        )
+    _require_linear(spec)
     unit_notional = spec.ct_val * spec.ct_mult * price
     if unit_notional <= ZERO:
         return ContractSizeResult(

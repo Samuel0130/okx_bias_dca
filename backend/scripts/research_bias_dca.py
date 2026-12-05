@@ -26,16 +26,17 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(ROOT / "backend" / "scripts"))
 
-CACHE = ROOT / "data" / "backtest_week" / "candles_5m"
+CACHE_ROOT = ROOT / "data" / "backtest_week"
+CACHE = CACHE_ROOT / "candles_5m"
 CONFIG = ROOT / "config" / "strategy.demo.yaml"
 OUT = ROOT / "data" / "bias_dca_research.json"
 OUT_SHARED = ROOT / "data" / "bias_dca_shared.json"
 OUT_SLICE = ROOT / "data" / "bias_dca_slice100.json"
 DEFAULT_COINS = (
-    "SOL",
-    "DOGE",
-    "XRP",
     "ZEC",
+    "SOL",
+    "XRP",
+    "HYPE",
     "PEPE",
 )
 FEE = 0.0006
@@ -44,6 +45,13 @@ MMR = 0.004
 INITIAL = 1000.0
 BAR_5M_MS = 5 * 60 * 1000
 TF_FACTOR = {"5m": 1, "15m": 3, "2h": 24, "4h": 48, "8h": 96, "1d": 288}
+TF_FACTOR_2H = {"2h": 1, "4h": 2, "8h": 4, "1d": 12}
+ACTIVE_TF = TF_FACTOR
+SOURCE_BAR_MS = BAR_5M_MS
+CANDLE_DIR = {
+    "5m": CACHE_ROOT / "candles_5m",
+    "2H": CACHE_ROOT / "candles_2h",
+}
 
 
 def parse_ms(text: str) -> int:
@@ -73,8 +81,9 @@ class Params:
     max_total_margin: float
 
 
-def load_5m(coin: str, start_ms: int, end_ms: int) -> tuple[np.ndarray, ...]:
-    path = CACHE / f"{coin}-USDT-SWAP.json"
+def load_bars(coin: str, start_ms: int, end_ms: int, bar: str = "5m") -> tuple[np.ndarray, ...]:
+    folder = CANDLE_DIR[bar]
+    path = folder / f"{coin}-USDT-SWAP.json"
     raw = json.loads(path.read_text(encoding="utf-8"))
     rows = sorted(
         (
@@ -87,13 +96,17 @@ def load_5m(coin: str, start_ms: int, end_ms: int) -> tuple[np.ndarray, ...]:
         key=lambda row: int(row[0]),
     )
     if len(rows) < 200:
-        raise RuntimeError(f"{coin} 5m bars={len(rows)}")
+        raise RuntimeError(f"{coin} {bar} bars={len(rows)}")
     ts = np.asarray([int(row[0]) for row in rows], dtype=np.int64)
     opened = np.asarray([float(row[1]) for row in rows])
     high = np.asarray([float(row[2]) for row in rows])
     low = np.asarray([float(row[3]) for row in rows])
     closed = np.asarray([float(row[4]) for row in rows])
     return ts, opened, high, low, closed
+
+
+def load_5m(coin: str, start_ms: int, end_ms: int) -> tuple[np.ndarray, ...]:
+    return load_bars(coin, start_ms, end_ms, "5m")
 
 
 def aggregate(ts: np.ndarray, o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, factor: int):
@@ -133,14 +146,14 @@ def htf_arrays(
     tf: str,
     sma_len: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    factor = TF_FACTOR.get(tf)
+    factor = ACTIVE_TF.get(tf)
     if not factor or factor <= 1:
         return None
     if len(ts) < factor * sma_len:
         return None
     h_ts, _, _, _, h_c = aggregate(ts, opened, high, low, closed, factor)
     h_ma = sma(h_c, sma_len)
-    close_ms = h_ts + factor * BAR_5M_MS
+    close_ms = h_ts + factor * SOURCE_BAR_MS
     return close_ms, h_c, h_ma
 
 
@@ -381,37 +394,46 @@ def _empty_book() -> dict:
 def simulate_shared(
     series: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
     params: Params,
+    initial: float = INITIAL,
+    record_curve: bool = False,
 ) -> dict:
-    """One 1000U book. Isolated per coin, shared cash/margin caps."""
+    """One shared book. Isolated per coin, shared cash/margin caps."""
     states: dict[str, dict] = {}
     for coin, (ts, o, h, l, c) in series.items():
         ma = sma(c, params.sma_len)
         bias = (c / ma - 1.0) * 100.0
         index = {int(t): i for i, t in enumerate(ts)}
-        states[coin] = {
-            "ts": ts,
-            "o": o,
-            "h": h,
-            "l": l,
-            "c": c,
-            "bias": bias,
-            "index": index,
-            "book": _empty_book(),
-            "pnl": 0.0,
-            "trades": 0,
-            "wins": 0,
-            "liqs": 0,
-            "skipped": 0,
-        }
+        locks = (1, -1) if params.dual_hold else (0,)
+        for lock in locks:
+            key = coin if lock == 0 else f"{coin}:{'L' if lock > 0 else 'S'}"
+            states[key] = {
+                "label": coin,
+                "lock": lock,
+                "ts": ts,
+                "o": o,
+                "h": h,
+                "l": l,
+                "c": c,
+                "bias": bias,
+                "index": index,
+                "book": _empty_book(),
+                "pnl": 0.0,
+                "trades": 0,
+                "wins": 0,
+                "liqs": 0,
+                "skipped": 0,
+            }
     timeline = sorted({int(t) for st in states.values() for t in st["ts"]})
     bar_ms = 2 * 60 * 60 * 1000
-    equity = INITIAL
-    peak = INITIAL
+    equity = initial
+    peak = initial
     max_dd = 0.0
     fees = 0.0
     max_open_coins = 0
     max_open_fills = 0
     blocked_entries = 0
+    curve_ts: list[int] = []
+    curve_eq: list[float] = []
 
     def book_margin(book: dict) -> float:
         if book["qty"] <= 0 or book["side"] == 0:
@@ -466,7 +488,7 @@ def simulate_shared(
             return False
         book = st["book"]
         room = room_for(book)
-        notional = equity * params.capital_pct if params.compound else INITIAL * params.capital_pct
+        notional = equity * params.capital_pct if params.compound else initial * params.capital_pct
         margin = notional / params.leverage
         if margin > room:
             if book["side"] == 0 or room <= equity * 0.002:
@@ -582,7 +604,14 @@ def simulate_shared(
                     continue
                 long_sig = params.always_in or b <= -params.bias_th
                 short_sig = params.both_sides and (params.always_in or b >= params.bias_th)
-                if long_sig:
+                lock = st["lock"]
+                if lock == 1:
+                    if long_sig:
+                        ranked.append((abs(b), coin, 1, b))
+                elif lock == -1:
+                    if short_sig:
+                        ranked.append((abs(b), coin, -1, b))
+                elif long_sig:
                     ranked.append((abs(b), coin, 1, b))
                 elif short_sig:
                     ranked.append((abs(b), coin, -1, b))
@@ -600,6 +629,9 @@ def simulate_shared(
         mtm = equity + mtm_all(t)
         peak = max(peak, mtm)
         max_dd = max(max_dd, (peak - mtm) / peak if peak > 0 else 0.0)
+        if record_curve:
+            curve_ts.append(int(t))
+            curve_eq.append(mtm)
 
     last_t = timeline[-1]
     for st in states.values():
@@ -611,21 +643,33 @@ def simulate_shared(
     trades = sum(st["trades"] for st in states.values())
     wins = sum(st["wins"] for st in states.values())
     liqs = sum(st["liqs"] for st in states.values())
+    grouped: dict[str, dict] = {}
+    for st in states.values():
+        label = st["label"]
+        row = grouped.setdefault(
+            label,
+            {"pnl": 0.0, "trades": 0, "wins": 0, "liqs": 0, "skipped": 0},
+        )
+        row["pnl"] += st["pnl"]
+        row["trades"] += st["trades"]
+        row["wins"] += st["wins"]
+        row["liqs"] += st["liqs"]
+        row["skipped"] += st["skipped"]
     per_coin = {
         coin: {
-            "pnl": round(st["pnl"], 2),
-            "returnPct": round(st["pnl"] / INITIAL * 100, 2),
-            "trades": st["trades"],
-            "wins": st["wins"],
-            "winRate": round((st["wins"] / st["trades"] * 100) if st["trades"] else 0.0, 1),
-            "liquidations": st["liqs"],
-            "skipped": st["skipped"],
+            "pnl": round(row["pnl"], 2),
+            "returnPct": round(row["pnl"] / initial * 100, 2),
+            "trades": row["trades"],
+            "wins": row["wins"],
+            "winRate": round((row["wins"] / row["trades"] * 100) if row["trades"] else 0.0, 1),
+            "liquidations": row["liqs"],
+            "skipped": row["skipped"],
         }
-        for coin, st in states.items()
+        for coin, row in grouped.items()
     }
     return {
         "finalEquity": round(equity, 2),
-        "returnPct": round((equity / INITIAL - 1.0) * 100, 2),
+        "returnPct": round((equity / initial - 1.0) * 100, 2),
         "maxDdPct": round(max_dd * 100, 2),
         "trades": trades,
         "wins": wins,
@@ -639,6 +683,14 @@ def simulate_shared(
         "start": iso(timeline[0]),
         "end": iso(timeline[-1]),
         "perCoin": per_coin,
+        **(
+            {
+                "curveTs": curve_ts,
+                "curveEq": curve_eq,
+            }
+            if record_curve
+            else {}
+        ),
     }
 
 
@@ -673,6 +725,7 @@ def research_variants(base: Params) -> tuple[Params, ...]:
     return (
         replace(base, name="long", both_sides=False, dual_hold=False, filter_tf=""),
         replace(base, name="both", both_sides=True, dual_hold=False, filter_tf=""),
+        replace(base, name="dual", both_sides=True, dual_hold=True, filter_tf=""),
         replace(base, name="both_8h", both_sides=True, dual_hold=False, filter_tf="8h"),
         replace(base, name="both_1d", both_sides=True, dual_hold=False, filter_tf="1d"),
         replace(base, name="dual_1d", both_sides=True, dual_hold=True, filter_tf="1d"),
@@ -685,6 +738,29 @@ WINDOWS = {
     "may_aug": ("2026-05-01 00:00", "2026-09-01 00:00"),
     "sep_dec": ("2026-09-01 00:00", "2026-12-02 00:00"),
 }
+
+
+def span_windows(start: str, end: str) -> dict[str, tuple[str, str]]:
+    fmt = "%Y-%m-%d %H:%M"
+    start_dt = datetime.strptime(start, fmt).replace(tzinfo=UTC)
+    end_dt = datetime.strptime(end, fmt).replace(tzinfo=UTC)
+    out: dict[str, tuple[str, str]] = {"all": (start, end)}
+    cursor = start_dt
+    index = 1
+    while cursor < end_dt:
+        nxt = datetime(
+            cursor.year + 1,
+            cursor.month,
+            cursor.day,
+            cursor.hour,
+            cursor.minute,
+            tzinfo=UTC,
+        )
+        stop = min(nxt, end_dt)
+        out[f"y{index}"] = (cursor.strftime(fmt), stop.strftime(fmt))
+        cursor = nxt
+        index += 1
+    return out
 
 
 def main() -> None:
@@ -712,18 +788,38 @@ def main() -> None:
         action="store_true",
         help="size each fill from current equity, not initial",
     )
+    parser.add_argument(
+        "--bar",
+        default="5m",
+        choices=("5m", "2H"),
+        help="source candles: 5m aggregated to 2h, or native OKX 2H",
+    )
+    parser.add_argument(
+        "--yearly",
+        action="store_true",
+        help="windows = full span plus consecutive 12-month slices",
+    )
+    parser.add_argument("--tag", default="", help="suffix for output json names")
     args = parser.parse_args()
+    global ACTIVE_TF, SOURCE_BAR_MS, OUT, OUT_SHARED
+    if args.bar == "2H":
+        ACTIVE_TF = TF_FACTOR_2H
+        SOURCE_BAR_MS = 2 * 60 * 60 * 1000
+    if args.tag:
+        OUT = OUT.with_name(f"{OUT.stem}_{args.tag}{OUT.suffix}")
+        OUT_SHARED = OUT_SHARED.with_name(f"{OUT_SHARED.stem}_{args.tag}{OUT_SHARED.suffix}")
     full_start, full_end = parse_ms(args.start), parse_ms(args.end)
     coins = tuple(
         dict.fromkeys(part.strip().upper() for part in args.coins.split(",") if part.strip())
     )
+    windows = span_windows(args.start, args.end) if args.yearly else WINDOWS
 
     data: dict[str, tuple[np.ndarray, ...]] = {}
     coverage = {}
     for coin in coins:
-        print(f"load {coin}", flush=True)
+        print(f"load {coin} {args.bar}", flush=True)
         try:
-            bars = load_5m(coin, full_start, full_end)
+            bars = load_bars(coin, full_start, full_end, args.bar)
         except (FileNotFoundError, RuntimeError) as exc:
             print(f"  skip {coin}: {exc}", flush=True)
             continue
@@ -732,7 +828,7 @@ def main() -> None:
             "bars": int(len(ts)),
             "start": iso(int(ts[0])),
             "end": iso(int(ts[-1])),
-            "gaps": int(np.sum(np.diff(ts) != 5 * 60 * 1000)),
+            "gaps": int(np.sum(np.diff(ts) != SOURCE_BAR_MS)),
         }
         print(f"  {coverage[coin]}", flush=True)
         data[coin] = bars
@@ -742,13 +838,13 @@ def main() -> None:
     variants = research_variants(params_from_yaml())
     if args.compound:
         variants = tuple(replace(item, compound=True) for item in variants)
-    tfs = {"2h": 24}
+    tfs = {"2h": 1 if args.bar == "2H" else 24}
     if args.slice > 0:
         slice_eq = float(args.slice)
         slice_variants = tuple(v for v in variants if v.name in {"long", "both"})
         slice_rows = []
         n_coins_total = 0
-        for window_name, (w_start, w_end) in WINDOWS.items():
+        for window_name, (w_start, w_end) in windows.items():
             w0, w1 = parse_ms(w_start), parse_ms(w_end)
             for params in slice_variants:
                 per_coin = {}
@@ -862,9 +958,9 @@ def main() -> None:
         return
 
     if args.shared:
-        shared_variants = tuple(v for v in variants if v.name in {"long", "both"})
+        shared_variants = tuple(v for v in variants if v.name in {"long", "both", "dual"})
         shared_rows = []
-        for window_name, (w_start, w_end) in WINDOWS.items():
+        for window_name, (w_start, w_end) in windows.items():
             w0, w1 = parse_ms(w_start), parse_ms(w_end)
             series: dict[str, tuple[np.ndarray, ...]] = {}
             for coin, bars in data.items():
@@ -916,7 +1012,7 @@ def main() -> None:
         return
 
     results = []
-    for window_name, (w_start, w_end) in WINDOWS.items():
+    for window_name, (w_start, w_end) in windows.items():
         w0, w1 = parse_ms(w_start), parse_ms(w_end)
         for coin, bars in data.items():
             mask = (bars[0] >= w0) & (bars[0] <= w1)

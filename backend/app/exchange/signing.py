@@ -4,9 +4,20 @@ import base64
 import hashlib
 import hmac
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 ALLOWED_REST_HOSTS = ("https://openapi.okx.com", "https://www.okx.com")
+
+_TIME_OFFSET = timedelta(0)
+
+
+def set_server_time_offset(offset: timedelta) -> None:
+    global _TIME_OFFSET
+    _TIME_OFFSET = offset
+
+
+def okx_now() -> datetime:
+    return datetime.now(timezone.utc) + _TIME_OFFSET
 
 
 def compact_json(payload: dict) -> str:
@@ -14,12 +25,12 @@ def compact_json(payload: dict) -> str:
 
 
 def rest_timestamp(now: datetime | None = None) -> str:
-    moment = now or datetime.now(timezone.utc)
+    moment = now or okx_now()
     return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def ws_login_timestamp(now: datetime | None = None) -> str:
-    moment = now or datetime.now(timezone.utc)
+    moment = now or okx_now()
     return str(int(moment.timestamp()))
 
 

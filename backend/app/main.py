@@ -12,8 +12,6 @@ from app.core.settings import get_settings
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings = get_settings()
-    if settings.trading_env != "demo":
-        raise RuntimeError("第一阶段禁止连接真实交易环境")
     await create_schema()
     yield
 
@@ -33,7 +31,7 @@ def create_app() -> FastAPI:
     @app.get("/")
     async def root() -> dict:
         return {
-            "label": "OKX 模拟盘",
+            "label": settings.venue_label,
             "ui": "http://127.0.0.1:3000",
             "health": "/api/v1/health",
             "dashboard": "/api/v1/dashboard",

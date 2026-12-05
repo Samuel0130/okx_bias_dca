@@ -18,6 +18,8 @@ from app.strategy.position_sizer import quote_position_size
 from app.strategy.take_profit import (
     PositionLot,
     calculate_take_profit,
+    effective_stop_price,
+    estimated_liq_price,
     stop_price_from_last_fill,
     trailing_stop_price,
     weighted_average_price,
@@ -340,6 +342,68 @@ def test_contract_size_linear():
     result = contracts_from_notional(D("333"), D("2000"), spec, D("10"))
     assert result.rejected is False
     assert result.contracts == D("1.66")
+
+
+def test_contract_size_empty_ct_type_is_linear():
+    spec = InstrumentSpec(
+        inst_id="NEAR-USDT-SWAP",
+        ct_val=D("1"),
+        ct_mult=D("1"),
+        ct_type="",
+        lot_sz=D("1"),
+        min_sz=D("1"),
+        tick_sz=D("0.001"),
+    )
+    result = contracts_from_notional(D("100"), D("2"), spec, D("10"))
+    assert result.rejected is False
+    assert result.contracts == D("50")
+
+
+def test_contract_size_inverse_rejected():
+    from app.strategy.contract_size import UnsupportedContractTypeError
+
+    spec = InstrumentSpec(
+        inst_id="BTC-USD-SWAP",
+        ct_val=D("100"),
+        ct_mult=D("1"),
+        ct_type="inverse",
+        lot_sz=D("1"),
+        min_sz=D("1"),
+        tick_sz=D("0.1"),
+    )
+    with pytest.raises(UnsupportedContractTypeError):
+        contracts_from_notional(D("100"), D("50000"), spec, D("10"))
+
+
+def test_effective_stop_price_from_avg_drawdown():
+    px = effective_stop_price(
+        snapshot={"stop_loss_enabled": True, "stop_loss_max_avg_drawdown_pct": "3.00", "stop_loss_after_last_level_pct": "0"},
+        average_price=D("100"),
+        max_levels=5,
+        filled_levels=[(1, D("100"))],
+        short=False,
+    )
+    assert px == D("97")
+
+
+def test_estimated_liq_price_7x():
+    from app.core.decimal_utils import ONE
+
+    long_px = estimated_liq_price(D("100"), D("7"), short=False)
+    short_px = estimated_liq_price(D("100"), D("7"), short=True)
+    assert long_px == D("100") * (ONE - ONE / D("7") + D("0.005"))
+    assert short_px == D("100") * (ONE + ONE / D("7") - D("0.005"))
+
+
+def test_effective_stop_price_zero_pct_is_none():
+    px = effective_stop_price(
+        snapshot={"stop_loss_enabled": True, "stop_loss_max_avg_drawdown_pct": "0", "stop_loss_after_last_level_pct": "0"},
+        average_price=D("100"),
+        max_levels=5,
+        filled_levels=[(1, D("100"))],
+        short=False,
+    )
+    assert px is None
 
 
 def test_equity_margin_pct_sizing():

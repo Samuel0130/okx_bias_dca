@@ -11,9 +11,9 @@ import {
   YAxis,
 } from "recharts";
 
-const API = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
+const API = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8010";
 
-type ProfileId = "ribbon" | "mid50" | "h2l2" | "mid50_all";
+type ProfileId = "bias_cross";
 
 type Dashboard = {
   banner: {
@@ -38,6 +38,7 @@ type Dashboard = {
     trailEnabled?: boolean;
     trailMinLevels?: number;
     profileLabel?: string;
+    marginMode?: string;
   };
   config: {
     confirmed: Record<string, string | number>;
@@ -56,6 +57,10 @@ type Dashboard = {
     currentLevel: number;
     status: string;
     liquidated?: boolean;
+    biasPct?: string;
+    sma?: string;
+    signal?: string;
+    signalReason?: string;
   }>;
   control: { stopNewEntries: boolean; pauseAll: boolean; flattening?: boolean };
   profiles?: Array<{
@@ -85,6 +90,8 @@ type Cycle = {
   lastPrice?: string | null;
   unrealizedPnl?: string | null;
   takeProfitPrice: string | null;
+  stopLossPrice?: string | null;
+  liqPrice?: string | null;
   trailArmed?: boolean;
   trailHigh?: string | null;
   trailStopPrice?: string | null;
@@ -99,6 +106,8 @@ type Cycle = {
   closeReason: string | null;
   signalKind?: string | null;
   signalReason?: string | null;
+  maxLevels?: number;
+  levels?: Array<{ level: number; targetPrice: string; status: string }>;
 };
 
 type Fill = {
@@ -154,13 +163,6 @@ function fmtPct(value: unknown, digits = 2): string {
   return `${sign}${fmt(n, digits)}%`;
 }
 
-function fmtVol(value: unknown): string {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return "--";
-  if (n >= 1e8) return `${fmt(n / 1e8, 2)}亿`;
-  if (n >= 1e4) return `${fmt(n / 1e4, 1)}万`;
-  return fmt(n, 0);
-}
 
 function symbolOf(instId: string): string {
   return instId.replace("-USDT-SWAP", "");
@@ -212,6 +214,8 @@ function signalKindLabel(kind: string | null | undefined): string {
     mid50_short: "50%限价",
     ribbon_long: "ALMA多",
     ribbon_short: "ALMA空",
+    bias_long: "BIAS多",
+    bias_short: "BIAS空",
     fail_fail_long: "失败再失败",
     fail_fail_short: "失败再失败",
     inv1_long: "逆1失败",
@@ -284,18 +288,8 @@ function clock(iso: string | null | undefined): string {
 }
 
 const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
-  ribbon: { name: "ALMA趋势带", hint: "BTC/ETH · 2h · 双向 · 锁1R / 止盈2R" },
-  mid50: { name: "50%限价", hint: "4币 · 2h · 只做多 · 3R / 1.5×止损" },
-  h2l2: { name: "H2/L2", hint: "4币 · 2h · 只做多 · 1R / 2×止损" },
-  mid50_all: { name: "50%限价六币", hint: "6币 · 2h · 双向 · 3R / 1.5×止损" },
+  bias_cross: { name: "混合开仓", hint: "混合 cross · 5币 2h BIAS±2% · 7x · 5档1.5% · 止盈1.2%" },
 };
-
-const STRUCTURE_PROFILES = new Set<ProfileId>([
-  "ribbon",
-  "h2l2",
-  "mid50",
-  "mid50_all",
-]);
 
 const FALLBACK_PROFILES = (Object.keys(PROFILE_META) as ProfileId[]).map((id) => ({
   id,
@@ -311,7 +305,17 @@ const FALLBACK_PROFILES = (Object.keys(PROFILE_META) as ProfileId[]).map((id) =>
   closedCount: 0,
 }));
 
-const PROFILE_ORDER: ProfileId[] = ["ribbon"];
+const PROFILE_ORDER: ProfileId[] = ["bias_cross"];
+
+const COIN_TONE: Record<string, string> = {
+  ZEC: "bg-[#F4B728]",
+  SOL: "bg-[#9945FF]",
+  XRP: "bg-[#2B6CB0]",
+  HYPE: "bg-[#1BA27A]",
+  PEPE: "bg-[#3D9A46]",
+  DOGE: "bg-[#C2A633]",
+  NEAR: "bg-[#00C1DE]",
+};
 
 export default function Page() {
   const [data, setData] = useState<Dashboard | null>(null);
@@ -319,7 +323,7 @@ export default function Page() {
   const [equity, setEquity] = useState<Array<{ time: string; equity: string }>>([]);
   const [cycles, setCycles] = useState<Cycle[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [profile, setProfile] = useState<ProfileId>("ribbon");
+  const [profile, setProfile] = useState<ProfileId>("bias_cross");
   const [closingInstIds, setClosingInstIds] = useState<string[]>([]);
   const [closeMessage, setCloseMessage] = useState<string | null>(null);
   const [bookTab, setBookTab] = useState<"open" | "closed" | "filled" | "fills">("open");
@@ -419,7 +423,7 @@ export default function Page() {
 
   const lastPct = chart.length ? chart[chart.length - 1].pct : num(data?.ledger?.pnlPct);
   const chartUp = lastPct >= 0;
-  const chartColor = chartUp ? "#2ebd85" : "#f6465d";
+  const chartColor = chartUp ? "#27c46a" : "#e85d75";
 
   const lastByInst = useMemo(() => {
     const map = new Map<string, number>();
@@ -485,7 +489,7 @@ export default function Page() {
     setError(null);
     try {
       const response = await fetch(
-        `${API}/api/v1/control/flatten/${encodeURIComponent(instId)}`,
+        `${API}/api/v1/control/flatten/${encodeURIComponent(instId)}?profile=${profile}`,
         { method: "POST" },
       );
       const body = await response.json().catch(() => ({}));
@@ -508,43 +512,39 @@ export default function Page() {
   const profiles = PROFILE_ORDER.map(
     (id) => data?.profiles?.find((card) => card.id === id) || FALLBACK_PROFILES.find((card) => card.id === id)!,
   );
-  const isStructure = STRUCTURE_PROFILES.has(profile) || data?.banner.listMode === "universe";
-  const limit = data?.banner.rankingLimit || 3;
-  const holdLimit = data?.banner.rankingHoldLimit || 10;
-  const activeMeta = profiles.find((p) => p.id === profile);
-  const profileName = activeMeta?.label || PROFILE_META[profile].name;
-  const profileHint = activeMeta?.subtitle || PROFILE_META[profile].hint;
+  const isCross = profile === "bias_cross" || data?.banner.marginMode === "cross";
+  const bookName = isCross ? "混合开仓" : "逐仓开仓";
+  const limit = data?.banner.rankingLimit || 5;
+  const profileHint = profiles.find((p) => p.id === profile)?.subtitle || PROFILE_META[profile].hint;
+
+  const ranking = data?.ranking || [];
 
   return (
     <main className="min-h-screen bg-ink">
-      <header className="sticky top-0 z-20 border-b border-line bg-[#0b0e11]/95 backdrop-blur">
-        <div className="flex h-12 items-center justify-between gap-4 px-4">
+      <header className="sticky top-0 z-20 border-b border-line/80 bg-ink/80 backdrop-blur-xl">
+        <div className="mx-auto flex h-16 max-w-[1200px] items-center justify-between gap-4 px-4">
           <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-6 w-6 items-center justify-center rounded-sm bg-warn text-[11px] font-semibold text-ink">
-              OX
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-up text-[13px] font-bold text-ink">
+              B
             </div>
             <div className="min-w-0">
-              <div className="flex items-baseline gap-2">
-                <span className="text-[15px] font-semibold tracking-wide">OKX</span>
-                <span className="text-[13px] text-muted">{isStructure ? "结构策略" : "涨幅榜 DCA"}</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[15px] font-semibold tracking-tight">BIAS</span>
+                <span className="rounded-full bg-panel-2 px-2 py-0.5 text-[11px] text-muted">
+                  {data?.banner.tradingEnvLabel || "Gate"}
+                </span>
               </div>
             </div>
-            <span className="hidden rounded-sm border border-warn/40 bg-warn/10 px-1.5 py-0.5 text-[11px] font-medium text-warn sm:inline">
-              模拟盘
-            </span>
-            <span className="hidden text-[12px] text-muted lg:inline">
-              {isStructure
-                ? `${data?.banner.timeframe || "2h"} · ${limit || 6}个币 · ${data?.banner.leverage || 10}x`
-                : `${data?.banner.timeframe || "15m"} · 前${limit}开仓 · 前${holdLimit}持仓 · ${data?.banner.leverage || 10}x`}
+            <span className="hidden text-[13px] text-muted lg:inline">
+              {`${data?.banner.timeframe || "2h"} · ${limit} markets · ${data?.banner.leverage || 7}x · ${isCross ? "cross" : "isolated"}`}
             </span>
           </div>
           <div className="flex items-center gap-2">
-            <StatusDot on={Boolean(data?.banner.wsConnected)} label={data?.banner.wsConnected ? "WS 已连接" : "WS 断开"} />
-            <StatusDot on={Boolean(data?.banner.strategyReady)} label={data?.banner.strategyReady ? "对账就绪" : "对账中"} />
-            <span className="hidden text-[11px] text-muted md:inline">扫描 {clock(data?.banner.lastScanAt)}</span>
-            <span className="hidden text-[11px] text-muted xl:inline">运行 {runtime}</span>
+            <StatusDot on={Boolean(data?.banner.wsConnected)} label={data?.banner.wsConnected ? "Live" : "Offline"} />
+            <StatusDot on={Boolean(data?.banner.strategyReady)} label={data?.banner.strategyReady ? "Ready" : "Syncing"} />
+            <span className="hidden text-[12px] text-muted md:inline">{clock(data?.banner.lastScanAt)}</span>
             <button
-              className="h-7 rounded-sm border border-line bg-panel-2 px-2.5 text-[12px] text-text hover:border-muted"
+              className="h-8 rounded-full bg-panel-2 px-3.5 text-[13px] text-text hover:bg-line"
               onClick={() =>
                 postControl(
                   `/api/v1/control/stop-new-entries?enabled=${data?.control.stopNewEntries ? "false" : "true"}`,
@@ -554,10 +554,8 @@ export default function Page() {
               {data?.control.stopNewEntries ? "恢复开仓" : "停止新增"}
             </button>
             <button
-              className={`h-7 rounded-sm px-2.5 text-[12px] font-medium ${
-                data?.control.pauseAll
-                  ? "bg-up text-ink"
-                  : "border border-down/50 bg-down/10 text-down"
+              className={`h-8 rounded-full px-3.5 text-[13px] font-medium ${
+                data?.control.pauseAll ? "bg-up text-ink" : "bg-down/15 text-down hover:bg-down/25"
               }`}
               onClick={() =>
                 data?.control.pauseAll
@@ -571,245 +569,218 @@ export default function Page() {
         </div>
       </header>
 
-      {error ? (
-        <div className="mx-4 mt-3 border border-down/40 bg-down/10 px-3 py-2 text-[13px] text-down">{error}</div>
-      ) : null}
-      {data?.banner.lastError ? (
-        <div className="mx-4 mt-3 border border-down/40 bg-down/10 px-3 py-2 text-[12px] text-down">{data.banner.lastError}</div>
-      ) : null}
-      {closeMessage ? (
-        <div className="mx-4 mt-3 border border-warn/40 bg-warn/10 px-3 py-2 text-[12px] text-warn">{closeMessage}</div>
-      ) : null}
+      <div className="mx-auto max-w-[1200px] space-y-5 px-4 py-6">
+        {error ? (
+          <div className="rounded-2xl border border-down/30 bg-down/10 px-4 py-3 text-[13px] text-down">{error}</div>
+        ) : null}
+        {data?.banner.lastError ? (
+          <div className="rounded-2xl border border-down/30 bg-down/10 px-4 py-3 text-[13px] text-down">{data.banner.lastError}</div>
+        ) : null}
+        {closeMessage ? (
+          <div className="rounded-2xl border border-warn/30 bg-warn/10 px-4 py-3 text-[13px] text-warn">{closeMessage}</div>
+        ) : null}
 
-      <div className="space-y-3 px-4 py-3">
-        <nav className="flex gap-1 overflow-x-auto border-b border-line">
-          {profiles.map((card) => {
-            const id = card.id as ProfileId;
-            const active = profile === id;
-            return (
-              <button
-                key={card.id}
-                type="button"
-                onClick={() => setProfile(id)}
-                className={`-mb-px flex min-w-[92px] flex-1 items-end justify-between gap-2 border-b-2 px-2 py-2 text-left transition ${
-                  active ? "border-warn text-text" : "border-transparent text-muted hover:text-text"
-                }`}
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[14px] font-medium">{card.label}</span>
+        {profiles.length > 1 ? (
+          <nav className="flex gap-2 overflow-x-auto">
+            {profiles.map((card) => {
+              const id = card.id as ProfileId;
+              const active = profile === id;
+              return (
+                <button
+                  key={card.id}
+                  type="button"
+                  onClick={() => setProfile(id)}
+                  className={`rounded-2xl border px-4 py-3 text-left transition ${
+                    active ? "border-line bg-panel" : "border-transparent bg-transparent text-muted hover:text-text"
+                  }`}
+                >
+                  <div className="flex items-center gap-2 text-[13px] font-medium">
+                    {card.label}
                     {card.openPositions > 0 ? (
-                      <span className="rounded-sm bg-up/15 px-1 text-[10px] text-up">{card.openPositions}</span>
+                      <span className="rounded-full bg-up/15 px-1.5 text-[10px] text-up">{card.openPositions}</span>
                     ) : null}
                   </div>
-                  <div className={`mt-0.5 font-mono text-[13px] ${pnlClass(card.pnlAmount)}`}>
-                    {Number(card.pnlAmount) >= 0 ? "+" : ""}
-                    {fmt(card.pnlAmount)} {fmtPct(card.pnlPct)}
+                  <div className={`mt-1 text-[15px] font-semibold tabular-nums ${pnlClass(card.pnlAmount)}`}>
+                    {fmtMoney(card.pnlAmount)}
                   </div>
-                  <div className="mt-0.5 text-[11px] text-muted">
-                    {card.closedCount
-                      ? `胜率 ${fmt(Number(card.winRate) * 100, 1)}% · ${card.winCount}/${card.closedCount}`
-                      : "胜率 --"}
-                  </div>
-                </div>
-              </button>
-            );
-          })}
-        </nav>
+                </button>
+              );
+            })}
+          </nav>
+        ) : null}
 
         {ledger ? (
-          <section className="grid grid-cols-2 gap-px overflow-hidden border border-line bg-line sm:grid-cols-4 xl:grid-cols-8">
-            <Kpi label="权益" value={`${fmt(ledger.currentEquity)}`} hint={`${fmt(data?.banner.ledgerInitial, 0)} 本金`} />
-            <Kpi
-              label="总盈亏"
-              value={`${Number(ledger.pnlAmount) >= 0 ? "+" : ""}${fmt(ledger.pnlAmount)}`}
-              hint={fmtPct(ledger.pnlPct)}
-              tone={pnlTone(ledger.pnlAmount)}
-            />
-            <Kpi label="已实现" value={fmtMoney(ledger.realizedPnl)} tone={pnlTone(ledger.realizedPnl)} />
-            <Kpi label="浮动盈亏" value={fmtMoney(ledger.unrealizedPnl)} tone={pnlTone(ledger.unrealizedPnl)} />
-            <Kpi label="手续费" value={fmtCost(ledger.totalFee)} tone="down" />
-            <Kpi label="资金费" value={fmt(ledger.funding)} tone={pnlTone(ledger.funding)} />
-            <Kpi
-              label="胜率"
-              value={
-                ledger.closedCount
-                  ? `${fmt(Number(ledger.winRate) * 100, 1)}%`
-                  : "--"
-              }
-              hint={
-                ledger.closedCount
-                  ? `成功开仓 ${ledger.winCount}/${ledger.closedCount}`
-                  : "暂无成功开仓"
-              }
-            />
-            <Kpi
-              label="保证金"
-              value={fmt(ledger.usedMargin)}
-              hint={`名义 ${fmt(ledger.positionNotional, 0)} · 仓 ${ledger.openPositions}`}
-            />
+          <section className="rounded-2xl border border-line bg-panel p-5 sm:p-6">
+            <div className="text-[13px] text-muted">{bookName} · {runtime}</div>
+            <div className="mt-2 flex flex-wrap items-end gap-x-4 gap-y-1">
+              <div className="text-[40px] font-semibold leading-none tracking-tight tabular-nums">
+                ${fmt(ledger.currentEquity)}
+              </div>
+              <div className={`pb-1 text-[18px] font-medium tabular-nums ${pnlClass(ledger.pnlAmount)}`}>
+                {fmtMoney(ledger.pnlAmount)} ({fmtPct(ledger.pnlPct)})
+              </div>
+            </div>
+            <div className="mt-5 flex flex-wrap gap-2">
+              <Kpi label="已实现" value={fmtMoney(ledger.realizedPnl)} tone={pnlTone(ledger.realizedPnl)} />
+              <Kpi label="浮动" value={fmtMoney(ledger.unrealizedPnl)} tone={pnlTone(ledger.unrealizedPnl)} />
+              <Kpi label="手续费" value={fmtCost(ledger.totalFee)} tone="down" />
+              <Kpi label="资金费" value={fmt(ledger.funding)} tone={pnlTone(ledger.funding)} />
+              <Kpi
+                label="胜率"
+                value={ledger.closedCount ? `${fmt(Number(ledger.winRate) * 100, 1)}%` : "--"}
+                hint={ledger.closedCount ? `${ledger.winCount}/${ledger.closedCount}` : undefined}
+              />
+              <Kpi
+                label="保证金"
+                value={`$${fmt(ledger.usedMargin)}`}
+                hint={`${ledger.openPositions} 仓`}
+              />
+            </div>
+            <p className="mt-4 text-[12px] leading-5 text-muted">
+              {profileHint}。2h |BIAS|≥2% 市价开仓，最多 5 档、档距 {data?.banner.waveGapPct || "1.50"}%，均价净利 1.20% 止盈。
+            </p>
           </section>
         ) : (
-          <section className="border border-line bg-panel px-4 py-6 text-[13px] text-muted">账本尚未创建，等待第一次扫描。</section>
+          <section className="rounded-2xl border border-line bg-panel px-5 py-8 text-[13px] text-muted">账本尚未创建，等待第一次扫描。</section>
         )}
 
-        <p className="text-[11px] leading-5 text-muted">
-          {isStructure ? (
-            <>
-              {profileHint}。按各策略配置的 2h 收盘信号确认，持仓不按时间强平；同一币反向信号先平再开。
-            </>
+        <section>
+          <div className="mb-3 flex items-end justify-between">
+            <h2 className="text-[15px] font-semibold">Markets</h2>
+            <span className="text-[12px] text-muted">2h SMA20 · {isCross ? "cross" : "isolated"}</span>
+          </div>
+          {ranking.length === 0 ? (
+            <div className="rounded-2xl border border-line bg-panel px-5 py-10 text-center text-[13px] text-muted">
+              等待 2h BIAS 扫描
+            </div>
           ) : (
-            <>
-              {profileHint}。只对前 {limit} 名开新仓，掉出前 {holdLimit} 市价收手；TEST 币不交易。
-              相对均价回撤 {data?.banner.avgDrawdownPct || "3.00"}% 止损。
-              {data?.banner.trailEnabled === false || (data?.banner.trailMinLevels && data.banner.trailMinLevels > 10)
-                ? " 止盈即平，不做移动止损。"
-                : ` 净利达标后移动止损 ${data?.banner.trailPct || "1.50"}%。`}
-            </>
-          )}
-        </p>
-
-        <section className="grid grid-cols-1 gap-3 xl:grid-cols-12">
-          <Panel
-            className="xl:col-span-7"
-            title={`${profileName} · 收益曲线`}
-            extra={
-              <span className={`font-mono text-[15px] font-medium ${pnlClass(data?.ledger?.pnlAmount)}`}>
-                {fmtMoney(data?.ledger?.pnlAmount)}
-              </span>
-            }
-          >
-            <div className="h-[280px]">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={chart} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="eqFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor={chartColor} stopOpacity={0.22} />
-                      <stop offset="100%" stopColor={chartColor} stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid stroke="#1e2329" vertical={false} />
-                  <XAxis dataKey="time" tick={{ fill: "#848e9c", fontSize: 11 }} minTickGap={32} axisLine={false} tickLine={false} />
-                  <YAxis
-                    orientation="right"
-                    tick={{ fill: "#848e9c", fontSize: 11 }}
-                    tickFormatter={(v) => `${Number(v).toFixed(2)}%`}
-                    width={54}
-                    domain={["auto", "auto"]}
-                    axisLine={false}
-                    tickLine={false}
-                  />
-                  <Tooltip
-                    contentStyle={{
-                      background: "#12161c",
-                      border: "1px solid #2b3139",
-                      borderRadius: 2,
-                      fontSize: 12,
-                    }}
-                    formatter={(value: number | string) => [`${fmt(value, 3)}%`, "收益率"]}
-                  />
-                  <Area type="monotone" dataKey="pct" stroke={chartColor} fill="url(#eqFill)" strokeWidth={1.6} name="收益率" />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-            <div className="border-t border-line px-3 py-1.5 text-[11px] text-muted">
-              {chart.length
-                ? `${chart[0].time} → ${chart[chart.length - 1].time} · 15m 采样 · ${chart.length} 点`
-                : "等待本轮权益采样"}
-            </div>
-          </Panel>
-
-          <Panel
-            className="xl:col-span-5"
-            title={isStructure ? "交易品种" : "24h 涨幅榜"}
-            extra={
-              <span className="text-[11px] text-muted">
-                {isStructure ? `${limit || 6} 币固定池` : `绿=可开 · 前${limit}`}
-              </span>
-            }
-          >
-            <div className="max-h-[316px] overflow-auto">
-              <table className="w-full text-[12px]">
-                <thead className="sticky top-0 bg-panel text-[11px] text-muted">
-                  <tr>
-                    <th className="px-3 py-2 text-left font-normal">#</th>
-                    <th className="py-2 text-left font-normal">合约</th>
-                    <th className="py-2 text-right font-normal">最新价</th>
-                    <th className="py-2 text-right font-normal">24h</th>
-                    <th className="py-2 text-right font-normal">成交额</th>
-                    <th className="px-3 py-2 text-right font-normal">状态</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(data?.ranking || []).length === 0 ? (
-                    <tr>
-                      <td className="px-3 py-8 text-muted" colSpan={6}>
-                        {isStructure ? "等待品种列表" : "等待扫描"}
-                      </td>
-                    </tr>
-                  ) : (
-                    (data?.ranking || []).map((row) => {
-                      const blocked = Boolean(row.liquidated);
-                      const entry = !blocked && (isStructure || row.selected === true);
-                      const chg = num(row.change24h);
-                      return (
-                        <tr
-                          key={row.instId}
-                          className={`border-t border-line/70 hover:bg-panel-2 ${entry ? "" : "opacity-70"}`}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
+              {ranking.map((row) => {
+                const symbol = symbolOf(row.instId);
+                const blocked = Boolean(row.liquidated);
+                const bias = row.biasPct === "" || row.biasPct == null ? null : num(row.biasPct);
+                const fill = bias == null ? 0 : Math.min(100, (Math.abs(bias) / 2) * 100);
+                const long = row.signal === "long";
+                const short = row.signal === "short";
+                return (
+                  <article
+                    key={row.instId}
+                    className="rounded-2xl border border-line bg-panel p-4 transition hover:border-muted/50"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <div
+                          className={`flex h-9 w-9 items-center justify-center rounded-full text-[11px] font-semibold text-white ${
+                            COIN_TONE[symbol] || "bg-panel-2"
+                          }`}
                         >
-                          <td className="px-3 py-1.5 font-mono text-muted">{row.rank}</td>
-                          <td className="py-1.5">
-                            <div className="font-medium">{symbolOf(row.instId)}</div>
-                            <div className="text-[10px] text-muted">USDT 永续</div>
-                          </td>
-                          <td className="py-1.5 text-right font-mono">{row.last ? fmt(row.last, 6) : "--"}</td>
-                          <td className={`py-1.5 text-right font-mono ${row.change24h === "" ? "text-muted" : chg >= 0 ? "text-up" : "text-down"}`}>
-                            {row.change24h === "" ? "--" : fmtPct(row.change24h)}
-                          </td>
-                          <td className="py-1.5 text-right font-mono text-muted">{row.quoteVolumeEst ? fmtVol(row.quoteVolumeEst) : "--"}</td>
-                          <td className="px-3 py-1.5 text-right">
-                            {blocked ? (
-                              <Tag tone="down">已强平</Tag>
-                            ) : entry ? (
-                              <Tag tone="up">{row.hasPosition ? statusLabel(row.status) : "可开"}</Tag>
-                            ) : row.hasPosition ? (
-                              <Tag>{statusLabel(row.status)}</Tag>
-                            ) : (
-                              <span className="text-muted">观察</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
+                          {symbol.slice(0, 2)}
+                        </div>
+                        <div>
+                          <div className="text-[15px] font-semibold leading-tight">{symbol}</div>
+                          <div className="text-[11px] text-muted">{row.last ? fmt(row.last, 4) : "--"}</div>
+                        </div>
+                      </div>
+                      {blocked ? (
+                        <Tag tone="down">已强平</Tag>
+                      ) : row.hasPosition ? (
+                        <Tag tone="up">{statusLabel(row.status)}</Tag>
+                      ) : long ? (
+                        <Tag tone="up">Yes</Tag>
+                      ) : short ? (
+                        <Tag tone="down">No</Tag>
+                      ) : (
+                        <Tag>中性</Tag>
+                      )}
+                    </div>
+                    <div className={`mt-4 text-[28px] font-semibold tracking-tight tabular-nums ${
+                      bias == null ? "text-muted" : bias >= 0 ? "text-up" : "text-down"
+                    }`}>
+                      {bias == null ? "--" : fmtPct(bias)}
+                    </div>
+                    <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-panel-2">
+                      <div
+                        className={`h-full rounded-full ${bias != null && bias < 0 ? "bg-up" : "bg-down"}`}
+                        style={{ width: `${fill}%` }}
+                      />
+                    </div>
+                    <div className="mt-3 flex items-center justify-between text-[11px] text-muted">
+                      <span>{long ? "超卖可多" : short ? "超买可空" : row.hasPosition ? `${row.currentLevel || 0} 档` : "观望"}</span>
+                      <span>SMA {row.sma ? fmt(row.sma, 4) : "--"}</span>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
-          </Panel>
+          )}
         </section>
 
         <Panel
-          title="仓位与成交"
+          title="收益曲线"
           extra={
-            <div className="flex gap-1">
+            <span className={`text-[15px] font-semibold tabular-nums ${pnlClass(data?.ledger?.pnlAmount)}`}>
+              {fmtMoney(data?.ledger?.pnlAmount)}
+            </span>
+          }
+        >
+          <div className="h-[280px] px-2 pt-2">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={chart} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                <defs>
+                  <linearGradient id="eqFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={chartColor} stopOpacity={0.28} />
+                    <stop offset="100%" stopColor={chartColor} stopOpacity={0} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid stroke="#2a2a30" vertical={false} strokeOpacity={0.7} />
+                <XAxis dataKey="time" tick={{ fill: "#8d8d97", fontSize: 11 }} minTickGap={32} axisLine={false} tickLine={false} />
+                <YAxis
+                  orientation="right"
+                  tick={{ fill: "#8d8d97", fontSize: 11 }}
+                  tickFormatter={(v) => `${Number(v).toFixed(2)}%`}
+                  width={54}
+                  domain={["auto", "auto"]}
+                  axisLine={false}
+                  tickLine={false}
+                />
+                <Tooltip
+                  contentStyle={{
+                    background: "#161618",
+                    border: "1px solid #2a2a30",
+                    borderRadius: 12,
+                    fontSize: 12,
+                  }}
+                  formatter={(value: number | string) => [`${fmt(value, 3)}%`, "收益率"]}
+                />
+                <Area type="monotone" dataKey="pct" stroke={chartColor} fill="url(#eqFill)" strokeWidth={2} name="收益率" />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+          <div className="border-t border-line px-4 py-2 text-[12px] text-muted">
+            {chart.length
+              ? `${chart[0].time} → ${chart[chart.length - 1].time} · 15m · ${chart.length} 点`
+              : "等待本轮权益采样"}
+          </div>
+        </Panel>
+
+        <Panel
+          title="仓位"
+          extra={
+            <div className="flex gap-1 rounded-full bg-panel-2 p-1">
               {(
                 [
                   ["open", `持仓 ${openCycles.length}`],
                   ["closed", `历史 ${closedCycles.length}`],
-                  ["filled", `成功成交 ${successfulClosed.length}${
-                    ledger?.closedCount
-                      ? ` · 胜率 ${fmt(Number(ledger.winRate) * 100, 1)}%`
-                      : ""
-                  }`],
-                  ["fills", `成交明细 ${fills.length}`],
+                  ["filled", `成交 ${successfulClosed.length}`],
+                  ["fills", `明细 ${fills.length}`],
                 ] as const
               ).map(([id, label]) => (
                 <button
                   key={id}
                   type="button"
                   onClick={() => setBookTab(id)}
-                  className={`h-7 rounded-sm px-2.5 text-[12px] ${
-                    bookTab === id ? "bg-panel-2 text-text" : "text-muted hover:text-text"
+                  className={`h-7 rounded-full px-3 text-[12px] ${
+                    bookTab === id ? "bg-line text-text" : "text-muted hover:text-text"
                   }`}
                 >
                   {label}
@@ -851,7 +822,7 @@ export default function Page() {
 
 function StatusDot({ on, label }: { on: boolean; label: string }) {
   return (
-    <span className="inline-flex items-center gap-1.5 text-[11px] text-muted">
+    <span className="hidden items-center gap-1.5 text-[12px] text-muted sm:inline-flex">
       <span className={`h-1.5 w-1.5 rounded-full ${on ? "bg-up" : "bg-down"}`} />
       {label}
     </span>
@@ -870,9 +841,9 @@ function Panel({
   className?: string;
 }) {
   return (
-    <section className={`border border-line bg-panel ${className}`}>
-      <div className="flex h-10 items-center justify-between border-b border-line px-3">
-        <h2 className="text-[13px] font-medium">{title}</h2>
+    <section className={`overflow-hidden rounded-2xl border border-line bg-panel ${className}`}>
+      <div className="flex min-h-12 items-center justify-between gap-3 px-4 py-3">
+        <h2 className="text-[15px] font-semibold">{title}</h2>
         {extra}
       </div>
       {children}
@@ -893,10 +864,10 @@ function Kpi({
 }) {
   const color = tone === "up" ? "text-up" : tone === "down" ? "text-down" : "text-text";
   return (
-    <div className="bg-panel px-3 py-2.5">
+    <div className="min-w-[108px] rounded-2xl bg-panel-2 px-3.5 py-2.5">
       <div className="text-[11px] text-muted">{label}</div>
-      <div className={`mt-0.5 font-mono text-[15px] font-medium ${color}`}>{value}</div>
-      {hint ? <div className={`mt-0.5 text-[11px] ${color === "text-text" ? "text-muted" : color}`}>{hint}</div> : null}
+      <div className={`mt-0.5 text-[15px] font-semibold tabular-nums ${color}`}>{value}</div>
+      {hint ? <div className="mt-0.5 text-[11px] text-muted">{hint}</div> : null}
     </div>
   );
 }
@@ -907,8 +878,59 @@ function Tag({ children, tone }: { children: ReactNode; tone?: "up" | "down" }) 
       ? "bg-up/15 text-up"
       : tone === "down"
         ? "bg-down/15 text-down"
-        : "bg-white/5 text-muted";
-  return <span className={`inline-block rounded-sm px-1.5 py-0.5 text-[10px] ${cls}`}>{children}</span>;
+        : "bg-panel-2 text-muted";
+  return <span className={`inline-block rounded-full px-2 py-0.5 text-[11px] font-medium ${cls}`}>{children}</span>;
+}
+
+function tpLiqPct(row: Cycle, last: number | undefined): number | null {
+  const avg = num(row.averagePrice);
+  const tp = num(row.takeProfitPrice);
+  const liq = num(row.liqPrice);
+  const px = last || num(row.lastPrice);
+  if (!avg || !px || !tp || !liq) return null;
+  const short = row.direction === "short";
+  if (short) {
+    if (px <= avg) {
+      const span = avg - tp;
+      if (span <= 0) return 100;
+      return Math.max(-100, Math.min(100, ((avg - px) / span) * 100));
+    }
+    const span = liq - avg;
+    if (span <= 0) return -100;
+    return Math.max(-100, Math.min(100, ((avg - px) / span) * 100));
+  }
+  if (px >= avg) {
+    const span = tp - avg;
+    if (span <= 0) return 100;
+    return Math.max(-100, Math.min(100, ((px - avg) / span) * 100));
+  }
+  const span = avg - liq;
+  if (span <= 0) return -100;
+  return Math.max(-100, Math.min(100, ((px - avg) / span) * 100));
+}
+
+function TpLiqBar({ pct }: { pct: number }) {
+  const marker = ((pct + 100) / 2).toFixed(2);
+  const tone = pct >= 0 ? "text-up" : "text-down";
+  const label = `${pct >= 0 ? "+" : ""}${pct.toFixed(0)}`;
+  return (
+    <div className="w-[148px] text-left">
+      <div className="relative h-1.5 overflow-hidden rounded-full bg-panel-2">
+        <div className="absolute inset-y-0 left-0 w-1/2 bg-down/30" />
+        <div className="absolute inset-y-0 right-0 w-1/2 bg-up/30" />
+        <div className="absolute inset-y-0 left-1/2 w-px bg-muted/80" />
+        <div
+          className="absolute top-1/2 h-3 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-text"
+          style={{ left: `${marker}%` }}
+        />
+      </div>
+      <div className="mt-1 flex items-center justify-between text-[10px] text-muted">
+        <span>强平</span>
+        <span className={`tabular-nums ${tone}`}>{label}</span>
+        <span>止盈</span>
+      </div>
+    </div>
+  );
 }
 
 function CycleTable({
@@ -930,23 +952,24 @@ function CycleTable({
 }) {
   if (rows.length === 0) {
     return (
-      <div className="px-3 py-10 text-center text-[13px] text-muted">
+      <div className="px-4 py-12 text-center text-[13px] text-muted">
         {emptyHint || (holding ? "暂无持仓" : "暂无平仓记录")}
       </div>
     );
   }
   return (
     <div className="overflow-x-auto">
-      <table className="w-full text-[12px]">
+      <table className="w-full text-[13px]">
         <thead className="text-[11px] text-muted">
           <tr>
-            <th className="px-3 py-2 text-left font-normal">合约</th>
-            <th className="py-2 text-left font-normal">开仓</th>
-            <th className="py-2 text-right font-normal">均价</th>
-            <th className="py-2 text-right font-normal">保证金</th>
-            <th className="py-2 text-right font-normal">{holding ? "保护" : "平仓"}</th>
-            <th className="px-3 py-2 text-right font-normal">{holding ? "浮动" : "已实现"}</th>
-            {holding && onClose ? <th className="px-3 py-2 text-right font-normal">操作</th> : null}
+            <th className="px-4 py-2 text-left font-medium">合约</th>
+            <th className="py-2 text-left font-medium">开仓</th>
+            <th className="py-2 text-right font-medium">均价</th>
+            <th className="py-2 text-right font-medium">保证金</th>
+            <th className="py-2 text-right font-medium">{holding ? "保护" : "平仓"}</th>
+            {holding ? <th className="py-2 text-left font-medium">进度</th> : null}
+            <th className="px-4 py-2 text-right font-medium">{holding ? "浮动" : "已实现"}</th>
+            {holding && onClose ? <th className="px-4 py-2 text-right font-medium">操作</th> : null}
           </tr>
         </thead>
         <tbody>
@@ -955,42 +978,73 @@ function CycleTable({
             const open = row.status !== "CLOSED";
             const pnl = open ? floatingUsdt(row, last) : num(row.realizedPnl);
             const closing = closingInstIds.includes(row.instId);
+            const symbol = symbolOf(row.instId);
+            const progress = open ? tpLiqPct(row, last) : null;
             return (
-              <tr key={row.id} className="border-t border-line/70 hover:bg-panel-2">
-                <td className="px-3 py-2">
-                  <div className="font-medium">{symbolOf(row.instId)}</div>
-                  <div className="text-[10px] text-muted">
-                    {signalKindLabel(row.signalKind) || statusLabel(row.status)}
-                    {row.currentLevel ? ` · ${row.currentLevel}档` : ""}
+              <tr key={row.id} className="border-t border-line/80 hover:bg-panel-2/80">
+                <td className="px-4 py-3">
+                  <div className="flex items-center gap-2.5">
+                    <div
+                      className={`flex h-7 w-7 items-center justify-center rounded-full text-[10px] font-semibold text-white ${
+                        COIN_TONE[symbol] || "bg-panel-2"
+                      }`}
+                    >
+                      {symbol.slice(0, 2)}
+                    </div>
+                    <div>
+                      <div className="font-medium">{symbol}</div>
+                      <div className="text-[11px] text-muted">
+                        {signalKindLabel(row.signalKind) || statusLabel(row.status)}
+                        {row.currentLevel
+                          ? ` · ${row.currentLevel}/${row.maxLevels || row.levels?.length || "?"}档`
+                          : ""}
+                      </div>
+                    </div>
                   </div>
                 </td>
-                <td className="py-2 font-mono text-muted">{clock(row.startedAt)}</td>
-                <td className="py-2 text-right font-mono">{row.averagePrice ? fmt(row.averagePrice, 6) : "--"}</td>
-                <td className="py-2 text-right font-mono">{row.margin ? fmt(row.margin) : "--"}</td>
-                <td className="py-2 text-right text-muted">
-                  {open
-                    ? row.trailArmed
-                      ? `移动止损 ${row.trailStopPrice ? fmt(row.trailStopPrice, 6) : ""}`.trim()
-                      : statusLabel(row.status)
-                    : `${clock(row.closedAt)}${row.closeReason ? ` · ` : ""}`}
-                  {!open && row.closeReason ? (
-                    <span className={row.closeReason === "exchange_forced_close" ? "text-down" : ""}>
-                      {closeReasonLabel(row.closeReason)}
-                    </span>
-                  ) : null}
+                <td className="py-3 tabular-nums text-muted">{clock(row.startedAt)}</td>
+                <td className="py-3 text-right tabular-nums">{row.averagePrice ? fmt(row.averagePrice, 6) : "--"}</td>
+                <td className="py-3 text-right tabular-nums">{row.margin ? fmt(row.margin) : "--"}</td>
+                <td className="py-3 text-right text-[12px] leading-5">
+                  {open ? (
+                    <div className="flex flex-col items-end">
+                      <span className="text-down">
+                        {row.trailArmed
+                          ? `止损 ${row.trailStopPrice ? fmt(row.trailStopPrice, 6) : "--"}`
+                          : `止损 ${row.stopLossPrice ? fmt(row.stopLossPrice, 6) : "--"}`}
+                      </span>
+                      <span className="text-up">
+                        {row.takeProfitPrice ? `止盈 ${fmt(row.takeProfitPrice, 6)}` : "止盈 --"}
+                      </span>
+                    </div>
+                  ) : (
+                    <>
+                      {`${clock(row.closedAt)}${row.closeReason ? " · " : ""}`}
+                      {row.closeReason ? (
+                        <span className={row.closeReason === "exchange_forced_close" ? "text-down" : ""}>
+                          {closeReasonLabel(row.closeReason)}
+                        </span>
+                      ) : null}
+                    </>
+                  )}
                 </td>
-                <td className={`px-3 py-2 text-right font-mono ${pnlClass(pnl)}`}>
+                {holding ? (
+                  <td className="py-3 pr-3">
+                    {progress == null ? <span className="text-[12px] text-muted">--</span> : <TpLiqBar pct={progress} />}
+                  </td>
+                ) : null}
+                <td className={`px-4 py-3 text-right font-medium tabular-nums ${pnlClass(pnl)}`}>
                   {open ? (pnl == null ? "--" : fmtMoney(pnl)) : fmtMoney(row.realizedPnl)}
                 </td>
                 {holding && onClose ? (
-                  <td className="px-3 py-2 text-right">
+                  <td className="px-4 py-3 text-right">
                     <button
                       type="button"
                       disabled={closing || closeDisabled}
-                      className={`h-7 rounded-sm px-2.5 text-[12px] font-medium ${
+                      className={`h-8 rounded-full px-3 text-[12px] font-medium ${
                         closing || closeDisabled
                           ? "cursor-wait bg-warn/20 text-warn"
-                          : "border border-warn/60 bg-warn/10 text-warn hover:bg-warn/20"
+                          : "bg-down/15 text-down hover:bg-down/25"
                       }`}
                       onClick={() => onClose(row.instId)}
                     >
@@ -1009,30 +1063,30 @@ function CycleTable({
 
 function FillTable({ rows }: { rows: Fill[] }) {
   if (rows.length === 0) {
-    return <div className="px-3 py-10 text-center text-[13px] text-muted">暂无成交</div>;
+    return <div className="px-4 py-12 text-center text-[13px] text-muted">暂无成交</div>;
   }
   return (
     <div className="overflow-x-auto">
-      <table className="w-full text-[12px]">
+      <table className="w-full text-[13px]">
         <thead className="text-[11px] text-muted">
           <tr>
-            <th className="px-3 py-2 text-left font-normal">时间</th>
-            <th className="py-2 text-left font-normal">合约</th>
-            <th className="py-2 text-left font-normal">方向</th>
-            <th className="py-2 text-right font-normal">价格</th>
-            <th className="py-2 text-right font-normal">数量</th>
-            <th className="px-3 py-2 text-right font-normal">手续费</th>
+            <th className="px-4 py-2 text-left font-medium">时间</th>
+            <th className="py-2 text-left font-medium">合约</th>
+            <th className="py-2 text-left font-medium">方向</th>
+            <th className="py-2 text-right font-medium">价格</th>
+            <th className="py-2 text-right font-medium">数量</th>
+            <th className="px-4 py-2 text-right font-medium">手续费</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((row) => (
-            <tr key={row.fillId} className="border-t border-line/70 hover:bg-panel-2">
-              <td className="px-3 py-1.5 font-mono text-muted">{clock(row.time)}</td>
-              <td className="py-1.5 font-medium">{symbolOf(row.instId)}</td>
+            <tr key={row.fillId} className="border-t border-line/80 hover:bg-panel-2/80">
+              <td className="px-4 py-2.5 tabular-nums text-muted">{clock(row.time)}</td>
+              <td className="py-2.5 font-medium">{symbolOf(row.instId)}</td>
               <td className={row.side === "buy" ? "text-up" : "text-down"}>{row.side === "buy" ? "买入" : "卖出"}</td>
-              <td className="py-1.5 text-right font-mono">{fmt(row.price, 6)}</td>
-              <td className="py-1.5 text-right font-mono">{fmt(row.size, 4)}</td>
-              <td className="px-3 py-1.5 text-right font-mono text-down">{fmt(row.fee, 4)}</td>
+              <td className="py-2.5 text-right tabular-nums">{fmt(row.price, 6)}</td>
+              <td className="py-2.5 text-right tabular-nums">{fmt(row.size, 4)}</td>
+              <td className="px-4 py-2.5 text-right tabular-nums text-down">{fmt(row.fee, 4)}</td>
             </tr>
           ))}
         </tbody>

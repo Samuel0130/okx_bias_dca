@@ -23,6 +23,7 @@ from app.strategy.state_machine import CycleStatus
 from app.strategy.take_profit import (
     PositionLot,
     calculate_take_profit,
+    estimated_liq_price,
     stop_price_from_average,
     stop_price_from_last_fill,
     trailing_stop_price,
@@ -100,16 +101,24 @@ def _pullback_trigger(
     return quantize_to_step(raw, spec.tick_sz, mode)
 
 
+def _positive_step(value: object, default: str) -> Decimal:
+    try:
+        step = D(value if value not in (None, "") else default)
+    except (TypeError, ValueError):
+        step = D(default)
+    return step if step > ZERO else D(default)
+
+
 def _spec_from_instrument(inst: dict) -> InstrumentSpec:
     max_mkt = inst.get("maxMktSz") or None
     return InstrumentSpec(
         inst_id=inst["instId"],
-        ct_val=D(inst.get("ctVal") or "0"),
-        ct_mult=D(inst.get("ctMult") or "1"),
-        ct_type=inst.get("ctType") or "",
-        lot_sz=D(inst.get("lotSz") or "1"),
-        min_sz=D(inst.get("minSz") or "1"),
-        tick_sz=D(inst.get("tickSz") or "0.0001"),
+        ct_val=_positive_step(inst.get("ctVal"), "1"),
+        ct_mult=_positive_step(inst.get("ctMult"), "1"),
+        ct_type=inst.get("ctType") or "linear",
+        lot_sz=_positive_step(inst.get("lotSz"), "1"),
+        min_sz=_positive_step(inst.get("minSz"), "1"),
+        tick_sz=_positive_step(inst.get("tickSz"), "0.0001"),
         max_mkt_sz=D(max_mkt) if max_mkt else None,
     )
 
@@ -520,6 +529,83 @@ class StrategyEngine:
             },
         )
 
+    def create_bias_cycle(
+        self,
+        inst_id: str,
+        last: Decimal,
+        instrument: dict,
+        equity: Decimal,
+        *,
+        direction: str,
+        kind: str,
+        reason: str,
+        bias_pct: Decimal,
+        sma: Decimal,
+        opened_bar_ts: int = 0,
+    ) -> Intent:
+        cycle_id = str(uuid4())
+        short_id = cycle_id.replace("-", "")[:6].upper()
+        spec = _spec_from_instrument(instrument)
+        short = is_short(direction)
+        levels = build_wave_levels(
+            last,
+            D(self.config.wave_gap_pct),
+            self.config.max_levels,
+            self.config.wave_calculation_mode,
+            spec.tick_sz,
+            self.config.price_rounding,
+            short=short,
+        )
+        size = quote_position_size(
+            mode=self.config.sizing_mode,
+            equity=equity,
+            leverage=D(self.config.leverage),
+            margin_pct_per_level=D(self.config.margin_pct_per_level),
+            fixed_margin_usdt=D(self.config.fixed_margin_usdt),
+            fixed_notional_usdt=D(self.config.fixed_notional_usdt),
+            total_margin_pct=D(self.config.total_margin_pct),
+            ranking_limit=max(self.config.ranking_limit, 1),
+        )
+        contracts = contracts_from_notional(size.notional, last, spec, D(self.config.leverage))
+        snap = self.config.snapshot()
+        snap["cycle_direction"] = "short" if short else "long"
+        snap["signal_kind"] = kind
+        snap["signal_reason"] = reason
+        snap["signal_order_style"] = "market"
+        snap["bias_pct"] = _decimal_text(bias_pct)
+        snap["bias_sma"] = _decimal_text(sma)
+        snap["bias_opened_bar_ts"] = int(opened_bar_ts or 0)
+        snap["bias_persist_streak"] = 0
+        snap["bias_persist_last_bar_ts"] = 0
+        fill_px = _decimal_text(last)
+        return Intent(
+            IntentKind.CREATE_CYCLE,
+            inst_id,
+            reason,
+            {
+                "cycle_id": cycle_id,
+                "short_id": short_id,
+                "direction": "short" if short else "long",
+                "anchor_price": str(last),
+                "pullback_price": fill_px,
+                "defer_entry": False,
+                "entry_rank": 0,
+                "entry_change_24h": "0",
+                "levels": [
+                    {"level": lv.level_number, "target_price": str(lv.target_price)}
+                    for lv in levels
+                ],
+                "target_notional": str(size.notional),
+                "target_margin": str(size.margin),
+                "contracts": str(contracts.contracts),
+                "rejected": contracts.rejected,
+                "reject_reason": contracts.reason,
+                "sizing_mode": self.config.sizing_mode,
+                "hypothesis": True,
+                "config_snapshot": snap,
+            },
+        )
+
     def on_price(
         self,
         cycle: CycleState,
@@ -557,11 +643,7 @@ class StrategyEngine:
                     Intent(
                         IntentKind.CLOSE_CYCLE,
                         cycle.inst_id,
-                        (
-                            "触及止损（空头均价上方回撤）"
-                            if self._short(cycle)
-                            else "触及止损（满档后再跌，或均价回撤碰到 10x 强平前）"
-                        ),
+                        self._stop_loss_reason(cycle, stop_px),
                         {
                             "cycle_id": cycle.cycle_id,
                             "market_price": str(market_price),
@@ -612,7 +694,8 @@ class StrategyEngine:
         if cycle.status != CycleStatus.OPEN:
             return intents
         # 反弹开空的剥头皮不加仓；回调开空的波差账本按价跌加档。
-        if self._wait_bounce(cycle):
+        # BIAS 空头是均价上方加档，不能走 wait_bounce 短路。
+        if self._wait_bounce(cycle) and self.config.entry_mode != "bias_sma":
             return intents
         allow_dca = True
         if not cycle.in_ranking and not self.config.ranking_exit_allow_new_dca:
@@ -624,6 +707,7 @@ class StrategyEngine:
             filled,
             market_price,
             self.config.crossed_levels_behavior,
+            short=self._short(cycle),
         )
         if self.config.crossed_levels_behavior == "pause_and_alert" and len(crossed) > 1:
             return [
@@ -895,8 +979,26 @@ class StrategyEngine:
             )
         ]
 
+    def _estimated_liq_price(self, cycle: CycleState) -> Decimal | None:
+        if not cycle.lots:
+            return None
+        snap = cycle.config_snapshot or {}
+        lever = D(str(snap.get("leverage") or self.config.leverage or "0"))
+        avg = weighted_average_price(cycle.lots)
+        return estimated_liq_price(avg, lever, short=self._short(cycle))
+
+    def _stop_loss_reason(self, cycle: CycleState, stop_px: Decimal) -> str:
+        liq = self._estimated_liq_price(cycle)
+        if liq is not None and stop_px == liq:
+            return "触及看板理论强平价"
+        if self._short(cycle):
+            return "触及止损（空头均价上方回撤）"
+        return "触及止损（满档后再跌，或均价回撤碰到强平前）"
+
     def _effective_stop_price(self, cycle: CycleState) -> Decimal | None:
         snap = cycle.config_snapshot or {}
+        short = self._short(cycle)
+        stops: list[Decimal] = []
         raw_signal = snap.get("signal_stop_price")
         if raw_signal:
             try:
@@ -904,25 +1006,23 @@ class StrategyEngine:
             except Exception:
                 px = ZERO
             if px > ZERO:
-                return px
-        if not self.config.stop_loss_enabled:
-            return None
-        if not cycle.filled_levels:
-            return None
-        stops: list[Decimal] = []
-        last_px = _last_filled_level_price(cycle)
-        last_level_pct = D(self.config.stop_loss_after_last_level_pct or "0")
-        short = self._short(cycle)
-        if (
-            last_px is not None
-            and last_level_pct > ZERO
-            and max(cycle.filled_levels) >= self.config.max_levels
-        ):
-            stops.append(stop_price_from_last_fill(last_px, last_level_pct, short=short))
-        avg_pct = D(self.config.stop_loss_max_avg_drawdown_pct or "0")
-        if avg_pct > ZERO and cycle.lots:
-            avg = weighted_average_price(cycle.lots)
-            stops.append(stop_price_from_average(avg, avg_pct, short=short))
+                stops.append(px)
+        if self.config.stop_loss_enabled and cycle.filled_levels:
+            last_px = _last_filled_level_price(cycle)
+            last_level_pct = D(self.config.stop_loss_after_last_level_pct or "0")
+            if (
+                last_px is not None
+                and last_level_pct > ZERO
+                and max(cycle.filled_levels) >= self.config.max_levels
+            ):
+                stops.append(stop_price_from_last_fill(last_px, last_level_pct, short=short))
+            avg_pct = D(self.config.stop_loss_max_avg_drawdown_pct or "0")
+            if avg_pct > ZERO and cycle.lots:
+                avg = weighted_average_price(cycle.lots)
+                stops.append(stop_price_from_average(avg, avg_pct, short=short))
+        liq = self._estimated_liq_price(cycle)
+        if liq is not None:
+            stops.append(liq)
         if not stops:
             return None
         return min(stops) if short else max(stops)

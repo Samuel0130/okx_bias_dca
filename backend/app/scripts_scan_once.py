@@ -2,7 +2,7 @@ from app.config.loader import load_strategy_config
 from app.config.paths import resolve_strategy_config_path
 from app.core.db import create_schema, get_session_factory
 from app.core.settings import get_settings
-from app.exchange.okx_demo import OkxDemoClient
+from app.exchange.factory import make_exchange_client
 from app.services.ranking_scan import RankingScanService
 
 
@@ -11,7 +11,7 @@ async def main() -> None:
     await create_schema()
     config = load_strategy_config(resolve_strategy_config_path(settings.strategy_config_path))
     config.execution_phase = settings.execution_phase
-    client = OkxDemoClient(settings)
+    client = make_exchange_client(settings)
     service = RankingScanService(client, config)
     factory = get_session_factory()
     async with factory() as session:

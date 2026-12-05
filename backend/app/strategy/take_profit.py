@@ -63,6 +63,72 @@ def stop_price_from_average(
     return average_price * (ONE - pct_to_ratio(drawdown_pct))
 
 
+def estimated_liq_price(
+    average_price: Decimal,
+    leverage: Decimal,
+    *,
+    short: bool = False,
+    mmr: Decimal = Decimal("0.005"),
+) -> Decimal | None:
+    """线性 USDT 永续的理论强平价：均价 × (1 ∓ 1/杠杆 ± 维持保证金率)。"""
+    if average_price <= ZERO or leverage <= ZERO:
+        return None
+    imr = ONE / leverage
+    if imr <= mmr:
+        return None
+    if short:
+        return average_price * (ONE + imr - mmr)
+    return average_price * (ONE - imr + mmr)
+
+
+def effective_stop_price(
+    *,
+    snapshot: dict,
+    average_price: Decimal | None,
+    max_levels: int,
+    filled_levels: list[tuple[int, Decimal]],
+    short: bool = False,
+    leverage: Decimal | None = None,
+) -> Decimal | None:
+    """看板/查询用：和引擎同一套止损价。
+
+    信号锁定价、均价回撤、满档后再跌，以及看板理论强平价（均价×(1∓1/杠杆±维持保证金)）
+    里更紧的那一档。YAML 把止损比例打成 0 时，强平价仍是硬顶，不能无限扛仓。
+    """
+    snap = snapshot or {}
+    stops: list[Decimal] = []
+    raw_signal = snap.get("signal_stop_price")
+    if raw_signal:
+        try:
+            px = Decimal(str(raw_signal))
+        except Exception:
+            px = ZERO
+        if px > ZERO:
+            stops.append(px)
+    if snap.get("stop_loss_enabled", True):
+        last_level_pct = Decimal(str(snap.get("stop_loss_after_last_level_pct") or "0"))
+        filled_n = max((level for level, _px in filled_levels), default=0)
+        if filled_levels and last_level_pct > ZERO and filled_n >= max_levels:
+            last_px = max(filled_levels, key=lambda item: item[0])[1]
+            if last_px > ZERO:
+                stops.append(stop_price_from_last_fill(last_px, last_level_pct, short=short))
+        avg_pct = Decimal(str(snap.get("stop_loss_max_avg_drawdown_pct") or "0"))
+        if avg_pct > ZERO and average_price is not None and average_price > ZERO:
+            stops.append(stop_price_from_average(average_price, avg_pct, short=short))
+    lever = leverage
+    if lever is None:
+        raw_lev = snap.get("leverage")
+        if raw_lev not in (None, ""):
+            lever = Decimal(str(raw_lev))
+    if lever is not None and average_price is not None:
+        liq = estimated_liq_price(average_price, lever, short=short)
+        if liq is not None:
+            stops.append(liq)
+    if not stops:
+        return None
+    return min(stops) if short else max(stops)
+
+
 def trailing_stop_price(
     high_watermark: Decimal,
     trail_pct: Decimal,

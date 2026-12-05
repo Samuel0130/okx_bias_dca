@@ -2,24 +2,34 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import websockets
 
 from app.core.settings import Settings
-from app.exchange.signing import ws_login_sign, ws_login_timestamp
+from app.exchange.gate import _order_to_okx, _position_to_okx, _trade_to_okx
+from app.exchange.gate_sign import assert_allowed_ws, ws_sign
+from app.exchange.symbols import from_gate_contract
+from app.websocket.gate_protocol import (
+    PING_INTERVAL_SECONDS,
+    is_pong,
+    is_server_ping,
+    ping_payload,
+    pong_payload,
+    subscribe_error,
+)
 
 OnMessage = Callable[[str, list[dict[str, Any]]], Awaitable[None]]
 OnStatus = Callable[[bool, str], Awaitable[None]]
 
+_PRIVATE_CHANNELS = ("futures.orders", "futures.usertrades", "futures.positions")
+
 
 class OkxPrivateWS:
     def __init__(self, settings: Settings, on_message: OnMessage, on_status: OnStatus) -> None:
-        if settings.trading_env != "demo":
-            raise RuntimeError("第一阶段禁止连接真实交易环境")
-        if "wspap.okx.com" not in settings.okx_ws_private_url:
-            raise RuntimeError("私有 WebSocket 必须使用模拟盘 wspap.okx.com")
+        assert_allowed_ws(settings.gate_ws_url)
         self._settings = settings
         self._on_message = on_message
         self._on_status = on_status
@@ -35,65 +45,77 @@ class OkxPrivateWS:
                 await self._run_once()
                 delay = 1.0
             except Exception as exc:
-                await self._on_status(False, f"WebSocket 断线: {exc}")
+                reason = str(exc).strip() or type(exc).__name__
+                await self._on_status(False, f"WebSocket 断线: {reason}")
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30)
 
+    def _auth(self, channel: str, event: str, ts: int) -> dict[str, str]:
+        return {
+            "method": "api_key",
+            "KEY": self._settings.gate_api_key,
+            "SIGN": ws_sign(self._settings.gate_api_secret, channel, event, ts),
+        }
+
     async def _run_once(self) -> None:
-        url = self._settings.okx_ws_private_url
-        async with websockets.connect(url, ping_interval=20) as ws:
-            ts = ws_login_timestamp()
-            login = {
-                "op": "login",
-                "args": [
-                    {
-                        "apiKey": self._settings.okx_api_key,
-                        "passphrase": self._settings.okx_api_passphrase,
-                        "timestamp": ts,
-                        "sign": ws_login_sign(self._settings.okx_api_secret, ts),
-                    }
-                ],
-            }
-            await ws.send(json.dumps(login))
-            while True:
-                raw = await asyncio.wait_for(ws.recv(), timeout=15)
-                if raw in {"ping", "pong"}:
-                    if raw == "ping":
-                        await ws.send("pong")
-                    continue
-                payload = json.loads(raw)
-                if payload.get("event") == "login":
-                    if str(payload.get("code")) != "0":
-                        raise RuntimeError(f"模拟盘 WS 登录失败: {payload.get('code')} {payload.get('msg')}")
-                    break
-                if payload.get("event") == "error":
-                    raise RuntimeError(f"模拟盘 WS 错误: {payload.get('code')} {payload.get('msg')}")
-            await ws.send(
-                json.dumps(
-                    {
-                        "op": "subscribe",
-                        "args": [
-                            {"channel": "orders", "instType": "SWAP"},
-                            {"channel": "fills", "instType": "SWAP"},
-                            {"channel": "positions", "instType": "SWAP"},
-                            {"channel": "account"},
-                        ],
-                    }
+        url = self._settings.gate_ws_url
+        # Gate 用应用层 futures.ping，不回 RFC6455 ping；库自带 ping 会误判超时断线。
+        async with websockets.connect(url, ping_interval=None, ping_timeout=None) as ws:
+            if not self._settings.gate_api_key:
+                raise RuntimeError("demo_order 需要 Gate API Key")
+            ts = int(time.time())
+            for channel in _PRIVATE_CHANNELS:
+                await ws.send(
+                    json.dumps(
+                        {
+                            "time": ts,
+                            "channel": channel,
+                            "event": "subscribe",
+                            "payload": ["!all"],
+                            "auth": self._auth(channel, "subscribe", ts),
+                        }
+                    )
                 )
-            )
             await self._on_status(True, "private ws connected")
             while not self._stop.is_set():
-                raw = await asyncio.wait_for(ws.recv(), timeout=25)
-                if raw == "pong":
-                    continue
-                if raw == "ping":
-                    await ws.send("pong")
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=PING_INTERVAL_SECONDS)
+                except TimeoutError:
+                    await ws.send(ping_payload())
                     continue
                 msg = json.loads(raw)
-                if msg.get("event") in {"subscribe", "login", "error"}:
+                err = subscribe_error(msg)
+                if err:
+                    raise RuntimeError(f"私有 WS 错误: {err}")
+                if is_server_ping(msg):
+                    await ws.send(pong_payload())
                     continue
-                arg = msg.get("arg") or {}
-                channel = str(arg.get("channel") or "")
-                data = msg.get("data") or []
-                if channel and data:
-                    await self._on_message(channel, data)
+                if is_pong(msg):
+                    continue
+                channel = str(msg.get("channel") or "")
+                event = str(msg.get("event") or "")
+                if event in {"subscribe", "unsubscribe"}:
+                    continue
+                result = msg.get("result")
+                rows = result if isinstance(result, list) else [result] if isinstance(result, dict) else []
+                mapped: list[dict[str, Any]] = []
+                out_channel = ""
+                if channel == "futures.orders":
+                    out_channel = "orders"
+                    for row in rows:
+                        if isinstance(row, dict):
+                            mapped.append(_order_to_okx(row, from_gate_contract(str(row.get("contract") or ""))))
+                elif channel == "futures.usertrades":
+                    out_channel = "fills"
+                    for row in rows:
+                        if isinstance(row, dict):
+                            mapped.append(_trade_to_okx(row))
+                elif channel == "futures.positions":
+                    out_channel = "positions"
+                    for row in rows:
+                        if isinstance(row, dict):
+                            pos = _position_to_okx(row)
+                            if pos:
+                                mapped.append(pos)
+                if out_channel and mapped:
+                    await self._on_message(out_channel, mapped)

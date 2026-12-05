@@ -5,10 +5,10 @@
 html,
 body {
   min-height: 100%;
-  background: #0b0e11;
-  color: #eaecef;
-  font-family: var(--font-plex-sans), "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  font-feature-settings: "tnum" 1;
+  background: #0c0c0e;
+  color: #f4f4f6;
+  font-family: var(--font-sans), "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-feature-settings: "tnum" 1, "ss01" 1;
 }
 
 input,
@@ -26,8 +26,8 @@ table {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #2b3139;
-  border-radius: 0;
+  background: #2a2a30;
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-track {

@@ -28,9 +28,10 @@ services:
     env_file: .env
     environment:
       APP_ENV: development
-      TRADING_ENV: demo
-      OKX_SIMULATED_TRADING: "1"
-      ENABLE_LIVE_TRADING: "false"
+      TRADING_ENV: live
+      GATE_REST_BASE_URL: https://api.gateio.ws
+      GATE_WS_URL: wss://fx-ws.gateio.ws/v4/ws/usdt
+      ENABLE_LIVE_TRADING: "true"
       DATABASE_URL: postgresql+asyncpg://okx_dca:okx_dca@postgres:5432/okx_dca
       REDIS_URL: redis://redis:6379/0
       STRATEGY_CONFIG_PATH: /app/config/strategy.demo.yaml
@@ -40,7 +41,7 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "8010:8000"
 
   worker:
     build:
@@ -49,9 +50,10 @@ services:
     env_file: .env
     environment:
       APP_ENV: development
-      TRADING_ENV: demo
-      OKX_SIMULATED_TRADING: "1"
-      ENABLE_LIVE_TRADING: "false"
+      TRADING_ENV: live
+      GATE_REST_BASE_URL: https://api.gateio.ws
+      GATE_WS_URL: wss://fx-ws.gateio.ws/v4/ws/usdt
+      ENABLE_LIVE_TRADING: "true"
       DATABASE_URL: postgresql+asyncpg://okx_dca:okx_dca@postgres:5432/okx_dca
       REDIS_URL: redis://redis:6379/0
       STRATEGY_CONFIG_PATH: /app/config/strategy.demo.yaml
@@ -66,7 +68,7 @@ services:
     build:
       context: ./frontend
     environment:
-      NEXT_PUBLIC_API_BASE: http://localhost:8000
+      NEXT_PUBLIC_API_BASE: http://localhost:8010
     ports:
       - "3000:3000"
     depends_on:

@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.decimal_utils import D, ZERO
@@ -77,6 +78,7 @@ async def _open_cycle(session, *, status: str, pos: str, reason: str | None = No
             position_side="short",
             action="OPEN",
             ord_type="market",
+            created_at=datetime(2026, 8, 31, 1, tzinfo=timezone.utc),
             target_sz=D("500"),
             filled_sz=D("500"),
             avg_px=D("0.001"),
@@ -179,3 +181,100 @@ async def test_align_still_trims_true_ghost_without_close_order(session):
     )
     assert cycle.status == CycleStatus.CLOSED.value
     assert cycle.close_reason == "reconcile_qty"
+
+
+@pytest.mark.asyncio
+async def test_align_does_not_trim_recent_open_when_exchange_snapshot_empty(session):
+    cycle, ledger, _ = await _open_cycle(session, status=CycleStatus.OPEN.value, pos="500")
+    order = await session.scalar(select(Order).where(Order.cycle_id == cycle.id))
+    order.created_at = datetime.now(timezone.utc)
+    await session.flush()
+    await align_positions_with_exchange(session, [], [cycle])
+    assert cycle.status == CycleStatus.OPEN.value
+    assert cycle.close_reason is None
+    assert D(str(cycle.position_contracts)) == D("500")
+    assert D(str(ledger.realized_pnl)) == ZERO
+
+
+@pytest.mark.asyncio
+async def test_align_does_not_net_isolated_against_cross(session):
+    """同一 inst 的逐仓和混合仓不能轧差，否则对账会把刚成交的一边当幽灵仓平掉。"""
+    ledgers = []
+    cycles = []
+    for name, short in (("bias", "ISO001"), ("bias_cross", "XSS001")):
+        ledger = StrategyLedger(
+            name=name,
+            initial_equity=D("1000"),
+            current_equity=D("1000"),
+            available_equity=D("1000"),
+            peak_equity=D("1000"),
+            started_at=datetime(2026, 12, 2, tzinfo=timezone.utc),
+        )
+        session.add(ledger)
+        await session.flush()
+        ledgers.append(ledger)
+        cycle = StrategyCycle(
+            short_id=short,
+            ledger_id=ledger.id,
+            inst_id="NEAR-USDT-SWAP",
+            direction="long",
+            status=CycleStatus.OPEN.value,
+            position_contracts=D("2.2"),
+            average_price=D("3.116"),
+            anchor_price=D("3.116"),
+            wave_gap_pct=D("1.5"),
+            max_levels=5,
+            calculation_mode="geometric",
+            sizing_mode="equity_margin_pct",
+            take_profit_mode="net_profit",
+            config_snapshot_json={"margin_mode": "cross" if name.endswith("_cross") else "isolated"},
+            started_at=datetime(2026, 12, 2, 17, tzinfo=timezone.utc),
+        )
+        session.add(cycle)
+        await session.flush()
+        session.add(
+            WaveLevel(
+                cycle_id=cycle.id,
+                inst_id=cycle.inst_id,
+                level_number=1,
+                target_price=D("3.116"),
+                fill_avg_price=D("3.116"),
+                filled_contracts=D("2.2"),
+                status="FILLED",
+            )
+        )
+        cycles.append(cycle)
+    session.add(
+        InstrumentMetadata(
+            inst_id="NEAR-USDT-SWAP",
+            inst_type="SWAP",
+            settle_ccy="USDT",
+            ct_val="1",
+            ct_mult="1",
+            state="live",
+        )
+    )
+    await session.flush()
+    await align_positions_with_exchange(
+        session,
+        [
+            {
+                "instId": "NEAR-USDT-SWAP",
+                "posSide": "long",
+                "pos": "2.2",
+                "mgnMode": "isolated",
+                "avgPx": "3.116",
+            },
+            {
+                "instId": "NEAR-USDT-SWAP",
+                "posSide": "long",
+                "pos": "2.2",
+                "mgnMode": "cross",
+                "avgPx": "3.116",
+            },
+        ],
+        cycles,
+    )
+    assert [c.status for c in cycles] == [CycleStatus.OPEN.value, CycleStatus.OPEN.value]
+    assert [str(c.position_contracts) for c in cycles] == ["2.2", "2.2"]
+    assert [c.close_reason for c in cycles] == [None, None]

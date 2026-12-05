@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import uuid4
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.decimal_utils import D, ZERO, pct_to_ratio
 from app.execution.order_state import map_okx_state
 from app.models.tables import Fill, InstrumentMetadata, Order, StrategyCycle, StrategyLedger, WaveLevel
+from app.strategy.contract_size import InstrumentSpec
 from app.strategy.direction import is_short, trade_side
+from app.execution.client_order_id import close_reason_from_client_order_id
 from app.strategy.liquidation import FORCED_CLOSE, keep_forced_close, remember_forced_close
+from app.strategy.pnl import unrealized_usdt
 from app.strategy.state_machine import CycleStatus
 
 
@@ -21,11 +25,130 @@ MAX_FILL_MARK_DEVIATION_PCT = D("5")
 # 本地无对应仓位时的平仓入账（部署强平 / 无主仓市价平），不算交易所强平封禁。
 MANUAL_FLATTEN = "manual_flatten"
 MIN_POSITION_EPSILON = D("1e-12")
+# OKX fills/bills subType：5/6 是普通平多/平空（含 close-position）。
+# 100–112 强平家族，125–126 ADL。只有这些才写入 skip_after_liquidation 封禁。
+_LIQUIDATION_SUBTYPES = frozenset({str(i) for i in range(100, 113)} | {"125", "126"})
+# 刚开出来的策略仓：对账至少保护这么久，避免 60s 对账窗口把仓当无主仓。
+RECENT_ENTRY_SECONDS = 15 * 60
+# 交易所仓位 cTime 在此之内，即使本地还没对上也不准自动市价平。
+FRESH_POSITION_SECONDS = 15 * 60
+
+
+def close_reason_from_fill_payload(payload: dict | None) -> str:
+    """无本地订单号的平仓：默认 manual_flatten，仅清算/ADL 记强平封禁。"""
+    sub = str((payload or {}).get("subType") or "").strip()
+    if sub in _LIQUIDATION_SUBTYPES:
+        return FORCED_CLOSE
+    return MANUAL_FLATTEN
 
 
 def orphan_close_client_order_id(fill_id: str) -> str:
     digest = hashlib.sha1(str(fill_id).encode("utf-8")).hexdigest()[:29]
     return f"ORF{digest}"
+
+
+_INFLIGHT_ORDER_STATUS = frozenset({"SUBMITTING", "SUBMITTED", "LIVE", "PARTIALLY_FILLED"})
+
+
+async def _lookup_order(
+    session: AsyncSession,
+    cl_ord_id: str | None,
+    exchange_order_id: str | None,
+    payload: dict,
+) -> Order | None:
+    order = None
+    if cl_ord_id:
+        order = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
+    if order is None and exchange_order_id:
+        order = await session.scalar(select(Order).where(Order.exchange_order_id == exchange_order_id))
+    if order is None:
+        order = await _match_inflight_order(session, payload)
+    return order
+
+
+async def _match_inflight_order(session: AsyncSession, payload: dict) -> Order | None:
+    inst_id = str(payload.get("instId") or "")
+    side = str(payload.get("side") or "").lower()
+    if not inst_id or side not in {"buy", "sell"}:
+        return None
+    rows = (
+        await session.scalars(
+            select(Order)
+            .where(
+                Order.inst_id == inst_id,
+                Order.side == side,
+                Order.action.in_(["CLOSE", "TP", "OPEN", "DCA"]),
+                Order.status.in_(list(_INFLIGHT_ORDER_STATUS)),
+            )
+            .order_by(Order.created_at.desc())
+        )
+    ).all()
+    if not rows:
+        return None
+    closes = [row for row in rows if row.action in {"CLOSE", "TP"}]
+    if len(closes) == 1:
+        return closes[0]
+    if closes:
+        return closes[0]
+    return rows[0] if len(rows) == 1 else None
+
+
+def _effective_fill_size(
+    payload: dict,
+    order: Order | None,
+    *,
+    booked: Decimal | None = None,
+) -> Decimal:
+    """Gate 偶发把已成交拆成 size=0 的成交；有手续费时用订单剩余张数补上。"""
+    sz = abs(D(payload.get("fillSz") or payload.get("sz") or "0"))
+    if sz > ZERO:
+        return sz
+    fee = abs(D(payload.get("fee") or "0"))
+    if order is None or fee <= ZERO:
+        return sz
+    used = booked if booked is not None else D(str(order.filled_sz or 0))
+    leftover = D(str(order.target_sz or 0)) - used
+    return leftover if leftover > ZERO else sz
+
+
+async def _booked_order_qty(session: AsyncSession, order: Order) -> Decimal:
+    fill_qty, _ = await _fill_size_and_avg(session, order.id)
+    return max(D(str(order.filled_sz or 0)), fill_qty)
+
+
+async def _repair_zero_size_fill(session: AsyncSession, fill: Fill, order: Order) -> bool:
+    if D(str(fill.size or 0)) > ZERO:
+        return False
+    payload = dict(fill.raw_response_json or {})
+    payload.setdefault("fillSz", str(fill.size or 0))
+    payload.setdefault("fee", str(fill.fee or 0))
+    sz = _effective_fill_size(payload, order, booked=await _booked_order_qty(session, order))
+    if sz <= ZERO:
+        return False
+    fill.size = sz
+    filled = D(str(order.filled_sz or 0)) + sz
+    target = D(str(order.target_sz or 0))
+    order.filled_sz = min(filled, target) if target > ZERO else filled
+    px = D(str(fill.price or 0))
+    if px > ZERO and (order.avg_px is None or D(str(order.avg_px or 0)) <= ZERO):
+        order.avg_px = px
+    return True
+
+
+def _close_reason_for_order(order: Order, current: str | None) -> str:
+    tagged = close_reason_from_client_order_id(order.client_order_id)
+    if tagged:
+        return keep_forced_close(current, tagged)
+    if current in {
+        "stop_loss",
+        "trail_stop",
+        "dropped_from_ranking",
+        "time_stop",
+        "max_hold",
+        FORCED_CLOSE,
+    }:
+        return str(current)
+    return keep_forced_close(current, "take_profit")
 
 
 def parse_fill_time(raw: str | int | None) -> datetime:
@@ -99,12 +222,16 @@ async def ingest_fill(
     payload: dict,
     *,
     unmatched_close_reason: str | None = None,
+    matched_only: bool = False,
 ) -> Fill | None:
     """入账一笔交易所成交。
 
     ``unmatched_close_reason`` 只用于没有本地订单号的平仓成交（例如手动
     全平接口发出的 ``close-position``）。默认仍按交易所外部/强平成交处理，
     因而不会改变原有 websocket/对账调用方的语义。
+
+    ``matched_only=True`` 时只入账能对上本地订单的成交，避免对账先被历史
+    close-position 把刚开的仓扣成 0，下一步再当成无主仓市价平掉。
     """
     fill_id = str(payload.get("tradeId") or payload.get("fillId") or "")
     if not fill_id:
@@ -121,18 +248,19 @@ async def ingest_fill(
     existing = await session.scalar(select(Fill).where(Fill.fill_id == fill_id))
     cl_ord_id = payload.get("clOrdId") or None
     exchange_order_id = payload.get("ordId") or None
-    order = None
-    if cl_ord_id:
-        order = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
-    if order is None and exchange_order_id:
-        order = await session.scalar(select(Order).where(Order.exchange_order_id == exchange_order_id))
+    order = await _lookup_order(session, cl_ord_id, exchange_order_id, payload)
     if existing is not None:
         if existing.order_id is None and order is not None:
             existing.order_id = order.id
             existing.client_order_id = cl_ord_id or existing.client_order_id
             existing.exchange_order_id = exchange_order_id or existing.exchange_order_id
             await _touch_cycle(session, order, existing)
+        if order is not None and D(str(existing.size or 0)) <= ZERO:
+            if await _repair_zero_size_fill(session, existing, order):
+                await sync_open_order_to_cycle(session, order)
         return existing
+    if order is None and matched_only:
+        return None
 
     fill = Fill(
         fill_id=fill_id,
@@ -143,19 +271,51 @@ async def ingest_fill(
         side=str(payload.get("side") or ""),
         position_side=str(payload.get("posSide") or "long"),
         price=D(payload.get("fillPx") or payload.get("px") or "0"),
-        size=D(payload.get("fillSz") or payload.get("sz") or "0"),
+        size=_effective_fill_size(
+            payload,
+            order,
+            booked=await _booked_order_qty(session, order) if order is not None else ZERO,
+        ),
         fee=abs(D(payload.get("fee") or "0")),
         fee_currency=str(payload.get("feeCcy") or "USDT"),
         realized_pnl=D(payload.get("fillPnl") or payload.get("pnl") or "0"),
         fill_time=parse_fill_time(payload.get("ts") or payload.get("fillTime")),
         raw_response_json=payload,
     )
-    session.add(fill)
+    try:
+        async with session.begin_nested():
+            session.add(fill)
+            await session.flush()
+    except IntegrityError:
+        existing = await session.scalar(select(Fill).where(Fill.fill_id == fill_id))
+        if existing is not None:
+            if existing.order_id is None and order is not None:
+                existing.order_id = order.id
+                existing.client_order_id = cl_ord_id or existing.client_order_id
+                existing.exchange_order_id = exchange_order_id or existing.exchange_order_id
+                await _touch_cycle(session, order, existing)
+            return existing
+        raise
 
     if order is None:
         side = fill.side.lower()
-        close_reason = unmatched_close_reason or FORCED_CLOSE
+        tagged = close_reason_from_client_order_id(cl_ord_id)
+        close_reason = unmatched_close_reason or tagged or close_reason_from_fill_payload(payload)
+        td_mode = str(payload.get("tdMode") or "").strip().lower() or None
+        if td_mode not in {"isolated", "cross"}:
+            td_mode = None
         before = await _open_cycle_snapshot(session, fill.inst_id, fill.position_side)
+        # 流浪 close-position（空 clOrdId、普通 subtype）不得打到还活着的策略仓。
+        # 只有对账/全平在自己发出平仓之后才会带 unmatched_close_reason；
+        # 强平/ADL 仍立即扣仓并封禁。
+        # 我们自己的 TPCLOSE/SLCLOSE 即使订单还没提交入库，也按策略出场入账。
+        stray_close = (
+            unmatched_close_reason is None
+            and close_reason != FORCED_CLOSE
+            and tagged is None
+        )
+        if stray_close and before:
+            return fill
         remaining = fill.size
         if side == "sell" and fill.size > ZERO:
             remaining = await reduce_open_positions(
@@ -165,6 +325,8 @@ async def ingest_fill(
                 fill.price,
                 reason=close_reason,
                 sides={"long"},
+                mgn_mode=td_mode,
+                fill_time=fill.fill_time,
             )
         elif side == "buy" and fill.size > ZERO:
             remaining = await reduce_open_positions(
@@ -174,6 +336,8 @@ async def ingest_fill(
                 fill.price,
                 reason=close_reason,
                 sides={"short"},
+                mgn_mode=td_mode,
+                fill_time=fill.fill_time,
             )
         await _allocate_unmatched_fill_fee(session, before, fill)
         # 本地无仓可扣：用交易所 fillPnl 记入账本，避免手动强平/无主仓平仓丢账。
@@ -185,8 +349,10 @@ async def ingest_fill(
             )
         return fill
 
-    if payload.get("accFillSz"):
-        order.filled_sz = D(payload["accFillSz"])
+    acc_raw = payload.get("accFillSz")
+    acc_qty = D(acc_raw) if acc_raw not in (None, "") else None
+    if acc_qty is not None and acc_qty > ZERO:
+        order.filled_sz = acc_qty
     else:
         filled = D(str(order.filled_sz)) + fill.size
         target = D(str(order.target_sz or "0"))
@@ -422,6 +588,118 @@ def _recompute_ledger_equity(ledger: StrategyLedger) -> None:
     )
 
 
+def _meta_spec(inst: InstrumentMetadata | None) -> InstrumentSpec | None:
+    if inst is None:
+        return None
+    return InstrumentSpec(
+        inst_id=inst.inst_id,
+        ct_val=D(str(inst.ct_val or "1")),
+        ct_mult=D(str(inst.ct_mult or "1")),
+        ct_type=inst.ct_type or "linear",
+        lot_sz=D(str(inst.lot_sz or "1")),
+        min_sz=D(str(inst.min_sz or "1")),
+        tick_sz=D(str(inst.tick_sz or "0.0001")),
+    )
+
+
+def _close_pnl_from_average(
+    cycle: StrategyCycle,
+    price: Decimal,
+    qty: Decimal,
+    inst: InstrumentMetadata | None,
+    *,
+    average: Decimal | None = None,
+) -> Decimal:
+    """Gate my_trades 没有 fillPnl；用持仓均价对平仓价算已实现。"""
+    avg = average if average is not None else D(str(cycle.average_price or "0"))
+    if avg <= ZERO or qty <= ZERO or price <= ZERO:
+        return ZERO
+    piece = unrealized_usdt(
+        average=avg,
+        mark=price,
+        contracts=qty,
+        spec=_meta_spec(inst),
+        short=is_short(cycle.direction),
+    )
+    return piece if piece is not None else ZERO
+
+
+def _average_from_open_fills(fills: list[Fill]) -> Decimal:
+    qty = ZERO
+    weighted = ZERO
+    for fill in fills:
+        sz = D(str(fill.size or "0"))
+        px = D(str(fill.price or "0"))
+        if sz <= ZERO or px <= ZERO:
+            continue
+        qty += sz
+        weighted += sz * px
+    return weighted / qty if qty > ZERO else ZERO
+
+
+async def rebuild_realized_pnl_from_fills(session: AsyncSession) -> int:
+    """已平仓但交易所成交 pnl=0 时，按均价把已实现补回周期和账本。"""
+    rows = (
+        await session.execute(
+            select(Fill, Order, StrategyCycle)
+            .join(Order, Fill.order_id == Order.id)
+            .join(StrategyCycle, Order.cycle_id == StrategyCycle.id)
+        )
+    ).all()
+    by_cycle: dict[str, dict[str, object]] = {}
+    for fill, order, cycle in rows:
+        bucket = by_cycle.setdefault(cycle.id, {"cycle": cycle, "opens": [], "closes": []})
+        opens = bucket["opens"]
+        closes = bucket["closes"]
+        assert isinstance(opens, list) and isinstance(closes, list)
+        if order.action in {"OPEN", "DCA"}:
+            opens.append(fill)
+        elif order.action in {"CLOSE", "TP"}:
+            closes.append(fill)
+    changed = 0
+    touched: set[str] = set()
+    inst_cache: dict[str, InstrumentMetadata | None] = {}
+    for bucket in by_cycle.values():
+        cycle = bucket["cycle"]
+        assert isinstance(cycle, StrategyCycle)
+        closes = bucket["closes"]
+        opens = bucket["opens"]
+        assert isinstance(closes, list) and isinstance(opens, list)
+        if not closes:
+            continue
+        avg = D(str(cycle.average_price or "0")) if cycle.average_price is not None else ZERO
+        if avg <= ZERO:
+            avg = _average_from_open_fills(opens)
+        if avg <= ZERO:
+            continue
+        if cycle.inst_id not in inst_cache:
+            inst_cache[cycle.inst_id] = await session.get(InstrumentMetadata, cycle.inst_id)
+        inst = inst_cache[cycle.inst_id]
+        computed = ZERO
+        for fill in closes:
+            assert isinstance(fill, Fill)
+            sz = D(str(fill.size or "0"))
+            px = D(str(fill.price or "0"))
+            piece = _close_pnl_from_average(cycle, px, sz, inst, average=avg)
+            computed += piece
+            if D(str(fill.realized_pnl or "0")) == ZERO and piece != ZERO:
+                fill.realized_pnl = piece
+        old = D(str(cycle.realized_pnl or "0"))
+        if old == computed:
+            continue
+        cycle.realized_pnl = computed
+        ledger = await session.get(StrategyLedger, cycle.ledger_id)
+        if ledger is not None:
+            ledger.realized_pnl = D(str(ledger.realized_pnl or "0")) + (computed - old)
+            touched.add(ledger.id)
+        changed += 1
+    for ledger_id in touched:
+        ledger = await session.get(StrategyLedger, ledger_id)
+        if ledger is not None:
+            _recompute_ledger_equity(ledger)
+    return changed
+
+
 async def reduce_open_longs(
     session: AsyncSession,
     inst_id: str,
@@ -442,6 +720,9 @@ async def reduce_open_positions(
     price: Decimal,
     reason: str = FORCED_CLOSE,
     sides: set[str] | None = None,
+    *,
+    mgn_mode: str | None = None,
+    fill_time: datetime | None = None,
 ) -> Decimal:
     """交易所强平/无订单号成交：按开仓时间从旧到新扣减本地仓位。"""
     remaining = D(str(qty))
@@ -458,6 +739,9 @@ async def reduce_open_positions(
             .order_by(StrategyCycle.started_at.asc())
         )
     ).all()
+    if mgn_mode in {"isolated", "cross"}:
+        modes = await margin_modes_for_cycles(session, list(cycles))
+        cycles = [c for c in cycles if modes.get(c.id) == mgn_mode]
     inst = await session.get(InstrumentMetadata, inst_id)
     ct_val = D(inst.ct_val or "1") if inst is not None else D("1")
     ct_mult = D(inst.ct_mult or "1") if inst is not None else D("1")
@@ -466,8 +750,132 @@ async def reduce_open_positions(
             break
         if trade_side(cycle.direction) not in allowed:
             continue
+        if fill_time is not None and await _cycle_opened_after(session, cycle, fill_time):
+            continue
         remaining = await _reduce_cycle(session, cycle, remaining, price, ct_val * ct_mult, reason)
     return _snap_position_qty(remaining, inst)
+
+
+async def _cycle_opened_after(
+    session: AsyncSession,
+    cycle: StrategyCycle,
+    fill_time: datetime,
+) -> bool:
+    """历史 close-position 成交不得打到该笔成交之后才开出来的新周期。"""
+    fill_at = _aware(fill_time)
+    if fill_at is None:
+        return False
+    orders = (
+        await session.scalars(
+            select(Order).where(
+                Order.cycle_id == cycle.id,
+                Order.action.in_(["OPEN", "DCA"]),
+            )
+        )
+    ).all()
+    order_ids = [order.id for order in orders]
+    fill_times: list[datetime] = []
+    if order_ids:
+        fill_times = [
+            ts
+            for ts in (
+                _aware(row)
+                for row in (
+                    await session.scalars(
+                        select(Fill.fill_time).where(Fill.order_id.in_(order_ids))
+                    )
+                ).all()
+            )
+            if ts is not None
+        ]
+    created_times = [_aware(order.created_at) for order in orders]
+    started = _aware(cycle.started_at)
+    # 优先用真实开仓成交时间；没有成交时才退回订单/周期时间。
+    candidates = fill_times or [ts for ts in created_times + [started] if ts is not None]
+    if not candidates:
+        return False
+    return min(candidates) > fill_at
+
+
+async def has_recent_local_entry(
+    session: AsyncSession,
+    inst_id: str,
+    pos_side: str,
+    mgn_mode: str,
+    *,
+    now: datetime | None = None,
+    any_margin_mode: bool = False,
+) -> bool:
+    """刚提交的开仓单：对账不得当成无主仓市价平掉。"""
+    now_at = _aware(now) or datetime.now(timezone.utc)
+    cutoff = now_at - timedelta(seconds=RECENT_ENTRY_SECONDS)
+    orders = (
+        await session.scalars(
+            select(Order).where(
+                Order.inst_id == inst_id,
+                Order.action.in_(["OPEN", "DCA"]),
+                Order.status.notin_(["CANCELED", "REJECTED", "EXPIRED"]),
+            )
+        )
+    ).all()
+    wanted_side = str(pos_side or "long").lower()
+    wanted_mode = str(mgn_mode or "isolated").strip().lower() or "isolated"
+    for order in orders:
+        created = _aware(order.created_at)
+        if created is None or created < cutoff:
+            continue
+        if str(order.position_side or "long").lower() != wanted_side:
+            continue
+        if not order.cycle_id or any_margin_mode:
+            return True
+        cycle = await session.get(StrategyCycle, order.cycle_id)
+        if cycle is None:
+            return True
+        ledger = await session.get(StrategyLedger, cycle.ledger_id) if cycle.ledger_id else None
+        mode = ledger_margin_mode(
+            ledger.name if ledger is not None else None,
+            cycle.config_snapshot_json,
+        )
+        if mode == wanted_mode:
+            return True
+    return False
+
+
+def position_open_age_seconds(pos: dict, *, now: datetime | None = None) -> float | None:
+    raw = pos.get("cTime") or pos.get("uTime") or ""
+    try:
+        ms = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if ms <= 0:
+        return None
+    opened = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+    now_at = _aware(now) or datetime.now(timezone.utc)
+    return (now_at - opened).total_seconds()
+
+
+def should_skip_unknown_flatten(
+    *,
+    inst_id: str,
+    local_qty: Decimal,
+    has_cycles: bool,
+    recent_entry: bool,
+    universe: list[str] | set[str] | None,
+    position_age_seconds: float | None,
+    protect_age_seconds: float = FRESH_POSITION_SECONDS,
+) -> str | None:
+    """自动市价平无主仓之前的保护：返回跳过原因，None 才允许 flatten。"""
+    if D(str(local_qty or "0")) > ZERO:
+        return "local_qty"
+    if has_cycles:
+        return "active_cycles"
+    if recent_entry:
+        return "recent_entry"
+    if inst_id in set(universe or []):
+        return "strategy_universe"
+    if position_age_seconds is not None and position_age_seconds < protect_age_seconds:
+        return "fresh_position"
+    return None
 
 
 def resolve_trim_price(mark_price: Decimal, fallbacks: list[Decimal | None]) -> Decimal:
@@ -494,6 +902,34 @@ async def _last_fill_price(session: AsyncSession, inst_id: str) -> Decimal | Non
     return px if px > ZERO else None
 
 
+def ledger_margin_mode(ledger_name: str | None, snap: dict | None = None) -> str:
+    """逐仓 / 混合在同一账户上是两套仓，对账必须按 tdMode 分开。"""
+    if isinstance(snap, dict):
+        mode = str(snap.get("margin_mode") or "").strip().lower()
+        if mode in {"isolated", "cross"}:
+            return mode
+    name = (ledger_name or "").strip().lower()
+    if name.endswith("_cross"):
+        return "cross"
+    return "isolated"
+
+
+async def margin_modes_for_cycles(
+    session: AsyncSession, cycles: list[StrategyCycle]
+) -> dict[str, str]:
+    ids = {cycle.ledger_id for cycle in cycles}
+    names: dict[str, str] = {}
+    if ids:
+        rows = (
+            await session.scalars(select(StrategyLedger).where(StrategyLedger.id.in_(ids)))
+        ).all()
+        names = {row.id: row.name for row in rows}
+    return {
+        cycle.id: ledger_margin_mode(names.get(cycle.ledger_id), cycle.config_snapshot_json)
+        for cycle in cycles
+    }
+
+
 async def trim_to_exchange_qty(
     session: AsyncSession,
     inst_id: str,
@@ -501,6 +937,7 @@ async def trim_to_exchange_qty(
     mark_price: Decimal,
     *,
     pos_side: str | None = None,
+    mgn_mode: str | None = None,
 ) -> None:
     cycles = (
         await session.scalars(
@@ -512,6 +949,9 @@ async def trim_to_exchange_qty(
     ).all()
     if pos_side is not None:
         cycles = [c for c in cycles if trade_side(c.direction) == pos_side]
+    if mgn_mode is not None:
+        modes = await margin_modes_for_cycles(session, cycles)
+        cycles = [c for c in cycles if modes.get(c.id) == mgn_mode]
     local = sum((D(str(c.position_contracts or "0")) for c in cycles), ZERO)
     extra = local - D(str(exchange_qty or "0"))
     if extra <= ZERO:
@@ -606,6 +1046,12 @@ async def rebuild_cycle_from_open_orders(session: AsyncSession, cycle: StrategyC
         return False
     changed = False
     for order in orders:
+        zero_fills = (
+            await session.scalars(select(Fill).where(Fill.order_id == order.id).order_by(Fill.fill_time.asc()))
+        ).all()
+        for fill in zero_fills:
+            if await _repair_zero_size_fill(session, fill, order):
+                changed = True
         if await sync_open_order_to_cycle(session, order):
             changed = True
     return changed
@@ -901,26 +1347,32 @@ async def align_positions_with_exchange(
     active_cycles: list[StrategyCycle],
 ) -> None:
     """按 (instId, posSide) 对齐本地仓位与交易所，多空分开统计。"""
-    ex_map: dict[tuple[str, str], dict[str, Decimal]] = {}
+    ex_map: dict[tuple[str, str, str], dict[str, Decimal]] = {}
     for pos in positions:
         qty = D(pos.get("pos") or "0")
         if qty == ZERO:
             continue
         inst_id = str(pos.get("instId") or "")
         pos_side = str(pos.get("posSide") or "long")
-        ex_map[(inst_id, pos_side)] = {
+        mgn_mode = str(pos.get("mgnMode") or "isolated").strip().lower() or "isolated"
+        ex_map[(inst_id, pos_side, mgn_mode)] = {
             "qty": qty,
             "mark": D(pos.get("markPx") or pos.get("avgPx") or "0"),
         }
 
-    by_key: dict[tuple[str, str], list[StrategyCycle]] = {}
+    modes = await margin_modes_for_cycles(session, active_cycles)
+    by_key: dict[tuple[str, str, str], list[StrategyCycle]] = {}
     for cycle in active_cycles:
-        key = (cycle.inst_id, trade_side(cycle.direction))
+        key = (
+            cycle.inst_id,
+            trade_side(cycle.direction),
+            modes.get(cycle.id, "isolated"),
+        )
         by_key.setdefault(key, []).append(cycle)
 
     all_keys = set(ex_map.keys()) | set(by_key.keys())
     for key in all_keys:
-        inst_id, pos_side = key
+        inst_id, pos_side, mgn_mode = key
         cycles = [c for c in by_key.get(key, []) if c.status != CycleStatus.CLOSED.value]
         if not cycles:
             continue
@@ -938,7 +1390,15 @@ async def align_positions_with_exchange(
             inflight = await _inflight_close_qty(session, inst_id, pos_side)
             if inflight >= extra:
                 continue
-            await trim_to_exchange_qty(session, inst_id, ex_qty, mark, pos_side=pos_side)
+            # 交易所快照为空时，刚成交的开仓单经常还没出现在持仓里。
+            # 这时 trim 成 reconcile_qty 会把活仓本地抹掉，下一步再被当成无主仓。
+            if ex_qty <= ZERO and await has_recent_local_entry(
+                session, inst_id, pos_side, mgn_mode, any_margin_mode=True
+            ):
+                continue
+            await trim_to_exchange_qty(
+                session, inst_id, ex_qty, mark, pos_side=pos_side, mgn_mode=mgn_mode
+            )
         elif local < ex_qty and ex_data is not None:
             await _adopt_gap_to_cycles(session, cycles, ex_qty - local, mark)
 
@@ -1086,25 +1546,34 @@ async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
         take = min(prev, fill_sz)
         # 本地已经平完时再入账同一笔平仓 fill/快照，会把止损盈亏记两遍。
         if take <= ZERO or fill_sz <= ZERO:
-            if order.status == "FILLED" and prev <= ZERO:
+            if prev <= ZERO:
                 cycle.position_contracts = ZERO
                 cycle.status = CycleStatus.CLOSED.value
-                if cycle.close_reason not in {
-                    "stop_loss",
-                    "trail_stop",
-                    "dropped_from_ranking",
-                    "time_stop",
-                    "max_hold",
-                    FORCED_CLOSE,
-                    MANUAL_FLATTEN,
-                }:
-                    cycle.close_reason = "take_profit"
+                if order.status not in {"FAILED", "CANCELED"}:
+                    target = D(str(order.target_sz or "0"))
+                    filled = D(str(order.filled_sz or "0"))
+                    if filled <= ZERO and fill_sz > ZERO:
+                        order.filled_sz = fill_sz
+                        filled = fill_sz
+                    if target <= ZERO or filled >= target:
+                        order.status = "FILLED"
+                cycle.close_reason = _close_reason_for_order(order, cycle.close_reason)
                 cycle.closed_at = cycle.closed_at or fill.fill_time
             return
         ratio = take / fill_sz
         booked_pnl = D(str(fill.realized_pnl or "0")) * ratio
         booked_fee = D(str(fill.fee or "0")) * ratio
         inst = await session.get(InstrumentMetadata, cycle.inst_id)
+        if booked_pnl == ZERO:
+            local = _close_pnl_from_average(cycle, fill.price, take, inst)
+            if local != ZERO:
+                booked_pnl = local
+                if D(str(fill.realized_pnl or "0")) == ZERO:
+                    fill.realized_pnl = (
+                        local
+                        if take == fill_sz
+                        else _close_pnl_from_average(cycle, fill.price, fill_sz, inst)
+                    )
         cycle.position_contracts = _snap_position_qty(prev - take, inst)
         cycle.realized_pnl = D(str(cycle.realized_pnl)) + booked_pnl
         cycle.total_fee = D(str(cycle.total_fee)) + booked_fee
@@ -1112,20 +1581,12 @@ async def _touch_cycle(session: AsyncSession, order: Order, fill: Fill) -> None:
         if ledger is not None:
             ledger.realized_pnl = D(str(ledger.realized_pnl)) + booked_pnl
             ledger.total_fee = D(str(ledger.total_fee)) + booked_fee
+            _recompute_ledger_equity(ledger)
         # 订单完全成交后，若本地仍剩仓位，说明平仓量不足（例如 DCA 期间加仓），保持 OPEN 继续盯。
         if order.status == "FILLED" and D(str(cycle.position_contracts)) <= ZERO:
             cycle.position_contracts = ZERO
             cycle.status = CycleStatus.CLOSED.value
-            if cycle.close_reason not in {
-                "stop_loss",
-                "trail_stop",
-                "dropped_from_ranking",
-                "time_stop",
-                "max_hold",
-                FORCED_CLOSE,
-                MANUAL_FLATTEN,
-            }:
-                cycle.close_reason = "take_profit"
+            cycle.close_reason = _close_reason_for_order(order, cycle.close_reason)
             cycle.closed_at = fill.fill_time
         elif D(str(cycle.position_contracts)) > ZERO:
             cycle.status = CycleStatus.OPEN.value

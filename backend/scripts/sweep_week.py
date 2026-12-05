@@ -65,6 +65,7 @@ def print_rows(rows: list[dict]) -> None:
 # 三个策略共用的修正项：关闭"满档后相对最后一档止损"，改用相对均价止损，
 # 这样止损距离不再随入场方式漂移。
 BASE_FIX = {
+    "enabled": True,
     "stop_loss_after_last_level_pct": "0",
     "take_profit_trail_min_levels": 1,
 }

@@ -501,6 +501,7 @@ class DemoExecutor:
     async def _resolve_close_cl_ord_id(
         self, session: AsyncSession, cycle: StrategyCycle, tag: str
     ) -> tuple[str | None, Order | None]:
+        reusable: tuple[str, Order] | None = None
         for attempt in range(1, 100):
             cl_ord_id = make_cl_ord_id(cycle.short_id, tag, "CLOSE", attempt)
             existing = await session.scalar(select(Order).where(Order.client_order_id == cl_ord_id))
@@ -508,6 +509,10 @@ class DemoExecutor:
                 return cl_ord_id, None
             if existing.status in DO_NOT_REPLACE:
                 return cl_ord_id, existing
+            if reusable is None:
+                reusable = (cl_ord_id, existing)
+        if reusable is not None:
+            return reusable
         return None, None
 
     async def _fallback_close_position(
@@ -572,6 +577,8 @@ class DemoExecutor:
             tag = "TS"
         elif close_reason == "max_hold":
             tag = "MH"
+        elif close_reason == "bias_persist":
+            tag = "BP"
         else:
             tag = "TP"
         throttled = await self._throttle_close_retry(session, cycle.id)
@@ -640,18 +647,27 @@ class DemoExecutor:
             return None
         pos_side = _cycle_pos_side(cycle)
         close_side = _close_side(pos_side)
-        order = Order(
-            cycle_id=cycle.id,
-            inst_id=cycle.inst_id,
-            client_order_id=cl_ord_id,
-            side=close_side,
-            position_side=pos_side,
-            action="CLOSE",
-            ord_type="market",
-            target_sz=contracts,
-            status="SUBMITTING",
-        )
-        session.add(order)
+        if existing is None:
+            order = Order(
+                cycle_id=cycle.id,
+                inst_id=cycle.inst_id,
+                client_order_id=cl_ord_id,
+                side=close_side,
+                position_side=pos_side,
+                action="CLOSE",
+                ord_type="market",
+                target_sz=contracts,
+                status="SUBMITTING",
+            )
+            session.add(order)
+        else:
+            order = existing
+            order.side = close_side
+            order.position_side = pos_side
+            order.target_sz = contracts
+            order.status = "SUBMITTING"
+            order.raw_response_json = None
+            order.exchange_order_id = None
         cycle.close_reason = keep_forced_close(cycle.close_reason, close_reason)
         body = {
             "instId": cycle.inst_id,

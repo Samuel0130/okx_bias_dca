@@ -1,4 +1,4 @@
-"""OKX 模拟盘公开行情 WebSocket：tickers + mark-price。"""
+"""Gate 测试网公开行情 WebSocket：tickers（含 mark）。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,16 @@ import websockets
 
 from app.core.decimal_utils import D, ZERO
 from app.core.settings import Settings
+from app.exchange.gate_sign import assert_allowed_ws
+from app.exchange.symbols import from_gate_contract, to_gate_contract
+from app.websocket.gate_protocol import (
+    PING_INTERVAL_SECONDS,
+    is_pong,
+    is_server_ping,
+    ping_payload,
+    pong_payload,
+    subscribe_error,
+)
 
 OnStatus = Callable[[bool, str], Awaitable[None]]
 OnPrice = Callable[[str, Decimal | None, Decimal | None], Awaitable[None]]
@@ -69,7 +79,7 @@ class MarketPriceBook:
 
 
 class OkxPublicWS:
-    """订阅持仓/观察币的 tickers 与 mark-price，推送写入行情簿。"""
+    """订阅持仓/观察币的 tickers，推送写入行情簿。"""
 
     def __init__(
         self,
@@ -78,10 +88,7 @@ class OkxPublicWS:
         on_price: OnPrice | None = None,
         on_status: OnStatus | None = None,
     ) -> None:
-        if settings.trading_env != "demo":
-            raise RuntimeError("第一阶段禁止连接真实交易环境")
-        if "wspap.okx.com" not in settings.okx_ws_public_url:
-            raise RuntimeError("公开 WebSocket 必须使用模拟盘 wspap.okx.com")
+        assert_allowed_ws(settings.gate_ws_url)
         self._settings = settings
         self._book = book
         self._on_price = on_price
@@ -119,13 +126,14 @@ class OkxPublicWS:
                 self._ws = None
                 self._subscribed.clear()
                 if self._on_status:
-                    await self._on_status(False, f"公开行情 WebSocket 断线: {exc}")
+                    reason = str(exc).strip() or type(exc).__name__
+                    await self._on_status(False, f"公开行情 WebSocket 断线: {reason}")
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30)
 
     async def _run_once(self) -> None:
-        url = self._settings.okx_ws_public_url
-        async with websockets.connect(url, ping_interval=20) as ws:
+        url = self._settings.gate_ws_url
+        async with websockets.connect(url, ping_interval=None, ping_timeout=None) as ws:
             self._ws = ws
             self._subscribed.clear()
             if self._on_status:
@@ -137,16 +145,12 @@ class OkxPublicWS:
                 done, pending = await asyncio.wait(
                     {recv_task, wake_task},
                     return_when=asyncio.FIRST_COMPLETED,
-                    timeout=25,
+                    timeout=PING_INTERVAL_SECONDS,
                 )
                 if not done:
                     recv_task.cancel()
                     wake_task.cancel()
-                    # 超时发 ping 保活（OKX 文本 ping）
-                    try:
-                        await ws.send("ping")
-                    except Exception:
-                        raise
+                    await ws.send(ping_payload())
                     continue
                 for task in pending:
                     task.cancel()
@@ -167,60 +171,59 @@ class OkxPublicWS:
         wanted = await self.wanted()
         to_add = wanted - self._subscribed
         to_drop = self._subscribed - wanted
+        now = int(time.time())
         if to_drop:
-            args = []
-            for inst in sorted(to_drop):
-                args.append({"channel": "tickers", "instId": inst})
-                args.append({"channel": "mark-price", "instId": inst})
-            await ws.send(json.dumps({"op": "unsubscribe", "args": args}))
+            await ws.send(
+                json.dumps(
+                    {
+                        "time": now,
+                        "channel": "futures.tickers",
+                        "event": "unsubscribe",
+                        "payload": [to_gate_contract(inst) for inst in sorted(to_drop)],
+                    }
+                )
+            )
             self._subscribed -= to_drop
         if to_add:
-            args = []
-            for inst in sorted(to_add):
-                args.append({"channel": "tickers", "instId": inst})
-                args.append({"channel": "mark-price", "instId": inst})
-            await ws.send(json.dumps({"op": "subscribe", "args": args}))
+            await ws.send(
+                json.dumps(
+                    {
+                        "time": now,
+                        "channel": "futures.tickers",
+                        "event": "subscribe",
+                        "payload": [to_gate_contract(inst) for inst in sorted(to_add)],
+                    }
+                )
+            )
             self._subscribed |= to_add
 
     async def _handle_raw(self, raw: str | bytes) -> None:
         if isinstance(raw, bytes):
             raw = raw.decode()
-        if raw == "pong":
-            return
-        if raw == "ping":
-            if self._ws is not None:
-                await self._ws.send("pong")
-            return
         msg = json.loads(raw)
-        if msg.get("event") in {"subscribe", "unsubscribe", "error"}:
-            if msg.get("event") == "error":
-                raise RuntimeError(f"公开行情 WS 错误: {msg.get('code')} {msg.get('msg')}")
+        err = subscribe_error(msg)
+        if err:
+            raise RuntimeError(f"公开行情 WS 错误: {err}")
+        if is_server_ping(msg):
+            ws = self._ws
+            if ws is not None:
+                await ws.send(pong_payload())
             return
-        arg = msg.get("arg") or {}
-        channel = str(arg.get("channel") or "")
-        inst_id = str(arg.get("instId") or "")
-        data = msg.get("data") or []
-        if not channel or not data:
+        if is_pong(msg):
             return
-        row = data[0] if isinstance(data, list) else data
-        if not isinstance(row, dict):
+        event = str(msg.get("event") or "")
+        if event in {"subscribe", "unsubscribe"}:
             return
-        last: Decimal | None = None
-        mark: Decimal | None = None
-        if channel == "tickers":
-            inst_id = str(row.get("instId") or inst_id)
-            raw_last = row.get("last")
-            if raw_last:
-                last = D(str(raw_last))
-        elif channel == "mark-price":
-            inst_id = str(row.get("instId") or inst_id)
-            raw_mark = row.get("markPx")
-            if raw_mark:
-                mark = D(str(raw_mark))
-        else:
-            return
-        if not inst_id:
-            return
-        await self._book.update(inst_id, last=last, mark=mark)
-        if self._on_price:
-            await self._on_price(inst_id, last, mark)
+        result = msg.get("result")
+        rows = result if isinstance(result, list) else [result] if isinstance(result, dict) else []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            inst_id = from_gate_contract(str(row.get("contract") or ""))
+            last = D(str(row["last"])) if row.get("last") else None
+            mark = D(str(row["mark_price"])) if row.get("mark_price") else None
+            if not inst_id:
+                continue
+            await self._book.update(inst_id, last=last, mark=mark)
+            if self._on_price:
+                await self._on_price(inst_id, last, mark)

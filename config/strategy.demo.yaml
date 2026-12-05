@@ -8,10 +8,10 @@ app:
   timezone: UTC
 
 exchange:
-  name: okx
-  trading_environment: demo
-  simulated_trading: true
-  live_trading_enabled: false
+  name: gate
+  trading_environment: live
+  simulated_trading: false
+  live_trading_enabled: true
 
 confirmed:
   timeframe: 15m
@@ -37,8 +37,9 @@ hypothesis:
   allow_multiple_active_cycles_per_instrument: false
   direction: long_only
 
-# 当前生产只启用 ribbon（2h ALMA 趋势带，BTC/ETH）。
-# 会关掉 mid50 / h2l2 / mid50_all，避免和 BTC/ETH 抢同一账户仓位。
+# 当前生产只跑 12/2 BIAS 五档混合账本（SOL/DOGE/XRP/NEAR/PEPE，tdMode=cross）。
+# 逐仓 bias 关掉，避免和混合抢同一账户仓位。
+# ribbon / mid50 / h2l2 / mid50_all 关掉，避免和 BIAS 抢同一账户仓位。
 # 其余保留在 YAML 供回测与对照，enabled=false，worker/看板不会跑。
 #
 # 2026-08-22 重调：约束 07-31、08-07、08-14 三周做多都为正，
@@ -314,7 +315,7 @@ strategies:
   ribbon:
     <<: *structure_defaults
     label: ALMA趋势带
-    enabled: true
+    enabled: false
     direction: both
     signal_timeframe: 2h
     margin_pct_per_level: "20.00"
@@ -362,24 +363,24 @@ strategies:
     <<: *structure_defaults
     label: 三推反转
     structure_kinds: [wedge_long, wedge_short]
-  # BIAS 网格研究账本：7x、每档 1% 保证金（名义 7%）、同币最多 5 档。
-  # enabled=false，worker 不会开仓。entry_mode=bias_sma 引擎不自动入场。
-  # 回测脚本 backend/scripts/research_bias_dca.py 读这一段。
-  # 币池：每月用上月 OKX USDT 永续成交额（volCcyQuote）排名，去掉 BTC/ETH，取前 5。
-  # 下列 universe 是当前快照（SOL/DOGE/XRP/ZEC/PEPE），上线后应按上月成交额重写。
-  # direction=both：2h BIAS 超卖做多、超买做空。同一币同时只持一侧（dual_hold=false）。
-  bias:
-    label: BIAS五档
-    enabled: false
+  # BIAS 网格：7x、每档 1% 保证金（名义 7%）、同币最多 5 档。
+  # 2026-12-02 接入实盘扫描：2h SMA20，|BIAS|≥2% 入场，档距 1.5%，均价止盈 1.2%。
+  # 看板曾拆成逐仓 / 混合两套独立账本；逐仓已停，只跑混合 cross。
+  # 回测脚本 backend/scripts/research_bias_dca.py 读 bias 这一段。
+  # 币池：每月用上月 OKX 加密 USDT 永续成交额排名（instCategory=1），去掉 BTC/ETH，取前 5。
+  # 信号和成交额看 OKX，下单走 Gate。2026-11：ZEC / SOL / XRP / HYPE / PEPE。
+  # 股票/商品永续（SOXL、NVDA、XAU 等）不进币池。NEAR 只是模拟盘顶 ZEC 的占位，已撤。
+  _bias_defaults: &bias_defaults
+    enabled: true
     direction: both
     leverage: "7"
     entry_mode: bias_sma
     signal_timeframe: 2h
     universe:
-      - SOL-USDT-SWAP
-      - DOGE-USDT-SWAP
-      - XRP-USDT-SWAP
       - ZEC-USDT-SWAP
+      - SOL-USDT-SWAP
+      - XRP-USDT-SWAP
+      - HYPE-USDT-SWAP
       - PEPE-USDT-SWAP
     ranking_limit: 5
     ranking_skip: 0
@@ -405,6 +406,17 @@ strategies:
       compound: true
       filter_timeframe: ""
       dual_hold: false
+      # 入场 2h 之后，同向极端 BIAS 再连续 2 根已完成 2h 则市价平。年窗口回测 persist_2x2h。
+      persist_bars: 2
+  bias:
+    <<: *bias_defaults
+    label: 逐仓开仓
+    margin_mode: isolated
+    enabled: false
+  bias_cross:
+    <<: *bias_defaults
+    label: 混合开仓
+    margin_mode: cross
 
 ledger:
   initial_equity_usdt: "1000"

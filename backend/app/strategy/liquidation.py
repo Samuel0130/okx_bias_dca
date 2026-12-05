@@ -56,6 +56,9 @@ def keep_forced_close(current: str | None, incoming: str) -> str:
         return FORCED_CLOSE
     if incoming == "reconcile_qty" and current in _PROTECTED_CLOSE_REASONS:
         return str(current)
+    # 无主仓成交默认 manual_flatten，不能盖掉已经确认的止盈/止损。
+    if incoming == "manual_flatten" and current in _PROTECTED_CLOSE_REASONS and current != "manual_flatten":
+        return str(current)
     return incoming
 
 
