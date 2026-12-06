@@ -191,6 +191,7 @@ function closeReasonLabel(reason: string | null | undefined): string {
     exchange_forced_close: "强平",
     manual_flatten: "手动强平",
     exchange_rejected: "拒单",
+    bias_persist: "极端持续",
     signal_reverse: "反向翻仓",
   };
   return map[reason] || reason;
@@ -287,6 +288,17 @@ function clock(iso: string | null | undefined): string {
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
+function formatRuntime(iso: string | null | undefined, nowMs = Date.now()): string {
+  const start = parseUtc(iso);
+  if (!start) return "未开始";
+  const ms = nowMs - start.getTime();
+  if (!Number.isFinite(ms) || ms < 0) return "0天0.00时";
+  const totalHours = ms / 3600000;
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours - days * 24;
+  return `${days}天${hours.toFixed(2)}时`;
+}
+
 const PROFILE_META: Record<ProfileId, { name: string; hint: string }> = {
   bias_cross: { name: "混合开仓", hint: "混合 cross · 5币 2h BIAS±2% · 7x · 5档1.5% · 止盈1.2%" },
 };
@@ -380,13 +392,7 @@ export default function Page() {
     };
   }, [profile]);
 
-  const runtime = useMemo(() => {
-    const start = parseUtc(data?.banner.startedAt);
-    if (!start) return "未开始";
-    const hours = (Date.now() - start.getTime()) / 3600000;
-    if (!Number.isFinite(hours) || hours < 0) return "0.00h";
-    return `${hours.toFixed(2)}h`;
-  }, [data]);
+  const runtime = useMemo(() => formatRuntime(data?.banner.startedAt), [data]);
 
   const chart = useMemo(() => {
     const initial = num(data?.banner.ledgerInitial || 1000);
@@ -522,29 +528,40 @@ export default function Page() {
   return (
     <main className="min-h-screen bg-ink">
       <header className="sticky top-0 z-20 border-b border-line/80 bg-ink/80 backdrop-blur-xl">
-        <div className="mx-auto flex h-16 max-w-[1200px] items-center justify-between gap-4 px-4">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-up text-[13px] font-bold text-ink">
-              B
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="text-[15px] font-semibold tracking-tight">BIAS</span>
-                <span className="rounded-full bg-panel-2 px-2 py-0.5 text-[11px] text-muted">
-                  {data?.banner.tradingEnvLabel || "Gate"}
-                </span>
+        <div className="mx-auto flex max-w-[1200px] flex-col gap-3 px-4 py-3 sm:h-16 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:py-0">
+          <div className="flex min-w-0 items-center justify-between gap-3 sm:justify-start">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-up text-[13px] font-bold text-ink">
+                B
               </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-[15px] font-semibold tracking-tight">BIAS</span>
+                  <span className="rounded-full bg-panel-2 px-2 py-0.5 text-[11px] text-muted">
+                    {data?.banner.tradingEnvLabel || "Gate"}
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[11px] text-muted sm:hidden">{runtime}</div>
+              </div>
+              <span className="hidden text-[13px] text-muted lg:inline">
+                {`${data?.banner.timeframe || "2h"} · ${limit} markets · ${data?.banner.leverage || 7}x · ${isCross ? "cross" : "isolated"}`}
+              </span>
             </div>
-            <span className="hidden text-[13px] text-muted lg:inline">
-              {`${data?.banner.timeframe || "2h"} · ${limit} markets · ${data?.banner.leverage || 7}x · ${isCross ? "cross" : "isolated"}`}
-            </span>
+            <div className="flex items-center gap-2 sm:hidden">
+              <StatusDot on={Boolean(data?.banner.wsConnected)} label={data?.banner.wsConnected ? "Live" : "Off"} />
+              <StatusDot on={Boolean(data?.banner.strategyReady)} label={data?.banner.strategyReady ? "Ready" : "Sync"} />
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <StatusDot on={Boolean(data?.banner.wsConnected)} label={data?.banner.wsConnected ? "Live" : "Offline"} />
-            <StatusDot on={Boolean(data?.banner.strategyReady)} label={data?.banner.strategyReady ? "Ready" : "Syncing"} />
-            <span className="hidden text-[12px] text-muted md:inline">{clock(data?.banner.lastScanAt)}</span>
+          <div className="flex items-center gap-2 overflow-x-auto [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            <span className="hidden sm:inline-flex">
+              <StatusDot on={Boolean(data?.banner.wsConnected)} label={data?.banner.wsConnected ? "Live" : "Offline"} />
+            </span>
+            <span className="hidden sm:inline-flex">
+              <StatusDot on={Boolean(data?.banner.strategyReady)} label={data?.banner.strategyReady ? "Ready" : "Syncing"} />
+            </span>
+            <span className="hidden shrink-0 text-[12px] text-muted md:inline">{clock(data?.banner.lastScanAt)}</span>
             <button
-              className="h-8 rounded-full bg-panel-2 px-3.5 text-[13px] text-text hover:bg-line"
+              className="h-10 shrink-0 rounded-full bg-panel-2 px-3.5 text-[13px] text-text hover:bg-line sm:h-8"
               onClick={() =>
                 postControl(
                   `/api/v1/control/stop-new-entries?enabled=${data?.control.stopNewEntries ? "false" : "true"}`,
@@ -554,7 +571,7 @@ export default function Page() {
               {data?.control.stopNewEntries ? "恢复开仓" : "停止新增"}
             </button>
             <button
-              className={`h-8 rounded-full px-3.5 text-[13px] font-medium ${
+              className={`h-10 shrink-0 rounded-full px-3.5 text-[13px] font-medium sm:h-8 ${
                 data?.control.pauseAll ? "bg-up text-ink" : "bg-down/15 text-down hover:bg-down/25"
               }`}
               onClick={() =>
@@ -569,7 +586,7 @@ export default function Page() {
         </div>
       </header>
 
-      <div className="mx-auto max-w-[1200px] space-y-5 px-4 py-6">
+      <div className="mx-auto max-w-[1200px] space-y-5 px-4 py-5 sm:py-6">
         {error ? (
           <div className="rounded-2xl border border-down/30 bg-down/10 px-4 py-3 text-[13px] text-down">{error}</div>
         ) : null}
@@ -613,14 +630,14 @@ export default function Page() {
           <section className="rounded-2xl border border-line bg-panel p-5 sm:p-6">
             <div className="text-[13px] text-muted">{bookName} · {runtime}</div>
             <div className="mt-2 flex flex-wrap items-end gap-x-4 gap-y-1">
-              <div className="text-[40px] font-semibold leading-none tracking-tight tabular-nums">
+              <div className="text-[32px] font-semibold leading-none tracking-tight tabular-nums sm:text-[40px]">
                 ${fmt(ledger.currentEquity)}
               </div>
-              <div className={`pb-1 text-[18px] font-medium tabular-nums ${pnlClass(ledger.pnlAmount)}`}>
+              <div className={`pb-0.5 text-[16px] font-medium tabular-nums sm:pb-1 sm:text-[18px] ${pnlClass(ledger.pnlAmount)}`}>
                 {fmtMoney(ledger.pnlAmount)} ({fmtPct(ledger.pnlPct)})
               </div>
             </div>
-            <div className="mt-5 flex flex-wrap gap-2">
+            <div className="mt-5 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
               <Kpi label="已实现" value={fmtMoney(ledger.realizedPnl)} tone={pnlTone(ledger.realizedPnl)} />
               <Kpi label="浮动" value={fmtMoney(ledger.unrealizedPnl)} tone={pnlTone(ledger.unrealizedPnl)} />
               <Kpi label="手续费" value={fmtCost(ledger.totalFee)} tone="down" />
@@ -693,7 +710,7 @@ export default function Page() {
                         <Tag>中性</Tag>
                       )}
                     </div>
-                    <div className={`mt-4 text-[28px] font-semibold tracking-tight tabular-nums ${
+                    <div className={`mt-4 text-[24px] font-semibold tracking-tight tabular-nums sm:text-[28px] ${
                       bias == null ? "text-muted" : bias >= 0 ? "text-up" : "text-down"
                     }`}>
                       {bias == null ? "--" : fmtPct(bias)}
@@ -723,7 +740,7 @@ export default function Page() {
             </span>
           }
         >
-          <div className="h-[280px] px-2 pt-2">
+          <div className="h-[200px] px-1 pt-2 sm:h-[280px] sm:px-2">
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart data={chart} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
                 <defs>
@@ -738,7 +755,7 @@ export default function Page() {
                   orientation="right"
                   tick={{ fill: "#8d8d97", fontSize: 11 }}
                   tickFormatter={(v) => `${Number(v).toFixed(2)}%`}
-                  width={54}
+                  width={48}
                   domain={["auto", "auto"]}
                   axisLine={false}
                   tickLine={false}
@@ -766,7 +783,7 @@ export default function Page() {
         <Panel
           title="仓位"
           extra={
-            <div className="flex gap-1 rounded-full bg-panel-2 p-1">
+            <div className="flex max-w-full gap-1 overflow-x-auto rounded-full bg-panel-2 p-1 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {(
                 [
                   ["open", `持仓 ${openCycles.length}`],
@@ -779,7 +796,7 @@ export default function Page() {
                   key={id}
                   type="button"
                   onClick={() => setBookTab(id)}
-                  className={`h-7 rounded-full px-3 text-[12px] ${
+                  className={`h-8 shrink-0 rounded-full px-3 text-[12px] sm:h-7 ${
                     bookTab === id ? "bg-line text-text" : "text-muted hover:text-text"
                   }`}
                 >
@@ -822,8 +839,8 @@ export default function Page() {
 
 function StatusDot({ on, label }: { on: boolean; label: string }) {
   return (
-    <span className="hidden items-center gap-1.5 text-[12px] text-muted sm:inline-flex">
-      <span className={`h-1.5 w-1.5 rounded-full ${on ? "bg-up" : "bg-down"}`} />
+    <span className="inline-flex items-center gap-1.5 text-[12px] text-muted">
+      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${on ? "bg-up" : "bg-down"}`} />
       {label}
     </span>
   );
@@ -842,7 +859,7 @@ function Panel({
 }) {
   return (
     <section className={`overflow-hidden rounded-2xl border border-line bg-panel ${className}`}>
-      <div className="flex min-h-12 items-center justify-between gap-3 px-4 py-3">
+      <div className="flex min-h-12 flex-col items-start justify-between gap-2 px-4 py-3 sm:flex-row sm:items-center sm:gap-3">
         <h2 className="text-[15px] font-semibold">{title}</h2>
         {extra}
       </div>
@@ -864,7 +881,7 @@ function Kpi({
 }) {
   const color = tone === "up" ? "text-up" : tone === "down" ? "text-down" : "text-text";
   return (
-    <div className="min-w-[108px] rounded-2xl bg-panel-2 px-3.5 py-2.5">
+    <div className="min-w-0 rounded-2xl bg-panel-2 px-3.5 py-2.5 sm:min-w-[108px]">
       <div className="text-[11px] text-muted">{label}</div>
       <div className={`mt-0.5 text-[15px] font-semibold tabular-nums ${color}`}>{value}</div>
       {hint ? <div className="mt-0.5 text-[11px] text-muted">{hint}</div> : null}
@@ -914,7 +931,7 @@ function TpLiqBar({ pct }: { pct: number }) {
   const tone = pct >= 0 ? "text-up" : "text-down";
   const label = `${pct >= 0 ? "+" : ""}${pct.toFixed(0)}`;
   return (
-    <div className="w-[148px] text-left">
+    <div className="w-full max-w-[148px] text-left sm:w-[148px]">
       <div className="relative h-1.5 overflow-hidden rounded-full bg-panel-2">
         <div className="absolute inset-y-0 left-0 w-1/2 bg-down/30" />
         <div className="absolute inset-y-0 right-0 w-1/2 bg-up/30" />
@@ -958,8 +975,95 @@ function CycleTable({
     );
   }
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-[13px]">
+    <>
+    <div className="divide-y divide-line/80 md:hidden">
+      {rows.map((row) => {
+        const last = lastByInst.get(row.instId);
+        const open = row.status !== "CLOSED";
+        const pnl = open ? floatingUsdt(row, last) : num(row.realizedPnl);
+        const closing = closingInstIds.includes(row.instId);
+        const symbol = symbolOf(row.instId);
+        const progress = open ? tpLiqPct(row, last) : null;
+        return (
+          <article key={row.id} className="px-4 py-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <div
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold text-white ${
+                    COIN_TONE[symbol] || "bg-panel-2"
+                  }`}
+                >
+                  {symbol.slice(0, 2)}
+                </div>
+                <div className="min-w-0">
+                  <div className="font-medium">{symbol}</div>
+                  <div className="text-[11px] text-muted">
+                    {signalKindLabel(row.signalKind) || statusLabel(row.status)}
+                    {row.currentLevel
+                      ? ` · ${row.currentLevel}/${row.maxLevels || row.levels?.length || "?"}档`
+                      : ""}
+                    {` · ${clock(row.startedAt)}`}
+                  </div>
+                </div>
+              </div>
+              <div className={`shrink-0 text-right text-[15px] font-semibold tabular-nums ${pnlClass(pnl)}`}>
+                {open ? (pnl == null ? "--" : fmtMoney(pnl)) : fmtMoney(row.realizedPnl)}
+              </div>
+            </div>
+            <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[12px]">
+              <div className="text-muted">
+                均价 <span className="tabular-nums text-text">{row.averagePrice ? fmt(row.averagePrice, 6) : "--"}</span>
+              </div>
+              <div className="text-right text-muted">
+                保证金 <span className="tabular-nums text-text">{row.margin ? fmt(row.margin) : "--"}</span>
+              </div>
+              {open ? (
+                <>
+                  <div className="text-down">
+                    {row.trailArmed
+                      ? `止损 ${row.trailStopPrice ? fmt(row.trailStopPrice, 6) : "--"}`
+                      : `止损 ${row.stopLossPrice ? fmt(row.stopLossPrice, 6) : "--"}`}
+                  </div>
+                  <div className="text-right text-up">
+                    {row.takeProfitPrice ? `止盈 ${fmt(row.takeProfitPrice, 6)}` : "止盈 --"}
+                  </div>
+                </>
+              ) : (
+                <div className="col-span-2 text-muted">
+                  {clock(row.closedAt)}
+                  {row.closeReason ? (
+                    <span className={row.closeReason === "exchange_forced_close" ? " text-down" : ""}>
+                      {` · ${closeReasonLabel(row.closeReason)}`}
+                    </span>
+                  ) : null}
+                </div>
+              )}
+            </div>
+            {holding && progress != null ? (
+              <div className="mt-2">
+                <TpLiqBar pct={progress} />
+              </div>
+            ) : null}
+            {holding && onClose ? (
+              <button
+                type="button"
+                disabled={closing || closeDisabled}
+                className={`mt-3 h-10 w-full rounded-full text-[13px] font-medium ${
+                  closing || closeDisabled
+                    ? "cursor-wait bg-warn/20 text-warn"
+                    : "bg-down/15 text-down"
+                }`}
+                onClick={() => onClose(row.instId)}
+              >
+                {closing ? "平仓中…" : "平仓"}
+              </button>
+            ) : null}
+          </article>
+        );
+      })}
+    </div>
+    <div className="hidden overflow-x-auto md:block">
+      <table className="w-full min-w-[720px] text-[13px]">
         <thead className="text-[11px] text-muted">
           <tr>
             <th className="px-4 py-2 text-left font-medium">合约</th>
@@ -1058,6 +1162,7 @@ function CycleTable({
         </tbody>
       </table>
     </div>
+    </>
   );
 }
 
@@ -1066,8 +1171,26 @@ function FillTable({ rows }: { rows: Fill[] }) {
     return <div className="px-4 py-12 text-center text-[13px] text-muted">暂无成交</div>;
   }
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-[13px]">
+    <>
+    <div className="divide-y divide-line/80 md:hidden">
+      {rows.map((row) => (
+        <article key={row.fillId} className="flex items-start justify-between gap-3 px-4 py-3">
+          <div>
+            <div className="font-medium">{symbolOf(row.instId)}</div>
+            <div className="text-[11px] text-muted">{clock(row.time)}</div>
+          </div>
+          <div className="text-right text-[12px]">
+            <div className={row.side === "buy" ? "text-up" : "text-down"}>
+              {row.side === "buy" ? "买入" : "卖出"} {fmt(row.size, 4)}
+            </div>
+            <div className="tabular-nums text-muted">{fmt(row.price, 6)}</div>
+            <div className="tabular-nums text-down">费 {fmt(row.fee, 4)}</div>
+          </div>
+        </article>
+      ))}
+    </div>
+    <div className="hidden overflow-x-auto md:block">
+      <table className="w-full min-w-[560px] text-[13px]">
         <thead className="text-[11px] text-muted">
           <tr>
             <th className="px-4 py-2 text-left font-medium">时间</th>
@@ -1092,5 +1215,6 @@ function FillTable({ rows }: { rows: Fill[] }) {
         </tbody>
       </table>
     </div>
+    </>
   );
 }

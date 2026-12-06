@@ -9,6 +9,12 @@ body {
   color: #f4f4f6;
   font-family: var(--font-sans), "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   font-feature-settings: "tnum" 1, "ss01" 1;
+  overflow-x: hidden;
+}
+
+body {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
 }
 
 input,
