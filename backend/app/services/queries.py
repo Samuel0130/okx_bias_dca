@@ -232,9 +232,18 @@ async def _ledger_curve_stats(session: AsyncSession, ledger: StrategyLedger) -> 
     day_eq = [last_by_day[k] for k in sorted(last_by_day)]
     sharpe = daily_sharpe(day_eq)
     sortino = daily_sortino(day_eq)
+    peak = None
+    worst = 0.0
+    for row in rows:
+        eq = float(row.equity)
+        if peak is None or eq > peak:
+            peak = eq
+        if peak and peak > 0:
+            worst = max(worst, (peak - eq) / peak)
     return {
         "sharpeDaily": None if sharpe is None else f"{sharpe:.4f}",
         "sortinoDaily": None if sortino is None else f"{sortino:.4f}",
+        "maxDdPct": f"{worst * 100:.4f}",
     }
 
 
@@ -439,7 +448,7 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
             "sharpeDaily": curve_stats.get("sharpeDaily"),
             "sortinoDaily": curve_stats.get("sortinoDaily"),
             "maxDrawdown": str(ledger.max_drawdown),
-            "maxDdPct": str(abs(D(str(ledger.max_drawdown))) * D("100")),
+            "maxDdPct": curve_stats.get("maxDdPct") or str(abs(D(str(ledger.max_drawdown))) * D("100")),
             "openPositions": open_positions,
             "usedMargin": str(ledger.used_margin),
             "positionNotional": str(ledger.position_notional),
