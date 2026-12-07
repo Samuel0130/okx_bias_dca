@@ -1,3 +1,4 @@
+from datetime import timezone
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -7,7 +8,7 @@ from app.config.loader import STRATEGY_PROFILES, StrategyConfig, is_bias_entry, 
 from app.core.scheduler_time import current_closed_candle_open
 from app.core.decimal_utils import D, ZERO
 from app.market.service import isoformat_z
-from app.metrics.calculator import profit_factor, win_rate
+from app.metrics.calculator import daily_sharpe, daily_sortino, payoff_ratio, profit_factor, trade_expectancy, win_rate
 from app.models.tables import (
     ControlState,
     EquitySnapshot,
@@ -211,6 +212,32 @@ async def _universe_items(
     return items
 
 
+async def _ledger_curve_stats(session: AsyncSession, ledger: StrategyLedger) -> dict[str, str | None]:
+    rows = (
+        await session.scalars(
+            select(EquitySnapshot)
+            .where(EquitySnapshot.ledger_id == ledger.id)
+            .order_by(EquitySnapshot.captured_at)
+            .limit(20000)
+        )
+    ).all()
+    last_by_day: dict[str, float] = {}
+    for row in rows:
+        ts = row.captured_at
+        if ts is None:
+            continue
+        if ts.tzinfo is not None:
+            ts = ts.astimezone(timezone.utc)
+        last_by_day[ts.strftime("%Y-%m-%d")] = float(row.equity)
+    day_eq = [last_by_day[k] for k in sorted(last_by_day)]
+    sharpe = daily_sharpe(day_eq)
+    sortino = daily_sortino(day_eq)
+    return {
+        "sharpeDaily": None if sharpe is None else f"{sharpe:.4f}",
+        "sortinoDaily": None if sortino is None else f"{sortino:.4f}",
+    }
+
+
 async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> dict:
     ledger = await session.scalar(
         select(StrategyLedger).where(StrategyLedger.name == config.strategy_name)
@@ -316,6 +343,13 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
     gross_loss = sum((abs(min(_cycle_net_pnl(c), ZERO)) for c in traded), ZERO)
     pf = profit_factor(gross_profit, gross_loss)
     wr = win_rate(len(profitable), len(traded))
+    wins_n = len(profitable)
+    losses_n = len(traded) - wins_n
+    avg_win = (gross_profit / D(str(wins_n))) if wins_n else ZERO
+    avg_loss = (gross_loss / D(str(losses_n))) if losses_n else ZERO
+    payoff = payoff_ratio(avg_win, avg_loss)
+    expectancy = trade_expectancy(wr, avg_win, avg_loss)
+    curve_stats = await _ledger_curve_stats(session, ledger) if ledger is not None else {}
 
     initial = D(str(ledger.initial_equity)) if ledger else D(config.ledger_initial_equity_usdt)
     current = D(str(ledger.current_equity)) if ledger else initial
@@ -397,7 +431,15 @@ async def dashboard_payload(session: AsyncSession, config: StrategyConfig) -> di
             "abandonedCount": len(closed) - len(traded),
             "profitFactor": None if pf is None and gross_loss == ZERO and gross_profit > ZERO else (None if pf is None else str(pf)),
             "profitFactorInfinite": pf is None and gross_profit > ZERO and gross_loss == ZERO,
+            "payoff": None if payoff is None else str(payoff),
+            "payoffInfinite": payoff is None and avg_win > ZERO and avg_loss == ZERO,
+            "expectancy": None if expectancy is None else str(expectancy),
+            "avgWin": str(avg_win),
+            "avgLoss": str(avg_loss),
+            "sharpeDaily": curve_stats.get("sharpeDaily"),
+            "sortinoDaily": curve_stats.get("sortinoDaily"),
             "maxDrawdown": str(ledger.max_drawdown),
+            "maxDdPct": str(abs(D(str(ledger.max_drawdown))) * D("100")),
             "openPositions": open_positions,
             "usedMargin": str(ledger.used_margin),
             "positionNotional": str(ledger.position_notional),

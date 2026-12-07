@@ -648,6 +648,32 @@ export default function Page() {
                 hint={ledger.closedCount ? `${ledger.winCount}/${ledger.closedCount}` : undefined}
               />
               <Kpi
+                label="夏普"
+                value={ledger.sharpeDaily == null || ledger.sharpeDaily === "" ? "--" : fmt(ledger.sharpeDaily, 2)}
+                hint={ledger.sortinoDaily ? `Sortino ${fmt(ledger.sortinoDaily, 2)}` : undefined}
+              />
+              <Kpi
+                label="利润因子"
+                value={ledger.profitFactorInfinite ? "∞" : ledger.profitFactor == null || ledger.profitFactor === "" ? "--" : fmt(ledger.profitFactor, 2)}
+              />
+              <Kpi
+                label="盈亏比"
+                value={ledger.payoffInfinite ? "∞" : ledger.payoff == null || ledger.payoff === "" ? "--" : fmt(ledger.payoff, 2)}
+                hint={
+                  Number(ledger.avgWin) || Number(ledger.avgLoss)
+                    ? `均盈 ${fmt(ledger.avgWin, 2)} / 均亏 ${fmt(ledger.avgLoss, 2)}`
+                    : undefined
+                }
+              />
+              <Kpi
+                label="期望"
+                value={ledger.expectancy == null || ledger.expectancy === "" ? "--" : fmtMoney(ledger.expectancy)}
+              />
+              <Kpi
+                label="最大回撤"
+                value={ledger.maxDdPct == null || ledger.maxDdPct === "" ? "--" : `${fmt(ledger.maxDdPct, 2)}%`}
+              />
+              <Kpi
                 label="保证金"
                 value={`$${fmt(ledger.usedMargin)}`}
                 hint={`${ledger.openPositions} 仓`}

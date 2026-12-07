@@ -6,7 +6,15 @@ import pytest
 from app.core.decimal_utils import D, format_contract_sz, quantize_to_step
 from app.core.scheduler_time import next_scan_at
 from app.execution.client_order_id import make_cl_ord_id
-from app.metrics.calculator import drawdown, max_drawdown, profit_factor, win_rate
+from app.metrics.calculator import (
+    daily_sharpe,
+    drawdown,
+    max_drawdown,
+    payoff_ratio,
+    profit_factor,
+    trade_expectancy,
+    win_rate,
+)
 from app.ranking.engine import RankingCandidate, change_24h_pct, rank_candidates, take_open_slots, is_tradeable_instrument
 from app.strategy.contract_size import InstrumentSpec, contracts_from_notional
 from app.strategy.level_calculator import (
@@ -474,6 +482,25 @@ def test_win_rate_is_by_closed_cycle():
 def test_profit_factor_infinite():
     assert profit_factor(D("10"), D("0")) is None
     assert profit_factor(D("10"), D("5")) == D("2")
+
+
+def test_payoff_and_expectancy():
+    assert payoff_ratio(D("2"), D("1")) == D("2")
+    assert payoff_ratio(D("2"), D("0")) is None
+    wr = win_rate(2, 3)
+    assert wr == Decimal("2") / Decimal("3")
+    assert trade_expectancy(wr, D("3"), D("3")) == Decimal("1")
+
+
+def test_daily_sharpe_needs_variance():
+    assert daily_sharpe([1000, 1000, 1000, 1000]) is None
+    up = [1000.0]
+    eq = 1000.0
+    for i in range(20):
+        eq *= 1.004 if i % 2 == 0 else 1.001
+        up.append(eq)
+    value = daily_sharpe(up)
+    assert value is not None and value > 0
 
 
 def test_max_drawdown():
