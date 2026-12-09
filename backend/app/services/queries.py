@@ -9,6 +9,7 @@ from app.core.scheduler_time import current_closed_candle_open
 from app.core.decimal_utils import D, ZERO
 from app.market.service import isoformat_z
 from app.metrics.calculator import daily_sharpe, daily_sortino, payoff_ratio, profit_factor, trade_expectancy, win_rate
+from app.metrics.performance import assemble_performance
 from app.models.tables import (
     ControlState,
     EquitySnapshot,
@@ -801,3 +802,54 @@ async def list_cycles(
             }
         )
     return result
+
+
+async def performance_payload(session: AsyncSession, config: StrategyConfig) -> dict:
+    ledger = await session.scalar(
+        select(StrategyLedger).where(StrategyLedger.name == config.strategy_name)
+    )
+    initial = float(D(str(config.ledger_initial_equity_usdt)))
+    current = initial
+    if ledger is None:
+        return assemble_performance([], [], initial_equity=initial, current_equity=current)
+    initial = float(D(str(ledger.initial_equity)))
+    current = float(D(str(ledger.current_equity)))
+    closed = (
+        await session.scalars(
+            select(StrategyCycle).where(
+                StrategyCycle.status == CycleStatus.CLOSED.value,
+                StrategyCycle.ledger_id == ledger.id,
+            )
+        )
+    ).all()
+    trades = []
+    for row in closed:
+        if not is_successful_closed_trade(row):
+            continue
+        if row.started_at is None or row.closed_at is None:
+            continue
+        trades.append(
+            {
+                "instId": row.inst_id,
+                "direction": row.direction,
+                "startedAt": row.started_at,
+                "closedAt": row.closed_at,
+                "pnl": float(_cycle_net_pnl(row)),
+                "reason": row.close_reason,
+            }
+        )
+    snaps = (
+        await session.scalars(
+            select(EquitySnapshot)
+            .where(EquitySnapshot.ledger_id == ledger.id)
+            .order_by(EquitySnapshot.captured_at)
+            .limit(20000)
+        )
+    ).all()
+    equity_points = [{"time": row.captured_at, "equity": float(row.equity)} for row in snaps]
+    return assemble_performance(
+        trades,
+        equity_points,
+        initial_equity=initial,
+        current_equity=current,
+    )

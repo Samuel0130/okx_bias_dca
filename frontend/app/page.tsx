@@ -10,6 +10,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import PerformanceView from "./PerformanceView";
 
 const API = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8010";
 
@@ -339,6 +340,7 @@ export default function Page() {
   const [closingInstIds, setClosingInstIds] = useState<string[]>([]);
   const [closeMessage, setCloseMessage] = useState<string | null>(null);
   const [bookTab, setBookTab] = useState<"open" | "closed" | "filled" | "fills">("open");
+  const [pageTab, setPageTab] = useState<"live" | "stats">("live");
 
   async function fetchJson<T>(url: string): Promise<T> {
     const response = await fetch(url);
@@ -559,6 +561,22 @@ export default function Page() {
             <span className="hidden sm:inline-flex">
               <StatusDot on={Boolean(data?.banner.strategyReady)} label={data?.banner.strategyReady ? "Ready" : "Syncing"} />
             </span>
+            <div className="flex shrink-0 rounded-full bg-panel-2 p-1">
+              <button
+                type="button"
+                className={`h-8 rounded-full px-3.5 text-[13px] sm:h-7 ${pageTab === "live" ? "bg-line text-text" : "text-muted"}`}
+                onClick={() => setPageTab("live")}
+              >
+                看板
+              </button>
+              <button
+                type="button"
+                className={`h-8 rounded-full px-3.5 text-[13px] sm:h-7 ${pageTab === "stats" ? "bg-line text-text" : "text-muted"}`}
+                onClick={() => setPageTab("stats")}
+              >
+                表现
+              </button>
+            </div>
             <span className="hidden shrink-0 text-[12px] text-muted md:inline">{clock(data?.banner.lastScanAt)}</span>
             <button
               className="h-10 shrink-0 rounded-full bg-panel-2 px-3.5 text-[13px] text-text hover:bg-line sm:h-8"
@@ -626,7 +644,9 @@ export default function Page() {
           </nav>
         ) : null}
 
-        {ledger ? (
+        {pageTab === "stats" ? (
+          <PerformanceView profile={profile} />
+        ) : ledger ? (
           <section className="rounded-2xl border border-line bg-panel p-5 sm:p-6">
             <div className="text-[13px] text-muted">{bookName} · {runtime}</div>
             <div className="mt-2 flex flex-wrap items-end gap-x-4 gap-y-1">
@@ -687,6 +707,7 @@ export default function Page() {
           <section className="rounded-2xl border border-line bg-panel px-5 py-8 text-[13px] text-muted">账本尚未创建，等待第一次扫描。</section>
         )}
 
+        {pageTab === "live" ? (
         <section>
           <div className="mb-3 flex items-end justify-between">
             <h2 className="text-[15px] font-semibold">Markets</h2>
@@ -858,6 +879,7 @@ export default function Page() {
             />
           )}
         </Panel>
+        ) : null}
       </div>
     </main>
   );

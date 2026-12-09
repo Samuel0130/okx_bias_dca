@@ -13,7 +13,14 @@ from app.core.settings import Settings, get_settings
 from app.market.service import isoformat_z
 from app.models.tables import ControlState
 from app.services.flatten import FlattenError, flatten_all, flatten_instrument
-from app.services.queries import dashboard_payload, list_cycles, list_equity, list_events, list_fills
+from app.services.queries import (
+    dashboard_payload,
+    list_cycles,
+    list_equity,
+    list_events,
+    list_fills,
+    performance_payload,
+)
 
 router = APIRouter(prefix="/api/v1")
 
@@ -116,6 +123,14 @@ async def cycles(profile: str = DEFAULT_PROFILE, session: AsyncSession = Depends
     settings = get_settings()
     profile = _requested_profile(profile, settings)
     return {"items": await list_cycles(session, profile=profile)}
+
+
+@router.get("/performance")
+async def performance(
+    session: AsyncSession = Depends(get_session),
+    config: StrategyConfig = Depends(config_dep),
+) -> dict:
+    return await performance_payload(session, config)
 
 
 @router.post("/control/stop-new-entries")
