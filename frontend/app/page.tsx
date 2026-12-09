@@ -708,6 +708,7 @@ export default function Page() {
         )}
 
         {pageTab === "live" ? (
+        <>
         <section>
           <div className="mb-3 flex items-end justify-between">
             <h2 className="text-[15px] font-semibold">Markets</h2>
@@ -879,6 +880,7 @@ export default function Page() {
             />
           )}
         </Panel>
+        </>
         ) : null}
       </div>
     </main>
